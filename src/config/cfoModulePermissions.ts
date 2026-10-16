@@ -52,6 +52,11 @@ export function roleHasPermissionInJson(
 export function userHasEffectivePermission(user: any, permissionName: string): boolean {
   // User Master: a person's procurement function / access profile can only narrow what their role grants.
   if (!procurementScopeAllows(user, permissionName)) return false;
+  // Platform administrators are intentionally not required to carry every
+  // module-specific permission row. Treat the explicit admin/super-admin
+  // identity as an effective grant so accounting navigation and its guarded
+  // read endpoints stay consistent with the administrator role.
+  if (isAdminViewer(user)) return true;
   if (roleHasPermissionInJson(user, permissionName)) return true;
   if (isCfoUser(user) && CFO_PERMISSION_NAMES.has(permissionName)) return true;
   return false;
