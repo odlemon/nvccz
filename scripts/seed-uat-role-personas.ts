@@ -17,7 +17,7 @@ const password = process.env.UAT_TEST_PASSWORD || "admin123";
 const PERSONAS = [
   ["tino", "Synthetic CEO", "CEO", "Investments", "CEO"],
   ["sophia", "Synthetic CFO", "CFO", "Finance", "Chief Financial Officer"],
-  ["ropa", "Synthetic Finance Assistant", "FIN_ASST", "Finance", "Finance Assistant"],
+  ["ropa", "Synthetic Payroll Administrator", "PAYROLL_ADMIN", "Finance", "Payroll Administrator"],
   ["brendon", "Synthetic Investment Analyst 1", "INV_ANALYST", "Investments", "Investment Analyst"],
   ["natsai", "Synthetic Investment Analyst 2", "INV_ANALYST", "Investments", "Investment Analyst"],
   ["vongai", "Synthetic Investment Analyst 3", "INV_ANALYST", "Investments", "Investment Analyst"],

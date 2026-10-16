@@ -21,7 +21,10 @@ export class FundController {
         status,
         managementFeeRate,
         carryRate,
-        hurdleRate
+        hurdleRate,
+        vintageYear,
+        currencyCode,
+        geography
       } = req.body;
 
       const createdById = (req as any).user.id; // Get user ID from authenticated request
@@ -39,7 +42,10 @@ export class FundController {
         createdById,
         managementFeeRate,
         carryRate,
-        hurdleRate
+        hurdleRate,
+        vintageYear,
+        currencyCode,
+        geography
       });
 
       res.status(201).json({

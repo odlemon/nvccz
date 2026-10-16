@@ -90,6 +90,7 @@ export const PAYROLL_ROLE_GRANTS: Record<string, string[]> = {
   // Full administrative access, both sides of maker-checker.
   "System Administrator": ALL_PAYROLL_PERMISSIONS,
   admin: ALL_PAYROLL_PERMISSIONS,
+  "Payroll Administrator": ALL_PAYROLL_PERMISSIONS,
 
   // Prepares payroll; cannot approve its own work.
   "Payroll Manager": [

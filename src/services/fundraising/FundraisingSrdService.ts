@@ -6,6 +6,7 @@ import { FundraisingIrError } from "./FundraisingIrError";
 import {
   FundraisingIrOpportunityService,
 } from "./FundraisingIrOpportunityService";
+import { FundraisingRequirementsService } from "./FundraisingRequirementsService";
 
 const INTERNAL_CONFIDENTIALITY = ["INTERNAL", "INTERNAL_NOTE"];
 const VALID_OPPORTUNITY_STATUSES = [
@@ -1752,7 +1753,10 @@ export class FundraisingSrdService {
     if (filters.status) where.status = filters.status;
     return prisma.fundraisingDdqCase.findMany({
       where,
-      include: { items: true, investor: { select: { id: true, legalName: true } } },
+      include: {
+        items: { include: { evidence: { orderBy: { createdAt: "desc" } } } },
+        investor: { select: { id: true, legalName: true } },
+      },
       orderBy: { updatedAt: "desc" },
     });
   }
@@ -1820,7 +1824,11 @@ export class FundraisingSrdService {
   static async getDdqCase(caseId: string) {
     const row = await prisma.fundraisingDdqCase.findUnique({
       where: { id: caseId },
-      include: { items: true, investor: true, template: true },
+      include: {
+        items: { include: { evidence: { orderBy: { createdAt: "desc" } } } },
+        investor: true,
+        template: true,
+      },
     });
     if (!row) throw FundraisingIrError.notFound("DDQ case not found", "DDQ_CASE_NOT_FOUND");
     return row;
@@ -2886,6 +2894,19 @@ export class FundraisingSrdService {
         return FundraisingSrdService.analyticsOwnerPerformance(filters);
       case "stage-ageing":
         return FundraisingSrdService.analyticsStageAgeing(filters);
+      case "ddq-export": {
+        const ddqCase = await prisma.fundraisingDdqCase.findFirst({
+          where: filters?.caseId ? { id: filters.caseId } : undefined,
+          orderBy: { updatedAt: "desc" },
+          select: { id: true },
+        });
+        if (!ddqCase) return { headers: [], rows: [], csv: "" };
+        return FundraisingRequirementsService.exportDdqCaseData(ddqCase.id);
+      }
+      case "documents-export":
+        return FundraisingRequirementsService.buildDocumentsCsvRows(filters);
+      case "audit-export":
+        return FundraisingRequirementsService.exportAuditLogData(filters);
       case "pipeline-summary":
       case "campaign-metrics":
         if (!filters.campaignId) {

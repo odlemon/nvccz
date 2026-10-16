@@ -285,7 +285,7 @@ export class ClientService {
               select: {
                 lpRole: true,
                 isActive: true,
-                user: { select: { firstName: true, lastName: true, email: true } }
+                user: { select: { firstName: true, lastName: true, email: true, mustChangePassword: true } }
               }
             },
             lpPortalDocuments: {

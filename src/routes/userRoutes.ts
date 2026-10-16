@@ -73,7 +73,7 @@ router.use(authenticate);
 // Directory listing: internal audience, but every staff role legitimately needs
 // it (assignment pickers, reviewer selection), so this is a staff check rather
 // than a specific permission.
-router.get("/", requireCeoOrAdmin(), UserController.getAllUsers);
+router.get("/", requireInternalStaffUser(), UserController.getAllUsers);
 
 /**
  * @swagger

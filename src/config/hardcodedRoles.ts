@@ -81,6 +81,13 @@ export const HARDCODED_ROLES: HardcodedRole[] = [
     description: "Supports finance operations and assists senior staff"
   },
   {
+    code: "PAYROLL_ADMIN",
+    name: "Payroll Administrator",
+    level: 4,
+    department: "Finance",
+    description: "Full payroll administration without widening general Finance Assistant access"
+  },
+  {
     code: "FIN_MEM",
     name: "Finance Member",
     level: 1,

@@ -222,13 +222,15 @@ export class LpPortalInviteService {
     `;
 
     try {
-      await emailTransport.sendMail({
+      const delivery = await emailTransport.sendMail({
         from: `"${from.name}" <${from.address}>`,
         to: params.user.email,
         subject: `${by.replace("has invited you", "invited you")} to the ${shortName} Investor Portal`,
         html,
       });
-      return true;
+      // The local mail guard can resolve a blocked send with no accepted recipients.
+      // Do not report that as an invitation delivered.
+      return Array.isArray(delivery.accepted) && delivery.accepted.length > 0;
     } catch (err: any) {
       // Same posture as forgot-password: the invite itself is committed, so a mail outage must
       // not roll it back. Surfaced to the caller so it can be resent.
