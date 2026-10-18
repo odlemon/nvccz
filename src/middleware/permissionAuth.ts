@@ -41,7 +41,7 @@ export function requireInternalStaffUser() {
  */
 export function requireFpaModuleAccess() {
   const allowedRoleCodes = new Set([
-    "CEO", "CFO", "FIN_MGR", "FIN_OFF", "ACCOUNTANT", "FIN_ASST",
+    "CEO", "CFO", "FIN_MGR", "FIN_OFF", "FINANCE_OWNER", "ACCOUNTANT", "FIN_ASST",
     "OPS_MGR", "HR_MGR", "SALES_MGR", "MKT_MGR", "BOARD_CHAIR",
     "BOARD_MEMBER", "LIMITED_PARTNER", "ADMIN", "ADMINISTRATOR", "SYSADMIN", "IT_MGR",
   ]);
@@ -50,7 +50,12 @@ export function requireFpaModuleAccess() {
       res.status(401).json({ success: false, message: "Unauthorized" });
       return;
     }
-    if (!allowedRoleCodes.has(String(req.user.roleCode || "").trim().toUpperCase())) {
+    const roleCode = String(req.user.roleCode || "").trim().toUpperCase();
+    const roleName = String((req.user as any).role?.name || "")
+      .trim()
+      .toUpperCase()
+      .replace(/\s+/g, "_");
+    if (!allowedRoleCodes.has(roleCode) && !allowedRoleCodes.has(roleName)) {
       res.status(403).json({ success: false, message: "This account is not authorized for FP&A." });
       return;
     }

@@ -389,6 +389,10 @@ export class FundraisingSrdService {
       byStatus,
       byStage,
       amounts,
+      // Backward-compatible top-level metric used by the fundraising board/API
+      // contract. Keep the structured `amounts.weightedPipeline` value as the
+      // source of truth while exposing the stable summary field to clients.
+      weightedPipelineValue: amounts.weightedPipeline,
       commitmentTotals,
     };
   }
@@ -1956,7 +1960,24 @@ export class FundraisingSrdService {
       include: { investor: true },
     });
     if (!row) throw FundraisingIrError.notFound("KYC case not found", "KYC_CASE_NOT_FOUND");
-    return row;
+    const [documents, livenessSessions, externalAuditLogs] = await Promise.all([
+      prisma.fundraisingDocument.findMany({
+        where: { sourceType: "FUNDRAISING_KYC", sourceId: caseId },
+        select: { id: true, name: true, category: true, fileName: true, mimeType: true, sha256: true, status: true, confidential: true, externalInvitationId: true, createdAt: true, updatedAt: true },
+        orderBy: { createdAt: "desc" },
+      }),
+      prisma.fundraisingKycLivenessSession.findMany({
+        where: { caseId },
+        select: { id: true, invitationId: true, status: true, evidenceRef: true, resultMetadata: true, expiresAt: true, createdAt: true, updatedAt: true },
+        orderBy: { createdAt: "desc" },
+      }),
+      prisma.fundraisingKycExternalAuditLog.findMany({
+        where: { caseId },
+        select: { id: true, invitationId: true, action: true, objectType: true, objectId: true, metadataJson: true, createdAt: true },
+        orderBy: { createdAt: "desc" },
+      }),
+    ]);
+    return { ...row, documents, livenessSessions, externalAuditLogs };
   }
 
   static async patchKycCase(userId: string, caseId: string, body: any, req?: any) {

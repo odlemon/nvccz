@@ -87,7 +87,6 @@ async function resolvePriorActuals(
         lineItemId: { in: missLineIds },
         sourceType: "ACTUAL",
         periodDate: { gte: priorStart, lte: priorEnd },
-        ...(opts.scenarioId ? { scenarioId: opts.scenarioId } : {}),
       },
       select: { lineItemId: true, value: true },
     });
@@ -114,7 +113,6 @@ async function resolvePriorActuals(
         modelId,
         lineItemId: { in: missLineIds },
         periodDate: { gte: priorStart, lte: priorEnd },
-        ...(opts.scenarioId ? { scenarioId: opts.scenarioId } : {}),
       },
       select: { lineItemId: true, value: true },
     });
@@ -138,7 +136,6 @@ async function resolvePriorActuals(
         modelId,
         code: { in: missingAfterCells },
         periodDate: { gte: priorStart, lte: priorEnd },
-        ...(opts.scenarioId ? { scenarioId: opts.scenarioId } : {}),
       },
       select: { code: true, value: true },
     });
@@ -164,8 +161,6 @@ async function resolvePriorActuals(
         modelId,
         lineItemId: { in: missLineIds },
         periodDate: { lte: opts.actualsCutoff },
-        ...(opts.versionId ? { versionId: opts.versionId } : {}),
-        ...(opts.scenarioId ? { scenarioId: opts.scenarioId } : {}),
       },
       select: { lineItemId: true, value: true },
     });

@@ -31,6 +31,8 @@ const APPROVE_LOCK_CODES = new Set([
 // no dedicated "FP&A Analyst" role seeded in this system - the closest real
 // personas are these Finance-department roles.
 const FPA_PREPARER_CODES = new Set([
+  "FIN_OWNER",
+  "FINANCE_OWNER",
   "FINANCE_OFFICER",
   "FINANCE_ASSISTANT",
   "ACCOUNTANT",

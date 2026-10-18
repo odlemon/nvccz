@@ -142,6 +142,7 @@ import lpPortalCronRoutes from "./routes/lpPortalCronRoutes"
 import investmentMemoRoutes from "./routes/investmentMemoRoutes"
 import capTableRoutes from "./routes/capTableRoutes"
 import fundraisingRoutes from "./routes/fundraisingRoutes"
+import fundraisingKycPublicRoutes from "./routes/fundraisingKycPublicRoutes"
 import investorRoutes from "./routes/investorRoutes"
 import quarterlyStatementRoutes from "./routes/quarterlyStatementRoutes"
 import dealExecutionPackRoutes from "./routes/dealExecutionPackRoutes"
@@ -345,6 +346,7 @@ app.use(cors({
     'Idempotency-Key',
     'If-Match',
     'X-Request-Id',
+    'X-Client-Application',
     'X-Depreciation-Cron-Secret',
     'X-Reporting-Reminders-Cron-Secret',
   ],
@@ -884,6 +886,7 @@ app.use("/api/cron/lp-portal", lpPortalCronRoutes)
 app.use("/api/investment-memos", investmentMemoRoutes)
 app.use("/api/cap-table", capTableRoutes)
 app.use("/api/fundraising", fundraisingRoutes)
+app.use("/api/public/fundraising-kyc", fundraisingKycPublicRoutes)
 app.use("/api/investors", investorRoutes)
 app.use("/api/quarterly-statements", quarterlyStatementRoutes)
 app.use("/api/deal-execution-packs", dealExecutionPackRoutes)
@@ -945,7 +948,6 @@ const startServer = async (): Promise<void> => {
     
     while (retries > 0 && !connected) {
       try {
-        await prisma.$connect();
         connected = await checkDatabaseConnection();
         
         if (connected) {

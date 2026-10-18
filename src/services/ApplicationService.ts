@@ -78,6 +78,10 @@ export interface ApplicationWithRelations {
   /** Internal: AI/auto screening narrative when rejected at screening (API only; not in applicant email). */
   screeningRejectionReason?: string | null;
   dueDiligenceScore?: Decimal;
+  workflowIntegrity?: {
+    status: 'VALID' | 'INCONSISTENT';
+    warnings: string[];
+  };
   boardDecision?: string;
   createdAt: Date;
   updatedAt: Date;
@@ -523,6 +527,7 @@ export class ApplicationService {
         }
         return ApplicationService.enrichApplicationForPortfolio({
           ...application,
+          workflowIntegrity: ApplicationService.getWorkflowIntegrity(application),
           disbursements: {
             disbursementMode: null,
             totalCommittedAmount: null,
@@ -708,11 +713,34 @@ export class ApplicationService {
       // Add disbursements object to application
       return ApplicationService.enrichApplicationForPortfolio({
         ...application,
+        workflowIntegrity: ApplicationService.getWorkflowIntegrity(application),
         disbursements: disbursementsData
       }) as any;
     } catch (error: any) {
       throw new Error(`Failed to get application: ${error.message}`);
     }
+  }
+
+  private static getWorkflowIntegrity(application: {
+    currentStage: string;
+    dueDiligenceReview?: { id?: string } | null;
+    investmentImplementation?: { id?: string; fundDisbursements?: Array<{ status: string }> } | null;
+  }): { status: 'VALID' | 'INCONSISTENT'; warnings: string[] } {
+    const warnings: string[] = [];
+
+    if (application.currentStage === 'ACTIVE_DD' && !application.dueDiligenceReview?.id) {
+      warnings.push('Application is marked ACTIVE_DD but has no due-diligence review record.');
+    }
+
+    if (application.currentStage === 'DISBURSED') {
+      const disbursed = application.investmentImplementation?.fundDisbursements
+        ?.some((item) => item.status === 'DISBURSED');
+      if (!disbursed) {
+        warnings.push('Application is marked DISBURSED but has no DISBURSED transaction record.');
+      }
+    }
+
+    return { status: warnings.length ? 'INCONSISTENT' : 'VALID', warnings };
   }
 
   /**
