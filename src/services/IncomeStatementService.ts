@@ -535,13 +535,24 @@ export class IncomeStatementService {
       // already reduce it through its net amount.
       const isIncomeType = account.accountType === "Revenue" || account.accountType === "Income";
       const isTaxExpense = account.accountType === "Expense" && /(corporate|income) tax/i.test(account.accountName || "");
-      if (isIncomeType && !(accountNoValue >= 6200 && accountNoValue <= 6999)) {
+      if (accountNoValue >= 6000 && accountNoValue <= 6999) {
+        // Other income and expense items from the Arcus chart of accounts.
+        const line: IncomeStatementLine = {
+          ...baseLine,
+          amount: account.accountType === "Expense" ? baseLine.amount : -baseLine.amount
+        };
+        belowTheLineSection.accounts.push(line);
+        belowTheLineSection.total += line.amount;
+        continue;
+      }
+
+      if (isIncomeType) {
         revenueSection.accounts.push(baseLine);
         revenueSection.total += baseLine.amount;
         continue;
       }
 
-      if (isTaxExpense || (accountNoValue >= 6100 && accountNoValue <= 6199)) {
+      if (isTaxExpense) {
         incomeTaxSection.accounts.push(baseLine);
         incomeTaxSection.total += baseLine.amount;
         continue;
@@ -551,25 +562,6 @@ export class IncomeStatementService {
         // Operating expenses (debits positive)
         operatingExpensesSection.accounts.push(baseLine);
         operatingExpensesSection.total += baseLine.amount;
-        continue;
-      }
-
-      if (accountNoValue >= 6100 && accountNoValue <= 6199) {
-        // Income tax
-        incomeTaxSection.accounts.push(baseLine);
-        incomeTaxSection.total += baseLine.amount;
-        continue;
-      }
-
-      if (accountNoValue >= 6200 && accountNoValue <= 6999) {
-        // Below-the-line items
-        const line: IncomeStatementLine = {
-          ...baseLine,
-          amount:
-            account.accountType === "Expense" ? baseLine.amount * -1 : baseLine.amount
-        };
-        belowTheLineSection.accounts.push(line);
-        belowTheLineSection.total += line.amount;
         continue;
       }
 
@@ -1515,4 +1507,4 @@ export class IncomeStatementService {
   }
 }
 
-export default IncomeStatementService; 
+export default IncomeStatementService;

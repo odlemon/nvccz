@@ -1,13 +1,13 @@
 // @ts-nocheck
 /**
- * Year-End Close: zero all P&L accounts (4000-5999) and transfer net to Retained Earnings (3100).
+ * Year-End Close: zero all P&L accounts (4000-6999) and transfer net to Retained Earnings (3100).
  */
 import { Decimal } from '@prisma/client/runtime/library';
 import { prisma } from '../utils/database';
 import { createJournalEntryWithAuditSequence } from './AuditTrailSequenceService';
 
 const PNL_ACCOUNT_NO_START = '4000';
-const PNL_ACCOUNT_NO_END = '5999';
+const PNL_ACCOUNT_NO_END = '6999';
 const RETAINED_EARNINGS_ACCOUNT_NO = '3100';
 
 export interface YearEndCloseParams {
@@ -59,7 +59,7 @@ export async function getAccountBalanceAsOf(
 
 /**
  * Run Year-End Close for the given year.
- * All accounts in range 4000-5999 are closed to 0; net difference is posted to GL 3100 (Retained Earnings).
+ * All accounts in range 4000-6999 are closed to 0; net difference is posted to GL 3100 (Retained Earnings).
  */
 export async function runYearEndClose(params: YearEndCloseParams): Promise<YearEndCloseResult> {
   const { year, createdById, currencyId } = params;

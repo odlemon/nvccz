@@ -724,9 +724,7 @@ export class AccountingDashboardService {
         revenueDelta = credit - debit;
       } else if (accountNoValue >= 5000 && accountNoValue <= 5999) {
         opexDelta = debit - credit;
-      } else if (accountNoValue >= 6100 && accountNoValue <= 6199) {
-        taxDelta = debit - credit;
-      } else if (accountNoValue >= 6200 && accountNoValue <= 6999) {
+      } else if (accountNoValue >= 6000 && accountNoValue <= 6999) {
         if (meta.accountType === "Expense") {
           belowDelta = -(debit - credit);
         } else {
