@@ -339,12 +339,16 @@ export const eventController = {
         return;
       }
 
-      const guestRecords = await EventService.addGuests(eventId, guests);
+      const result = await EventService.addGuests(eventId, guests);
 
       res.status(201).json({
         success: true,
-        message: "Guests added successfully",
-        data: guestRecords
+        message: result.delivery.some((d: any) => d.status === "FAILED")
+          ? "Guests added, but one or more invitations failed to send"
+          : "Guests added and invitations sent",
+        data: result.guests,
+        delivery: result.delivery,
+        skippedExisting: result.skippedExisting,
       });
     } catch (error: any) {
       console.error("Error adding guests:", error);
@@ -352,6 +356,26 @@ export const eventController = {
         success: false,
         message: error.message || "Internal server error"
       });
+    }
+  },
+
+  async resendInvitations(req: AuthRequest, res: Response) {
+    try {
+      const { eventId } = req.params;
+      const guestIds = Array.isArray((req.body as any)?.guestIds) ? (req.body as any).guestIds : undefined;
+      const emails = Array.isArray((req.body as any)?.emails) ? (req.body as any).emails : undefined;
+      const result = await EventService.resendInvitations(eventId, guestIds, emails);
+      res.status(200).json({
+        success: true,
+        message: result.delivery.some((d: any) => d.status === "FAILED")
+          ? "Resend attempted, but one or more invitations failed"
+          : "Invitations resent",
+        data: result.guests,
+        delivery: result.delivery,
+      });
+    } catch (error: any) {
+      console.error("Error resending event invitations:", error);
+      res.status(500).json({ success: false, message: error.message || "Failed to resend invitations" });
     }
   },
 
@@ -523,7 +547,7 @@ export const eventController = {
       const existingEmails = new Set(existing.map((e) => String(e.email).toLowerCase()));
       const guestsToCreate = createdCandidates.filter((g) => !existingEmails.has(g.email));
 
-      const created = await EventService.addGuests(eventId, guestsToCreate);
+      const result = await EventService.addGuests(eventId, guestsToCreate);
 
       res.status(201).json({
         success: true,
@@ -531,10 +555,12 @@ export const eventController = {
         data: {
           requested: createdCandidates.length,
           skippedExisting: createdCandidates.length - guestsToCreate.length,
-          created: created.length,
+          created: result.guests.length,
           errors,
-          guests: created,
+          guests: result.guests,
+          delivery: result.delivery,
         },
+        delivery: result.delivery,
       });
     } catch (error: any) {
       console.error("Error bulk uploading guests:", error);
@@ -976,4 +1002,4 @@ export const eventController = {
       });
     }
   }
-}; 
+};

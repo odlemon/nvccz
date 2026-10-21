@@ -276,6 +276,7 @@ app.use(cors({
       // Localhost / dev
       "http://localhost:3000",
       "http://localhost:3001",
+      "http://localhost:3002",
       "http://localhost:3110",
       // A second set of portal instances, for running a test pass without disturbing the
       // default 3001/3110 pair. See scripts/run-portal-dev.mjs --port/--dist.
@@ -288,6 +289,7 @@ app.use(cors({
       "http://localhost:3150",
       "http://127.0.0.1:3000",
       "http://127.0.0.1:3001",
+      "http://127.0.0.1:3002",
       "http://127.0.0.1:3110",
       "http://127.0.0.1:3201",
       "http://127.0.0.1:3210",

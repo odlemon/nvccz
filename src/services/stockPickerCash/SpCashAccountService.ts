@@ -164,7 +164,9 @@ export class SpCashAccountService {
             maskedIdentifier: masked,
             accountNumberMasked: masked,
             currency: payload.currency,
-            status: "DRAFT",
+            // Account creation is already authorised in this workflow; there is
+            // no separate approval gate for newly registered cash accounts.
+            status: "ACTIVE",
             effectiveFrom: parseDateOnly(payload.effectiveFrom, "effectiveFrom") || new Date(),
             effectiveTo: parseDateOnly(body.effectiveTo, "effectiveTo"),
             calendarId: body.calendarId || null,

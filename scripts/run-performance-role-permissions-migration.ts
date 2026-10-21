@@ -61,6 +61,8 @@ import { PrismaClient } from "@prisma/client";
 
 const prisma = new PrismaClient() as any;
 const CHECK_ONLY = process.argv.includes("--check");
+const ROLE_NAME_ARG_INDEX = process.argv.indexOf("--role-name");
+const TARGET_ROLE_NAME = ROLE_NAME_ARG_INDEX >= 0 ? process.argv[ROLE_NAME_ARG_INDEX + 1] : null;
 
 const SELF_SERVICE_KEY = "accounting.timesheets.view";
 const MANAGE_KEY = "accounting.timesheets.manage";
@@ -162,6 +164,9 @@ const MANAGER_ROLES = new Set([
   "IT Manager",
   "Fund Manager",
   "Portfolio Manager",
+  // M&E owns performance measurement workflows and must be able to update
+  // scoped goals/tasks and maintain the evidence registers exposed to the role.
+  "Monitoring & Evaluation Officer",
 ]);
 
 /** Local scratch roles created by verification runs — never granted anything. */
@@ -191,6 +196,7 @@ function appendPermission(permissions: unknown, key: string): any[] {
   let excluded = 0;
 
   for (const role of roles) {
+    if (TARGET_ROLE_NAME && role.name !== TARGET_ROLE_NAME) continue;
     if (EXTERNAL_ROLES.has(role.name) || isScratchRole(role.name)) {
       excluded++;
       continue;

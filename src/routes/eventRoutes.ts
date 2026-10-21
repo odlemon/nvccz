@@ -537,6 +537,7 @@ router.delete("/:id", eventController.deleteEvent);
  *         description: Unauthorized
  */
 router.post("/:eventId/guests", eventController.addGuests);
+router.post("/:eventId/guests/resend-invitations", eventController.resendInvitations);
 router.delete("/:eventId/guests", eventController.removeGuests);
 
 /**
@@ -956,4 +957,4 @@ router.get("/:eventId/analytics", eventController.getEventAnalytics);
  */
 router.post("/:eventId/reports", eventController.generateEventReport);
 
-export default router; 
+export default router;

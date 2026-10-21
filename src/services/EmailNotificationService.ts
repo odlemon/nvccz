@@ -1,5 +1,7 @@
 //@ts-nocheck
 import { emailTransport, getFromAddress } from "../config/email.config";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import {
   formatDueDateForEmail,
   getInvesteeReportsPortalUrl,
@@ -47,6 +49,50 @@ export interface EmailNotificationData {
 }
 
 export class EmailNotificationService {
+  /**
+   * Events mail uses the ZB letterhead rather than the accounting profile
+   * branding. The logo is bundled so recipients do not need to load a remote
+   * image, and the same branding is used for invitations, RSVP updates and
+   * budget approvals.
+   */
+  private static getEventsEmailBranding(baseBranding: EmailBranding): {
+    branding: EmailBranding;
+    attachments: NewsletterInlineAttachment[];
+  } {
+    const cid = "zb-events-logo@nvccz";
+    const branding: EmailBranding = {
+      ...baseBranding,
+      companyName: process.env.EVENTS_BRAND_NAME || "ZB",
+      logoUrl: `cid:${cid}`,
+      addressLines: [],
+      contactEmail: null,
+      contactPhone: null,
+      website: process.env.EVENTS_BRAND_WEBSITE || "https://zb.co.zw",
+    };
+
+    const logoPath =
+      process.env.EVENTS_BRAND_LOGO_PATH ||
+      path.resolve(process.cwd(), "src/assets/events/zb-logo.png");
+    try {
+      const content = readFileSync(logoPath);
+      return {
+        branding,
+        attachments: [
+          {
+            filename: "zb-logo.png",
+            content,
+            cid,
+            contentType: "image/png",
+            contentDisposition: "inline",
+          },
+        ],
+      };
+    } catch (error) {
+      console.warn("[events-email] ZB logo unavailable; sending branded text header:", error);
+      return { branding, attachments: [] };
+    }
+  }
+
   /** Same outer shell, header, title band, body font, and footer as internal newsletter emails. */
   private static composeNewsletterTransactionalHtml(params: {
     branding: EmailBranding;
@@ -4491,7 +4537,8 @@ export class EmailNotificationService {
    */
   static async sendEventInvitationEmail(data: any): Promise<void> {
     try {
-      const branding = await getEmailBrandingCached();
+      const baseBranding = await getEmailBrandingCached();
+      const { branding, attachments } = this.getEventsEmailBranding(baseBranding);
       const subject = `You're Invited: ${data.eventTitle} - ${branding.companyName}`;
       const htmlContent = this.getEventInvitationTemplate(data, branding);
       
@@ -4500,7 +4547,8 @@ export class EmailNotificationService {
         from: `"${from.name}" <${from.address}>`,
         to: `"${data.guestName}" <${data.guestEmail}>`,
         subject: subject,
-        html: htmlContent
+        html: htmlContent,
+        attachments: attachments.length ? attachments : undefined,
       });
 
       console.log(`Event invitation email sent to ${data.guestEmail}`);
@@ -4515,7 +4563,8 @@ export class EmailNotificationService {
    */
   static async sendRSVPNotificationEmail(data: any): Promise<void> {
     try {
-      const branding = await getEmailBrandingCached();
+      const baseBranding = await getEmailBrandingCached();
+      const { branding, attachments } = this.getEventsEmailBranding(baseBranding);
       const subject = `RSVP Update: ${data.eventTitle} - ${branding.companyName}`;
       const htmlContent = this.getRSVPNotificationTemplate(data, branding);
       
@@ -4524,7 +4573,8 @@ export class EmailNotificationService {
         from: `"${from.name}" <${from.address}>`,
         to: `"${data.organizerName}" <${data.organizerEmail}>`,
         subject: subject,
-        html: htmlContent
+        html: htmlContent,
+        attachments: attachments.length ? attachments : undefined,
       });
 
       console.log(`RSVP notification email sent to ${data.organizerEmail}`);
@@ -4539,7 +4589,8 @@ export class EmailNotificationService {
    */
   static async sendBudgetApprovalEmail(data: any): Promise<void> {
     try {
-      const branding = await getEmailBrandingCached();
+      const baseBranding = await getEmailBrandingCached();
+      const { branding, attachments } = this.getEventsEmailBranding(baseBranding);
       const subject = `Budget Approved: ${data.eventTitle} - ${branding.companyName}`;
       const htmlContent = this.getBudgetApprovalTemplate(data, branding);
       
@@ -4548,7 +4599,8 @@ export class EmailNotificationService {
         from: `"${from.name}" <${from.address}>`,
         to: `"${data.organizerName}" <${data.organizerEmail}>`,
         subject: subject,
-        html: htmlContent
+        html: htmlContent,
+        attachments: attachments.length ? attachments : undefined,
       });
 
       console.log(`Budget approval email sent to ${data.organizerEmail}`);

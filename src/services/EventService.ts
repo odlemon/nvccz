@@ -288,22 +288,7 @@ export class EventService {
         }
       }
 
-      // Send invitation emails
-      for (const guest of guestRecords) {
-        try {
-          await EmailNotificationService.sendEventInvitationEmail({
-            guestName: guest.name,
-            guestEmail: guest.email,
-            eventTitle: event.title,
-            eventDate: event.startDate,
-            eventLocation: event.location,
-            invitationToken: guest.invitationToken,
-            rsvpDeadline: event.rsvpDeadline,
-          });
-        } catch (emailError) {
-          console.error(`Failed to send invitation to ${guest.email}:`, emailError);
-        }
-      }
+      const delivery = await this.sendInvitationEmails(event, guestRecords);
 
       // Sync attendees to Google Calendar (if event is already linked)
       if (process.env.GOOGLE_CALENDAR_ENABLED === 'true' && event.googleCalendarEventId) {
@@ -328,11 +313,58 @@ export class EventService {
       }
 
       // Return created records (callers can compute effective/skipped from request vs result if needed)
-      return guestRecords;
+      return { guests: guestRecords, skippedExisting, delivery };
     } catch (error) {
       console.error('Error adding guests:', error);
       throw error;
     }
+  }
+
+  /** Send invitations for guests already on an event, or all guests when no ids are supplied. */
+  static async resendInvitations(eventId: string, guestIds?: string[], emails?: string[]): Promise<any> {
+    const event = await prisma.event.findUnique({ where: { id: eventId } });
+    if (!event) throw new Error("Event not found");
+
+    const normalizedEmails = (emails || []).map((e) => String(e || "").trim().toLowerCase()).filter(Boolean);
+    const guests = await prisma.eventGuest.findMany({
+      where: {
+        eventId,
+        ...(guestIds?.length ? { id: { in: guestIds } } : {}),
+        ...(normalizedEmails.length ? { email: { in: normalizedEmails } } : {}),
+      },
+      orderBy: { createdAt: "asc" },
+    });
+    if (!guests.length) throw new Error("No matching guests found");
+
+    return { guests, delivery: await this.sendInvitationEmails(event, guests) };
+  }
+
+  private static async sendInvitationEmails(event: any, guests: any[]) {
+    const results: Array<{ guestId: string; email: string; status: "SENT" | "FAILED"; error?: string }> = [];
+    // Send independently so one provider failure cannot prevent the remaining recipients.
+    await Promise.all(guests.map(async (guest) => {
+      try {
+        await EmailNotificationService.sendEventInvitationEmail({
+          guestName: guest.name,
+          guestEmail: guest.email,
+          eventTitle: event.title,
+          eventDate: event.startDate,
+          eventLocation: event.location,
+          invitationToken: guest.invitationToken,
+          rsvpDeadline: event.rsvpDeadline,
+        });
+        results.push({ guestId: guest.id, email: guest.email, status: "SENT" });
+      } catch (emailError: any) {
+        console.error(`Failed to send invitation to ${guest.email}:`, emailError);
+        results.push({
+          guestId: guest.id,
+          email: guest.email,
+          status: "FAILED",
+          error: emailError?.message || "Email delivery failed",
+        });
+      }
+    }));
+    return results.sort((a, b) => a.email.localeCompare(b.email));
   }
 
   /**
