@@ -10,6 +10,7 @@ import {
 } from "../utils/capitalCallAccountingLetterhead";
 import { buildCapitalCallNoticePdfBuffer, safePdfFileBaseName } from "../utils/capitalCallNoticePdf";
 import { FundService } from "./FundService";
+import { configuredChartOfAccountsNumber, COA_KEYS } from "../config/chartOfAccountsMapping";
 
 const COMMITMENT_STATUSES_ELIGIBLE = ["ACTIVE", "PENDING"];
 /** Must match chart_of_accounts.account_no — created by `npm run db:ensure:capital-call-accounts` (or `db:ensure:chart-of-accounts`). */
@@ -189,7 +190,7 @@ async function resolveReceiptCashGlAccountId(explicitId?: string | null): Promis
   }
   const fallback = await prisma.chartOfAccounts.findFirst({
     where: {
-      OR: [{ accountNo: "1100" }, { accountName: { contains: "Bank" } }, { accountName: { contains: "Cash" } }],
+      OR: [{ accountNo: configuredChartOfAccountsNumber(COA_KEYS.CASH_AND_CASH_EQUIVALENTS, "1100") }, { accountName: { contains: "Bank" } }, { accountName: { contains: "Cash" } }],
       isActive: true,
     },
     orderBy: { accountNo: "asc" },

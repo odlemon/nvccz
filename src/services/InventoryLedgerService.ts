@@ -16,6 +16,7 @@ import { prisma } from "../utils/database";
 import { assignNextAuditIdAndCreateJournal } from "./AuditTrailSequenceService";
 import AuditService from "./AuditService";
 import { NegativeStockConfirmationRequiredError } from "../errors/InventoryErrors";
+import { reportingBucketAccountNo } from "../config/chartOfAccountsMapping";
 
 const r2 = (x: number) => Math.round(x * 100) / 100;
 const r4 = (x: number) => Math.round(x * 10000) / 10000;
@@ -75,7 +76,7 @@ export class InventoryLedgerService {
       if (!contra) throw fail("That account was not found.");
       if (contra.isActive === false) throw fail(`${contra.accountNo} ${contra.accountName} is switched off.`);
       if (contra.id === item.inventoryAssetAccountId) throw fail("The other side cannot be the inventory account itself.");
-      if (contra.accountNo === "1000") throw fail("1000 is a reporting bucket; choose a specific account.");
+      if (contra.accountNo === reportingBucketAccountNo()) throw fail(`${reportingBucketAccountNo()} is a reporting bucket; choose a specific account.`);
     }
     const settings = await (await import("./InventoryService")).InventoryService.getInventorySettings();
     const date = await tenantToday();

@@ -4,6 +4,7 @@ import { prisma } from "../utils/database";
 import { assignNextAuditIdAndCreateJournal } from "./AuditTrailSequenceService";
 import { EmailNotificationService } from "./EmailNotificationService";
 import { loadCapitalCallAccountingLetterhead } from "../utils/capitalCallAccountingLetterhead";
+import { configuredChartOfAccountsNumber, COA_KEYS } from "../config/chartOfAccountsMapping";
 
 const ELIGIBLE_COMMITMENT_STATUSES = ["ACTIVE", "PENDING"];
 /**
@@ -156,7 +157,7 @@ async function resolveCashGlAccountId(explicitId?: string | null): Promise<strin
   if (firstBank?.glAccountId) return firstBank.glAccountId;
   const fallback = await prisma.chartOfAccounts.findFirst({
     where: {
-      OR: [{ accountNo: "1100" }, { accountName: { contains: "Bank" } }, { accountName: { contains: "Cash" } }],
+      OR: [{ accountNo: configuredChartOfAccountsNumber(COA_KEYS.CASH_AND_CASH_EQUIVALENTS, "1100") }, { accountName: { contains: "Bank" } }, { accountName: { contains: "Cash" } }],
       isActive: true,
     },
     orderBy: { accountNo: "asc" },

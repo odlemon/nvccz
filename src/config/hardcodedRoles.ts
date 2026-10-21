@@ -141,6 +141,13 @@ export const HARDCODED_ROLES: HardcodedRole[] = [
     description: "Head of operations department, oversees all operational activities"
   },
   {
+    code: "MONITORING_EVALUATION",
+    name: "Monitoring & Evaluation Officer",
+    level: 4,
+    department: "Operations",
+    description: "Monitors organizational performance, outcomes, and evaluation reporting"
+  },
+  {
     code: "OPS_OFF",
     name: "Operations Officer",
     level: 4,

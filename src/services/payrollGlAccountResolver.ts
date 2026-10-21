@@ -1,5 +1,6 @@
 // @ts-nocheck
 import { prisma } from '../utils/database';
+import { configuredChartOfAccountsNumber, COA_KEYS } from '../config/chartOfAccountsMapping';
 
 type ChartDb = { chartOfAccounts: typeof prisma.chartOfAccounts };
 
@@ -21,9 +22,10 @@ export async function resolveSalariesAndWagesExpenseAccount(
     },
   };
 
+  const payrollAccountNo = configuredChartOfAccountsNumber(COA_KEYS.PAYROLL_EXPENSE, '5010');
   let acc = await db.chartOfAccounts.findFirst({
     where: {
-      accountNo: '5010',
+      accountNo: payrollAccountNo,
       isActive: true,
       ...notOfficeSupplies,
     },
@@ -76,7 +78,7 @@ export async function resolveSalariesAndWagesExpenseAccount(
   try {
     acc = await db.chartOfAccounts.create({
       data: {
-        accountNo: '5010',
+        accountNo: payrollAccountNo,
         accountName: 'Payroll Expense (Gross Pay)',
         accountType: 'Expense',
         financialStatement: 'Income Statement',
@@ -87,7 +89,7 @@ export async function resolveSalariesAndWagesExpenseAccount(
     return acc;
   } catch {
     acc = await db.chartOfAccounts.findFirst({
-      where: { accountNo: '5010', isActive: true, ...notOfficeSupplies },
+      where: { accountNo: payrollAccountNo, isActive: true, ...notOfficeSupplies },
     });
     if (acc) return acc;
   }

@@ -1,6 +1,9 @@
 // @ts-nocheck
 import { CashFlowAccount } from "./types";
 
+const CASH_EQUIV_MIN = process.env.CASH_EQUIV_ACCOUNT_NO_MIN || "1100";
+const CASH_EQUIV_MAX = process.env.CASH_EQUIV_ACCOUNT_NO_MAX || "1199";
+
 export class CashFlowCategorizationService {
   /**
    * Categorize accounts by cash flow activity
@@ -12,7 +15,7 @@ export class CashFlowCategorizationService {
       const accountNo = account.accountNo;
 
       // Cash / cash-equivalent GLs (not legacy per-bank titles containing "bank").
-      const in1100 = account.accountType === "Current Asset" && accountNo >= "1100" && accountNo <= "1199";
+      const in1100 = account.accountType === "Current Asset" && accountNo >= CASH_EQUIV_MIN && accountNo <= CASH_EQUIV_MAX;
       const isCashAccount =
         accountName.includes("cash") ||
         accountName.includes("petty") ||
@@ -34,11 +37,11 @@ export class CashFlowCategorizationService {
         account.cashFlowCategory = "Operating";
       }
       // Investing Activities
-      else if (this.isInvestingActivity(accountName, accountNo, account.accountType)) {
+      else if (this.isInvestingActivity(accountName)) {
         account.cashFlowCategory = "Investing";
       }
       // Financing Activities
-      else if (this.isFinancingActivity(accountName, accountNo, account.accountType)) {
+      else if (this.isFinancingActivity(accountName)) {
         account.cashFlowCategory = "Financing";
       }
       // Default to Operating for income statement accounts
@@ -77,7 +80,7 @@ export class CashFlowCategorizationService {
   /**
    * Determine if account is investing activity
    */
-  private static isInvestingActivity(accountName: string, accountNo: string, accountType: string): boolean {
+  private static isInvestingActivity(accountName: string): boolean {
     // Fixed assets and investments
     const investingKeywords = [
       "equipment", "machinery", "vehicle", "building", "property", "land",
@@ -92,7 +95,7 @@ export class CashFlowCategorizationService {
    * Determine if account is financing activity
    * NOTE: Cash and bank accounts are NOT financing activities - they are the result of cash flows
    */
-  private static isFinancingActivity(accountName: string, accountNo: string, accountType: string): boolean {
+  private static isFinancingActivity(accountName: string): boolean {
     // Loans, equity (but NOT cash/bank accounts)
     const financingKeywords = [
       "loan", "mortgage", "bank loan", "long term debt", "short term debt",
@@ -100,7 +103,7 @@ export class CashFlowCategorizationService {
       "drawing", "withdrawal", "contribution"
     ];
 
-    const in1100 = accountType === "Current Asset" && accountNo >= "1100" && accountNo <= "1199";
+    const in1100 = accountType === "Current Asset" && accountNo >= CASH_EQUIV_MIN && accountNo <= CASH_EQUIV_MAX;
     const isCashAccount =
       accountName.includes("cash") ||
       accountName.includes("petty") ||
@@ -117,4 +120,4 @@ export class CashFlowCategorizationService {
 
     return financingKeywords.some(keyword => accountName.includes(keyword));
   }
-} 
+}

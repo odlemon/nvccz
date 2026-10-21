@@ -464,8 +464,7 @@ export class AssetService {
           where: {
             OR: [
               { accountName: { contains: 'Cash' } },
-              { accountName: { contains: 'Bank' } },
-              { accountNo: { startsWith: '1000' } } // Typically in 1000s range
+              { accountName: { contains: 'Bank' } }
             ],
             isActive: true
           }
@@ -984,7 +983,6 @@ export class AssetService {
             OR: [
               { accountName: { contains: 'Cash' } },
               { accountName: { contains: 'Bank' } },
-              { accountNo: { startsWith: '1000' } },
             ],
           },
         });

@@ -2,6 +2,7 @@
 import { randomUUID } from 'crypto';
 import { prisma } from '../utils/database';
 import { JournalEntryService } from './JournalEntryService';
+import { reportingBucketAccountNo } from '../config/chartOfAccountsMapping';
 
 /** PMRAS-3.2 / spreadsheet UAT — exact validation copy. */
 const VALUATION_BLOCKED_UNTIL_REPORT_APPROVED =
@@ -43,7 +44,7 @@ export class PortfolioCompanyAccountingService {
     }>;
   }): Promise<{ journalEntryId: string }> {
     const accountNos = [...new Set(args.lines.map((l) => String(l.accountCode)).filter(Boolean))];
-    if (accountNos.includes("1000")) {
+    if (accountNos.includes(reportingBucketAccountNo())) {
       throw new Error("Invalid accountCode: 1000 is a reporting bucket and cannot be posted to.");
     }
 
@@ -171,7 +172,11 @@ export class PortfolioCompanyAccountingService {
 
     const currencyId = await this.getDefaultCurrencyId();
     const txDateIso = new Date(params.valuationDate).toISOString().split("T")[0];
-    // Arcus SRD §2.1 (gain) / §2.2 (loss): VC books only — 1502 with 4050 (gain) or 6050 (loss).
+    // Arcus SRD §2.1 (gain) / §2.2 (loss): account numbers are configurable
+    // so migration can preserve the posting semantics without rewriting history.
+    const investmentAccountCode = process.env.PORTFOLIO_INVESTMENT_ACCOUNT_NO?.trim() || "1502";
+    const gainAccountCode = process.env.UNREALIZED_GAIN_ACCOUNT_NO?.trim() || "4050";
+    const lossAccountCode = process.env.UNREALIZED_LOSS_ACCOUNT_NO?.trim() || "6050";
     const description =
       difference > 0
         ? `Unrealized Gain on ${company.name} Valuation Adjustment.`
@@ -190,13 +195,13 @@ export class PortfolioCompanyAccountingService {
         difference > 0
           ? [
               {
-                accountCode: "1502",
+                accountCode: investmentAccountCode,
                 debitAmount: Math.abs(difference),
                 creditAmount: 0,
                 description: "Investment Asset — increase fair value (Dr)",
               },
               {
-                accountCode: "4050",
+                accountCode: gainAccountCode,
                 debitAmount: 0,
                 creditAmount: Math.abs(difference),
                 description: "Unrealized Gain on Investment (Cr)",
@@ -204,13 +209,13 @@ export class PortfolioCompanyAccountingService {
             ]
           : [
               {
-                accountCode: "6050",
+                accountCode: lossAccountCode,
                 debitAmount: Math.abs(difference),
                 creditAmount: 0,
                 description: "Unrealized Loss on Investment (Dr)",
               },
               {
-                accountCode: "1502",
+                accountCode: investmentAccountCode,
                 debitAmount: 0,
                 creditAmount: Math.abs(difference),
                 description: "Investment Asset — decrease fair value (Cr)",
@@ -322,8 +327,8 @@ export class PortfolioCompanyAccountingService {
     if (!bank?.glAccount?.accountNo) {
       throw new Error("No active bank with a linked GL account found (bankId required or configure a default active bank)");
     }
-    if (String(bank.glAccount.accountNo) === "1000") {
-      throw new Error("Invalid bank GL configuration: bank is linked to reporting bucket accountNo=1000");
+    if (String(bank.glAccount.accountNo) === reportingBucketAccountNo()) {
+      throw new Error(`Invalid bank GL configuration: bank is linked to reporting bucket accountNo=${reportingBucketAccountNo()}`);
     }
 
     const txDateIso = new Date(params.dividendDate).toISOString().split("T")[0];

@@ -2,6 +2,7 @@
 import { createHash } from "crypto";
 import { prisma } from "../../utils/database";
 import { JournalEntryService } from "../JournalEntryService";
+import { configuredChartOfAccountsNumber, COA_KEYS } from "../../config/chartOfAccountsMapping";
 
 export class DealExecutionPackGlPostingService {
   private static async getDefaultCurrencyId(): Promise<string> {
@@ -24,7 +25,9 @@ export class DealExecutionPackGlPostingService {
       throw new Error("Investment amount must be positive to post GL entry");
     }
 
-    const accountNos = ["1502", "1000"];
+    const investmentAccountNo = configuredChartOfAccountsNumber(COA_KEYS.PORTFOLIO_INVESTMENT, "1502");
+    const cashAccountNo = configuredChartOfAccountsNumber(COA_KEYS.CASH_AND_CASH_EQUIVALENTS, "1000");
+    const accountNos = [investmentAccountNo, cashAccountNo];
     const accounts = await prisma.chartOfAccounts.findMany({
       where: { accountNo: { in: accountNos }, isActive: true },
       select: { id: true, accountNo: true },
@@ -45,13 +48,13 @@ export class DealExecutionPackGlPostingService {
       currencyId,
       journalEntryLines: [
         {
-          chartOfAccountId: byNo.get("1502")!,
+          chartOfAccountId: byNo.get(investmentAccountNo)!,
           debitAmount: amt,
           creditAmount: 0,
           description: "Investment asset — portfolio",
         },
         {
-          chartOfAccountId: byNo.get("1000")!,
+          chartOfAccountId: byNo.get(cashAccountNo)!,
           debitAmount: 0,
           creditAmount: amt,
           description: "Cash — bank operating",

@@ -6,17 +6,12 @@
  * / VAT Payable", so postings and the VAT report could use different accounts.
  */
 import { prisma } from "./database";
+import { COA_KEYS, resolveChartOfAccountsKey } from "../config/chartOfAccountsMapping";
 
 export async function vatInputAccount(client: any = prisma) {
-  return (
-    (await client.chartOfAccounts.findFirst({ where: { accountNo: "1101", isActive: true } })) ||
-    (await client.chartOfAccounts.findFirst({ where: { accountName: { contains: "VAT Input" }, accountType: "Current Asset", isActive: true }, orderBy: { accountNo: "asc" } }))
-  );
+  return resolveChartOfAccountsKey(client, COA_KEYS.VAT_INPUT);
 }
 
 export async function vatOutputAccount(client: any = prisma) {
-  return (
-    (await client.chartOfAccounts.findFirst({ where: { accountNo: "2100", isActive: true } })) ||
-    (await client.chartOfAccounts.findFirst({ where: { accountName: { contains: "VAT Output" }, accountType: "Current Liability", isActive: true }, orderBy: { accountNo: "asc" } }))
-  );
+  return resolveChartOfAccountsKey(client, COA_KEYS.VAT_OUTPUT);
 }

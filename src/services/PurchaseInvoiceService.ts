@@ -17,6 +17,10 @@ import {
   nextUnifiedInvoiceNumber,
 } from "../utils/accountingDocumentNumbers";
 import { userHasEffectivePermission } from "../config/cfoModulePermissions";
+import { configuredChartOfAccountsNumber, COA_KEYS } from "../config/chartOfAccountsMapping";
+
+const ACCOUNTS_PAYABLE_NO = configuredChartOfAccountsNumber(COA_KEYS.ACCOUNTS_PAYABLE, "2000");
+const VAT_INPUT_NO = configuredChartOfAccountsNumber(COA_KEYS.VAT_INPUT, "2110");
 
 /** User-facing duplicate vendor bill reference (vendor invoice number) message. */
 export const DUPLICATE_VENDOR_BILL_REFERENCE_MESSAGE =
@@ -985,11 +989,11 @@ export class PurchaseInvoiceService {
         );
       }
 
-      // Get VAT Input account (2110)
+      // Get the configured VAT Input account.
       const vatInputAccount = await prisma.chartOfAccounts.findFirst({
         where: {
           OR: [
-            { accountNo: "2110" },
+            { accountNo: VAT_INPUT_NO },
             { accountName: { contains: "VAT Input" } }
           ],
           isActive: true
@@ -1029,7 +1033,7 @@ export class PurchaseInvoiceService {
         const accountsPayableAccount = await prisma.chartOfAccounts.findFirst({
           where: {
             OR: [
-              { accountNo: "2000" },
+              { accountNo: ACCOUNTS_PAYABLE_NO },
               { accountName: { contains: "Accounts Payable" } }
             ],
             isActive: true
@@ -1037,7 +1041,7 @@ export class PurchaseInvoiceService {
         });
 
         if (!accountsPayableAccount) {
-          throw new Error("Accounts Payable account (2000) not found in chart of accounts");
+          throw new Error(`Accounts Payable account (${ACCOUNTS_PAYABLE_NO}) not found in chart of accounts`);
         }
 
         // Create journal entry lines
@@ -1358,11 +1362,11 @@ export class PurchaseInvoiceService {
         throw new Error("Bank ID is required for BANK payment method");
       }
 
-      // Get Accounts Payable account (2000) for the debit
+      // Get the configured Accounts Payable account for the debit.
       const accountsPayableAccount = await prisma.chartOfAccounts.findFirst({
         where: {
           OR: [
-            { accountNo: "2000" },
+            { accountNo: ACCOUNTS_PAYABLE_NO },
             { accountName: { contains: "Accounts Payable" } }
           ],
           isActive: true
@@ -1370,7 +1374,7 @@ export class PurchaseInvoiceService {
       });
 
       if (!accountsPayableAccount) {
-        throw new Error("Accounts Payable account (2000) not found");
+        throw new Error(`Accounts Payable account (${ACCOUNTS_PAYABLE_NO}) not found`);
       }
 
       let bankId: string;
@@ -1572,7 +1576,7 @@ export class PurchaseInvoiceService {
 
     const accountsPayableAccount = await prisma.chartOfAccounts.findFirst({
       where: {
-        OR: [{ accountNo: "2000" }, { accountName: { contains: "Accounts Payable" } }],
+        OR: [{ accountNo: ACCOUNTS_PAYABLE_NO }, { accountName: { contains: "Accounts Payable" } }],
         isActive: true,
       },
     });

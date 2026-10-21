@@ -6,6 +6,7 @@
 import { prisma } from "../utils/database";
 import { FpaAccessService } from "./fpa/FpaAccessService";
 import { FpaError } from "./fpa/FpaError";
+import { reportingBucketAccountNo } from "../config/chartOfAccountsMapping";
 
 export class ForecastEntityService {
   static async list() {
@@ -189,7 +190,7 @@ export class ForecastEntityService {
     });
 
     return accounts
-      .filter((a) => (opts.forPosting ? a.accountNo !== "1000" : true))
+      .filter((a) => (opts.forPosting ? a.accountNo !== reportingBucketAccountNo() : true))
       .map((a) => ({
         id: a.id,
         account_no: a.accountNo,

@@ -1,6 +1,22 @@
 // @ts-nocheck
 import type { HardcodedKPI } from "../config/hardcodedKPIs";
 import { HARDCODED_KPIS } from "../config/hardcodedKPIs";
+import { configuredChartOfAccountsNumber, COA_KEYS } from "../config/chartOfAccountsMapping";
+
+function accountNumberOverride(kpi: HardcodedKPI | null | undefined): string | undefined {
+  if (!kpi?.code) return kpi?.accountNumber;
+  const override = process.env[`COA_KPI_${kpi.code}`]?.trim();
+  if (override) return override;
+  const semanticDefaults: Record<string, string> = {
+    TOTAL_REVENUE: configuredChartOfAccountsNumber(COA_KEYS.SALES_REVENUE, kpi.accountNumber || "4000"),
+    SALES_REVENUE: configuredChartOfAccountsNumber(COA_KEYS.SALES_REVENUE, kpi.accountNumber || "4000"),
+    ACCOUNTS_RECEIVABLE_OUTSTANDING: configuredChartOfAccountsNumber(COA_KEYS.ACCOUNTS_RECEIVABLE, kpi.accountNumber || "1200"),
+    ACCOUNTS_PAYABLE_OUTSTANDING: configuredChartOfAccountsNumber(COA_KEYS.ACCOUNTS_PAYABLE, kpi.accountNumber || "2000"),
+    PORTFOLIO_FAIR_VALUE: configuredChartOfAccountsNumber(COA_KEYS.PORTFOLIO_INVESTMENT, kpi.accountNumber || "1502"),
+    UNREALIZED_GAIN_LOSS: configuredChartOfAccountsNumber(COA_KEYS.UNREALIZED_GAIN, kpi.accountNumber || "4050"),
+  };
+  return semanticDefaults[kpi.code] || kpi.accountNumber;
+}
 
 /**
  * Resolves accounting config for a KPI row: prefer DB catalog fields when fully populated,
@@ -42,10 +58,11 @@ export function resolveKpiAccountingConfig(kpi: {
     (h) => String(h.name).toLowerCase().trim() === String(kpi.name).toLowerCase().trim()
   );
   if (byName) {
-    return byName;
+    return { ...byName, accountNumber: accountNumberOverride(byName) };
   }
   if (kpi.code) {
-    return HARDCODED_KPIS.find((h) => h.code === kpi.code) ?? null;
+    const byCode = HARDCODED_KPIS.find((h) => h.code === kpi.code) ?? null;
+    return byCode ? { ...byCode, accountNumber: accountNumberOverride(byCode) } : null;
   }
   return null;
 }
@@ -100,7 +117,7 @@ export function buildHardcodedDetailsForResponse(
       description: hardcodedByName.description,
       department: hardcodedByName.department,
       accountType: hardcodedByName.accountType,
-      accountNumber: hardcodedByName.accountNumber,
+      accountNumber: accountNumberOverride(hardcodedByName),
       journalEntryType: hardcodedByName.journalEntryType,
       isFinancial: hardcodedByName.isFinancial,
     };

@@ -3,6 +3,7 @@ import { PrismaClient, Decimal } from '@prisma/client';
 import { prisma } from '../utils/database';
 import { createJournalEntryWithAuditSequence } from './AuditTrailSequenceService';
 import { remoteUploadService } from './RemoteUploadService';
+import { configuredChartOfAccountsNumber, COA_KEYS } from '../config/chartOfAccountsMapping';
 
 export interface CSVTransaction {
   bankName: string;
@@ -827,7 +828,7 @@ export class CashbookBatchImportService {
         // Use Accounts Receivable account for customer receipts
         const arAccount = await prisma.chartOfAccounts.findFirst({
           where: { 
-            accountNo: '1200', // Accounts Receivable
+            accountNo: configuredChartOfAccountsNumber(COA_KEYS.ACCOUNTS_RECEIVABLE, '1200'), // Accounts Receivable
             isActive: true 
           }
         });
@@ -860,7 +861,7 @@ export class CashbookBatchImportService {
         // Use Accounts Payable account for vendor payments
         const apAccount = await prisma.chartOfAccounts.findFirst({
           where: { 
-            accountNo: '2000', // Accounts Payable
+            accountNo: configuredChartOfAccountsNumber(COA_KEYS.ACCOUNTS_PAYABLE, '2000'), // Accounts Payable
             isActive: true 
           }
         });

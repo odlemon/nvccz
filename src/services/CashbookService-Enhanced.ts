@@ -9,6 +9,7 @@ import AuditService from "./AuditService";
 import JournalEntryService from "./JournalEntryService";
 import CashbookService from "./CashbookService";
 import { createJournalEntryWithAuditSequence } from "./AuditTrailSequenceService";
+import { configuredChartOfAccountsNumber, COA_KEYS } from "../config/chartOfAccountsMapping";
 
 export interface VoidCashbookEntryParams {
   entryId: string;
@@ -733,7 +734,7 @@ export class CashbookServiceEnhanced {
 
     const incomeGl =
       (await prisma.chartOfAccounts.findFirst({
-        where: { isActive: true, accountNo: '4000' }
+        where: { isActive: true, accountNo: configuredChartOfAccountsNumber(COA_KEYS.SALES_REVENUE, '4000') }
       })) ||
       (await prisma.chartOfAccounts.findFirst({
         where: { isActive: true, accountType: { contains: 'Revenue', mode: 'insensitive' } },
@@ -742,7 +743,7 @@ export class CashbookServiceEnhanced {
 
     const expenseGl =
       (await prisma.chartOfAccounts.findFirst({
-        where: { isActive: true, accountNo: '5000' }
+        where: { isActive: true, accountNo: configuredChartOfAccountsNumber(COA_KEYS.PAYROLL_EXPENSE, '5000') }
       })) ||
       (await prisma.chartOfAccounts.findFirst({
         where: { isActive: true, accountType: { contains: 'Expense', mode: 'insensitive' } },

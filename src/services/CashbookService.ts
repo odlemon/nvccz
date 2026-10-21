@@ -9,6 +9,11 @@ import VATService from './VATService';
 import { createJournalEntryWithAuditSequence } from './AuditTrailSequenceService';
 import PeriodLockService from './PeriodLockService';
 import { vatInputAccount as resolveVatInput, vatOutputAccount as resolveVatOutput } from '../utils/vatAccounts';
+import { configuredChartOfAccountsNumber, COA_KEYS, reportingBucketAccountNo } from '../config/chartOfAccountsMapping';
+
+const CASHBOOK_AR_NO = configuredChartOfAccountsNumber(COA_KEYS.ACCOUNTS_RECEIVABLE, '1200');
+const CASHBOOK_AP_NO = configuredChartOfAccountsNumber(COA_KEYS.ACCOUNTS_PAYABLE, '2000');
+const CASHBOOK_REVENUE_NO = configuredChartOfAccountsNumber(COA_KEYS.SALES_REVENUE, '4000');
 
 export interface CreateCashReceiptParams {
   bankId: string;
@@ -776,12 +781,12 @@ export class CashbookService {
    */
   static async ensureConsultingIncomeAccount4000(): Promise<any> {
     let coa = await prisma.chartOfAccounts.findFirst({
-      where: { accountNo: '4000', isActive: true },
+      where: { accountNo: CASHBOOK_REVENUE_NO, isActive: true },
     });
     if (!coa) {
       coa = await prisma.chartOfAccounts.create({
         data: {
-          accountNo: '4000',
+          accountNo: CASHBOOK_REVENUE_NO,
           accountName: 'Consulting Services',
           accountType: 'Revenue',
           financialStatement: 'Income Statement',
@@ -829,9 +834,9 @@ export class CashbookService {
         if (!counterparty) {
           throw new Error(`GL account not found: ${params.glAccountId}`);
         }
-        if (counterparty.accountNo === '1000') {
+        if (counterparty.accountNo === reportingBucketAccountNo()) {
           throw new Error(
-            'Cash and Cash Equivalents (1000) is a reporting bucket and cannot be used as a posting account. Select a specific bank/cash GL (or a revenue/expense account) instead.'
+            `Cash and Cash Equivalents (${reportingBucketAccountNo()}) is a reporting bucket and cannot be used as a posting account. Select a specific bank/cash GL (or a revenue/expense account) instead.`
           );
         }
         break;
@@ -927,12 +932,12 @@ export class CashbookService {
         // Use Accounts Receivable account for customer receipts
         const arAccount = await prisma.chartOfAccounts.findFirst({
           where: { 
-            accountNo: '1200', // Accounts Receivable
+            accountNo: CASHBOOK_AR_NO, // Accounts Receivable
             isActive: true 
           }
         });
         if (!arAccount) {
-          throw new Error('Accounts Receivable account not found. Please create account code 1200.');
+          throw new Error(`Accounts Receivable account not found. Please configure account code ${CASHBOOK_AR_NO}.`);
         }
         contraAccountId = arAccount.id;
       } else if (transaction.counterpartyType === 'GL' && transaction.glAccountId) {
@@ -1083,12 +1088,12 @@ export class CashbookService {
           // 1. Debit Expense/Net Account (use Accounts Payable as expense for supplier payments)
           const expenseAccount = await prisma.chartOfAccounts.findFirst({
             where: { 
-              accountNo: '2000', // Accounts Payable
+              accountNo: CASHBOOK_AP_NO, // Accounts Payable
               isActive: true 
             }
           });
           if (!expenseAccount) {
-            throw new Error('Accounts Payable account (2000) not found. Please create account code 2000.');
+            throw new Error(`Accounts Payable account (${CASHBOOK_AP_NO}) not found. Please configure the payable account.`);
           }
           
           await prisma.journalEntryLine.create({
@@ -1130,12 +1135,12 @@ export class CashbookService {
           // No VAT - single DR entry for Net
           const expenseAccount = await prisma.chartOfAccounts.findFirst({
             where: { 
-              accountNo: '2000', // Accounts Payable
+              accountNo: CASHBOOK_AP_NO, // Accounts Payable
               isActive: true 
             }
           });
           if (!expenseAccount) {
-            throw new Error('Accounts Payable account (2000) not found. Please create account code 2000.');
+            throw new Error(`Accounts Payable account (${CASHBOOK_AP_NO}) not found. Please configure the payable account.`);
           }
           
           await prisma.journalEntryLine.create({
@@ -1167,12 +1172,12 @@ export class CashbookService {
           // Use Accounts Payable account for vendor payments
           const apAccount = await prisma.chartOfAccounts.findFirst({
             where: { 
-              accountNo: '2000', // Accounts Payable
+              accountNo: CASHBOOK_AP_NO, // Accounts Payable
               isActive: true 
             }
           });
           if (!apAccount) {
-            throw new Error('Accounts Payable account not found. Please create account code 2000.');
+            throw new Error(`Accounts Payable account (${CASHBOOK_AP_NO}) not found. Please configure the payable account.`);
           }
           contraAccountId = apAccount.id;
         } else if (transaction.counterpartyType === 'GL' && transaction.glAccountId) {

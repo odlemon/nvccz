@@ -25,6 +25,7 @@ const PERSONAS = [
   ["gilbert", "Synthetic Portfolio Manager", "PORTFOLIO_MGR", "Investments", "Portfolio Manager"],
   ["finance-owner", "Synthetic Finance Owner", "FIN_OWNER", "Finance", "Finance Owner"],
   ["finance-approver", "Synthetic Finance Approver", "ACCOUNTANT", "Finance", "Accountant"],
+  ["sibusisiwa-ops", "Synthetic Sibusisiwa UAT", "MONITORING_EVALUATION", "Operations", "Monitoring & Evaluation Officer"],
 ] as const;
 
 async function main() {

@@ -15,6 +15,11 @@ import { randomUUID } from 'crypto';
 import { JournalEntryService } from './JournalEntryService';
 import AuditService from './AuditService';
 import { createJournalEntryWithAuditSequence } from './AuditTrailSequenceService';
+import { configuredChartOfAccountsNumber, COA_KEYS } from '../config/chartOfAccountsMapping';
+
+const MULTI_CURRENCY_AR_NO = configuredChartOfAccountsNumber(COA_KEYS.ACCOUNTS_RECEIVABLE, '1200');
+const MULTI_CURRENCY_GAIN_NO = configuredChartOfAccountsNumber(COA_KEYS.UNREALIZED_GAIN, '4050');
+const MULTI_CURRENCY_LOSS_NO = configuredChartOfAccountsNumber(COA_KEYS.UNREALIZED_LOSS, '6050');
 
 export interface CreateExchangeRateParams {
   date: Date;
@@ -523,12 +528,12 @@ export class MultiCurrencyService {
     const forexAccount = await MultiCurrencyService.ensureForexGainLossAccount();
     const arAccount = await prisma.chartOfAccounts.findFirst({
       where: {
-        OR: [{ accountNo: '1200' }, { accountName: { contains: 'Accounts Receivable' } }],
+        OR: [{ accountNo: MULTI_CURRENCY_AR_NO }, { accountName: { contains: 'Accounts Receivable' } }],
         isActive: true
       }
     });
     if (!arAccount) {
-      throw new Error('Accounts Receivable account (1200) not found');
+      throw new Error(`Accounts Receivable account (${MULTI_CURRENCY_AR_NO}) not found`);
     }
 
     const forexLossAccount =
@@ -537,7 +542,7 @@ export class MultiCurrencyService {
           OR: [
             { accountName: { contains: 'Foreign Exchange Loss' } },
             { accountName: { contains: 'Forex Loss' } },
-            { accountNo: '6050' }
+            { accountNo: MULTI_CURRENCY_LOSS_NO }
           ],
           isActive: true
         }
@@ -689,7 +694,7 @@ export class MultiCurrencyService {
     }
     return prisma.chartOfAccounts.create({
       data: {
-        accountNo: '6000',
+        accountNo: MULTI_CURRENCY_GAIN_NO,
         accountName: 'Foreign Exchange Gain/Loss',
         accountType: 'Revenue',
         financialStatement: 'Income Statement',
@@ -848,7 +853,7 @@ export class MultiCurrencyService {
         // Create Foreign Exchange Gain/Loss account if it doesn't exist
         forexAccount = await prisma.chartOfAccounts.create({
           data: {
-            accountNo: '6000',
+            accountNo: MULTI_CURRENCY_GAIN_NO,
             accountName: 'Foreign Exchange Gain/Loss',
             accountType: 'Revenue', // Gains are revenue, losses are expenses (we'll handle both)
             financialStatement: 'Income Statement',
@@ -861,7 +866,7 @@ export class MultiCurrencyService {
       const arAccount = await prisma.chartOfAccounts.findFirst({
         where: {
           OR: [
-            { accountNo: '1200' },
+            { accountNo: MULTI_CURRENCY_AR_NO },
             { accountName: { contains: 'Accounts Receivable' } }
           ],
           isActive: true
@@ -886,7 +891,7 @@ export class MultiCurrencyService {
         (await prisma.chartOfAccounts.findFirst({
           where: {
             OR: [
-              { accountNo: '1100' },
+              { accountNo: configuredChartOfAccountsNumber(COA_KEYS.CASH_AND_CASH_EQUIVALENTS, '1100') },
               { accountName: { contains: 'Bank' } },
               { accountName: { contains: 'Cash' } }
             ],
@@ -956,7 +961,7 @@ export class MultiCurrencyService {
             OR: [
               { accountName: { contains: 'Foreign Exchange Loss' } },
               { accountName: { contains: 'Forex Loss' } },
-              { accountNo: '6050' } // Unrealized Loss account found earlier
+              { accountNo: MULTI_CURRENCY_LOSS_NO } // Unrealized Loss account found earlier
             ],
             isActive: true
           }
@@ -1654,7 +1659,7 @@ export class MultiCurrencyService {
         // Create forex account if it doesn't exist
         forexAccount = await prisma.chartOfAccounts.create({
           data: {
-            accountNo: '6000',
+            accountNo: MULTI_CURRENCY_GAIN_NO,
             accountName: 'Foreign Exchange Gain/Loss',
             accountType: 'EXPENSE',
             parentAccountId: null,
@@ -1937,7 +1942,7 @@ export class MultiCurrencyService {
       let unrealizedGainAccount = await prisma.chartOfAccounts.findFirst({
         where: {
           OR: [
-            { accountNo: '4050' }, // Unrealized Gain account
+            { accountNo: MULTI_CURRENCY_GAIN_NO }, // Unrealized Gain account
             { accountName: { contains: 'Unrealized' } },
             { accountName: { contains: 'Unrealised' } }
           ],
@@ -1949,7 +1954,7 @@ export class MultiCurrencyService {
         // Create Unrealized FX Gain/Loss account if it doesn't exist
         unrealizedGainAccount = await prisma.chartOfAccounts.create({
           data: {
-            accountNo: '4050',
+            accountNo: MULTI_CURRENCY_GAIN_NO,
             accountName: 'Unrealized Foreign Exchange Gain/Loss',
             accountType: 'Revenue', // Gains are revenue
             financialStatement: 'Income Statement',

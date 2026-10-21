@@ -3,6 +3,11 @@ import { prisma } from "../utils/database";
 import { Decimal } from "decimal.js";
 import { buildJournalEntryWhereForGlReporting } from "../utils/journalEntryReportingFilter";
 import { baseContext, isBaseReport, toBaseAmounts } from '../utils/baseCurrencyAmounts';
+import { configuredChartOfAccountsNumber, COA_KEYS } from '../config/chartOfAccountsMapping';
+
+const BALANCE_SHEET_CASH_NO = configuredChartOfAccountsNumber(COA_KEYS.CASH_AND_CASH_EQUIVALENTS, '1100');
+const BALANCE_SHEET_AR_NO = configuredChartOfAccountsNumber(COA_KEYS.ACCOUNTS_RECEIVABLE, '1200');
+const BALANCE_SHEET_AP_NO = configuredChartOfAccountsNumber(COA_KEYS.ACCOUNTS_PAYABLE, '2000');
 
 export interface BalanceSheetParams {
   asOfDate: Date;
@@ -87,9 +92,13 @@ export interface BalanceSheetData {
 
 const BS_ZERO_EPS = 0.01;
 
-/** UAT / COA: cash & bank GL bucket — 1100 through 1199 (string order, fixed width). */
-const CASH_EQUIV_ACCOUNT_NO_MIN = "1100";
-const CASH_EQUIV_ACCOUNT_NO_MAX = "1199";
+/**
+ * Legacy cash range fallback. Bank-linked GL IDs and explicit semantic account
+ * mappings take precedence; these settings only support older installations
+ * that have not configured those mappings yet.
+ */
+const CASH_EQUIV_ACCOUNT_NO_MIN = process.env.CASH_EQUIV_ACCOUNT_NO_MIN?.trim() || "1100";
+const CASH_EQUIV_ACCOUNT_NO_MAX = process.env.CASH_EQUIV_ACCOUNT_NO_MAX?.trim() || "1199";
 
 /** Presentation: recoverable / input VAT is tax posture — group with expense-style disclosures, not with liquid current assets or generic other assets. */
 function isRecoverableVatInputByName(accountName: string): boolean {
@@ -183,7 +192,7 @@ export class BalanceSheetService {
       console.log(`✅ Found ${accounts.length} balance sheet account(s)`);
       
       // Debug: Check if asset account 1100 is in the accounts list
-      const assetAccount1100 = accounts.find(acc => acc.accountNo === '1100');
+      const assetAccount1100 = accounts.find(acc => acc.accountNo === BALANCE_SHEET_CASH_NO);
       if (assetAccount1100) {
         console.log(`   ✅ Account 1100 (Office Equipment) IS in the accounts list`);
       } else {
@@ -271,7 +280,7 @@ export class BalanceSheetService {
       // Debug: Check if asset journal entry lines are included
       const assetLines = journalLines.filter(line => 
         line.journalEntry.referenceNumber?.includes('ASSET') ||
-        line.chartOfAccount.accountNo === '1100'
+        line.chartOfAccount.accountNo === BALANCE_SHEET_CASH_NO
       );
       if (assetLines.length > 0) {
         console.log(`   📦 Found ${assetLines.length} asset-related journal entry line(s):`);
@@ -360,7 +369,7 @@ export class BalanceSheetService {
       console.log(`📊 Calculated balances for ${accountBalances.size} account(s)`);
       
       // Debug: Check if account 1100 is in accountBalances
-      const account1100 = accounts.find(acc => acc.accountNo === '1100');
+      const account1100 = accounts.find(acc => acc.accountNo === BALANCE_SHEET_CASH_NO);
       if (account1100) {
         const balance1100 = accountBalances.get(account1100.id) || 0;
         console.log(`   [DEBUG] Account 1100 in accounts array:`);
@@ -368,7 +377,7 @@ export class BalanceSheetService {
         console.log(`      - Balance in accountBalances map: $${balance1100}`);
         
         // Check what account IDs are in accountBalances for account 1100
-        const account1100Lines = journalLines.filter(line => line.chartOfAccount.accountNo === '1100');
+        const account1100Lines = journalLines.filter(line => line.chartOfAccount.accountNo === BALANCE_SHEET_CASH_NO);
         if (account1100Lines.length > 0) {
           console.log(`      - Journal entry lines found: ${account1100Lines.length}`);
           account1100Lines.forEach(line => {
@@ -670,12 +679,12 @@ export class BalanceSheetService {
         
         // If balance is zero, check if there's a different account ID in accountBalances
         // This can happen if the account was updated or there's a data inconsistency
-        if (balance === 0 && account.accountNo === '1100') {
+        if (balance === 0 && account.accountNo === BALANCE_SHEET_CASH_NO) {
           // Try to find the balance by checking all entries in accountBalances
           for (const [accId, accBalance] of accountBalances.entries()) {
             // Find the account with this ID to check if it's account 1100
             const acc = accounts.find(a => a.id === accId);
-            if (acc && acc.accountNo === '1100' && accBalance !== 0) {
+            if (acc && acc.accountNo === BALANCE_SHEET_CASH_NO && accBalance !== 0) {
               console.log(`   [DEBUG] ⚠️  Found account 1100 balance under different account ID: ${accId}`);
               console.log(`      - Original account ID: ${account.id}`);
               console.log(`      - Balance: $${accBalance}`);
@@ -686,7 +695,7 @@ export class BalanceSheetService {
         }
         
         // Debug: Log account 1100 specifically
-        if (account.accountNo === '1100') {
+        if (account.accountNo === BALANCE_SHEET_CASH_NO) {
           console.log(`   [DEBUG] Processing account 1100: ${account.accountName}`);
           console.log(`      - Account ID: ${account.id}`);
           console.log(`      - Balance from accountBalances: $${balance}`);
@@ -696,7 +705,7 @@ export class BalanceSheetService {
           
           // Also check if there are any journal lines for this account
           const linesForThisAccount = journalLines.filter(line => 
-            line.chartOfAccount.accountNo === '1100' && line.chartOfAccountId === account.id
+            line.chartOfAccount.accountNo === BALANCE_SHEET_CASH_NO && line.chartOfAccountId === account.id
           );
           console.log(`      - Journal lines for this account ID: ${linesForThisAccount.length}`);
           if (linesForThisAccount.length > 0) {
@@ -719,7 +728,7 @@ export class BalanceSheetService {
         );
         
         // Debug for account 1100
-        if (account.accountNo === '1100') {
+        if (account.accountNo === BALANCE_SHEET_CASH_NO) {
           console.log(`   [DEBUG] Cash/Bank account check:`);
           console.log(`      - accountName: "${account.accountName}"`);
           console.log(`      - accountNameLower: "${accountNameLower}"`);
@@ -754,7 +763,7 @@ export class BalanceSheetService {
           (accountType.includes('Asset') && (accountName.includes('depreciation') || accountName.includes('depr')));
 
         // Debug for account 1100
-        if (account.accountNo === '1100') {
+        if (account.accountNo === BALANCE_SHEET_CASH_NO) {
           console.log(`   [DEBUG] Accumulated Depreciation check:`);
           console.log(`      - accountName.includes('accumulated'): ${accountName.includes('accumulated')}`);
           console.log(`      - accountName.includes('depreciation'): ${accountName.includes('depreciation')}`);
@@ -766,7 +775,7 @@ export class BalanceSheetService {
           // Accumulated depreciation is a credit balance (positive in DB), but we want to show it as negative
           // because it reduces the value of assets
           console.log(`   [Balance Sheet] Found Accumulated Depreciation account: ${account.accountNo} - ${account.accountName} (Type: ${accountType}, Balance: ${balance})`);
-          if (account.accountNo === '1100') {
+          if (account.accountNo === BALANCE_SHEET_CASH_NO) {
             console.log(`   [DEBUG] ⚠️  Account 1100 is being treated as Accumulated Depreciation (WRONG!)`);
           }
           accumulatedDepreciation += balance;
@@ -798,7 +807,7 @@ export class BalanceSheetService {
         // Add to cash and cash equivalents if it's a cash/bank account
         // (Already determined above to avoid skipping zero-balance cash accounts)
         if (isCashOrBankAccount) {
-          if (account.accountNo === '1100') {
+          if (account.accountNo === BALANCE_SHEET_CASH_NO) {
             console.log(`   [DEBUG] ⚠️  Account 1100 is being treated as cash/bank account (WRONG!)`);
           }
           cashAndCashEquivalents += balance;
@@ -819,7 +828,7 @@ export class BalanceSheetService {
         }
         
         // Debug: Log before categorization for account 1100
-        if (account.accountNo === '1100') {
+        if (account.accountNo === BALANCE_SHEET_CASH_NO) {
           console.log(`   [DEBUG] About to categorize account 1100:`);
           console.log(`      - accountType: "${accountType}"`);
           console.log(`      - accountType === 'Fixed Asset'? ${accountType === 'Fixed Asset'}`);
@@ -836,12 +845,12 @@ export class BalanceSheetService {
           } else {
             currentAssets.push(accountData);
           }
-          if (account.accountNo === '1100') {
+          if (account.accountNo === BALANCE_SHEET_CASH_NO) {
             console.log(`   [DEBUG] Added account 1100 to currentAssets (WRONG - should be Fixed Asset!)`);
           }
         } else if (accountType === 'Fixed Asset' || accountType === 'Long-Term Asset' || accountType === 'Non-Current Asset') {
           fixedAssets.push(accountData);
-          if (account.accountNo === '1100') {
+          if (account.accountNo === BALANCE_SHEET_CASH_NO) {
             console.log(`   [DEBUG] ✅ Added account 1100 to fixedAssets array`);
             console.log(`      - Balance: $${accountData.balance}`);
             console.log(`      - Transactions: ${accountData.transactions.length}`);
@@ -855,7 +864,7 @@ export class BalanceSheetService {
           } else {
             otherAssets.push(accountData);
           }
-          if (account.accountNo === '1100') {
+          if (account.accountNo === BALANCE_SHEET_CASH_NO) {
             console.log(`   [DEBUG] Added account 1100 to otherAssets`);
           }
         } else if (accountType === 'Current Liability') {
@@ -865,14 +874,15 @@ export class BalanceSheetService {
         } else if (accountType === 'Equity') {
           equityAccounts.push(accountData);
         } else {
-          if (account.accountNo === '1100') {
+          if (account.accountNo === BALANCE_SHEET_CASH_NO) {
             console.log(`   [DEBUG] ⚠️  Account 1100 was NOT categorized! AccountType: ${accountType}`);
           }
         }
       }
 
       // Consolidate Portfolio Investment accounts (1500 and 1501) into a single "Portfolio Investments" account
-      const portfolioAccount1500Index = fixedAssets.findIndex(acc => acc.accountNo === '1500');
+      const portfolioAccountNo = configuredChartOfAccountsNumber(COA_KEYS.PORTFOLIO_INVESTMENT, '1502');
+      const portfolioAccount1500Index = fixedAssets.findIndex(acc => acc.accountNo === portfolioAccountNo);
       const portfolioAccount1501Index = fixedAssets.findIndex(acc => acc.accountNo === '1501');
       const portfolioAccount1500 = portfolioAccount1500Index >= 0 ? fixedAssets[portfolioAccount1500Index] : null;
       const portfolioAccount1501 = portfolioAccount1501Index >= 0 ? fixedAssets[portfolioAccount1501Index] : null;
@@ -899,7 +909,7 @@ export class BalanceSheetService {
           // Adjust index if 1501 was removed before 1500
           const adjustedIndex = portfolioAccount1501Index >= 0 && portfolioAccount1500Index < portfolioAccount1501Index 
             ? portfolioAccount1500Index 
-            : fixedAssets.findIndex(acc => acc.accountNo === '1500');
+            : fixedAssets.findIndex(acc => acc.accountNo === portfolioAccountNo);
           if (adjustedIndex >= 0) {
             fixedAssets.splice(adjustedIndex, 1);
           }
@@ -967,7 +977,7 @@ export class BalanceSheetService {
       const totalFixedAssets = fixedAssets.reduce((sum, acc) => sum + acc.balance, 0);
       
       // Debug: Check if account 1100 is in fixedAssets
-      const account1100InFixedAssets = fixedAssets.find(acc => acc.accountNo === '1100');
+      const account1100InFixedAssets = fixedAssets.find(acc => acc.accountNo === BALANCE_SHEET_CASH_NO);
       if (account1100InFixedAssets) {
         console.log(`   [DEBUG] ✅ Account 1100 IS in fixedAssets array (${fixedAssets.length} total fixed assets)`);
         console.log(`      - Balance: $${account1100InFixedAssets.balance}`);
@@ -1125,7 +1135,7 @@ export class BalanceSheetService {
       const bankAccount = await prisma.chartOfAccounts.findFirst({
         where: {
           OR: [
-            { accountNo: '1100' },
+            { accountNo: BALANCE_SHEET_CASH_NO },
             { accountName: { contains: 'Bank' }, accountType: 'Current Asset' }
           ],
           isActive: true
@@ -1134,12 +1144,12 @@ export class BalanceSheetService {
 
       const debtorsAccount =
         (await prisma.chartOfAccounts.findFirst({
-          where: { accountNo: '1200', isActive: true },
+          where: { accountNo: BALANCE_SHEET_AR_NO, isActive: true },
         })) ||
         (await prisma.chartOfAccounts.findFirst({
           where: {
             OR: [
-              { accountNo: '1300' },
+              { accountNo: BALANCE_SHEET_AR_NO },
               { accountName: { contains: 'Debtors Control' } },
               { accountName: { contains: 'Accounts Receivable' }, accountType: 'Current Asset' },
             ],
@@ -1150,7 +1160,7 @@ export class BalanceSheetService {
       const creditorsAccount = await prisma.chartOfAccounts.findFirst({
         where: {
           OR: [
-            { accountNo: '2000' },
+            { accountNo: BALANCE_SHEET_AP_NO },
             { accountName: { contains: 'Creditors Control' } },
             { accountName: { contains: 'Accounts Payable' }, accountType: 'Current Liability' }
           ],
@@ -1277,12 +1287,12 @@ export class BalanceSheetService {
       // Find the Accounts Receivable GL account
       const arAccount =
         (await prisma.chartOfAccounts.findFirst({
-          where: { accountNo: '1200', isActive: true },
+          where: { accountNo: BALANCE_SHEET_AR_NO, isActive: true },
         })) ||
         (await prisma.chartOfAccounts.findFirst({
           where: {
             OR: [
-              { accountNo: '1300' },
+              { accountNo: BALANCE_SHEET_AR_NO },
               { accountName: { contains: 'Debtors Control' } },
               { accountName: { contains: 'Accounts Receivable' }, accountType: 'Current Asset' },
             ],
@@ -1341,7 +1351,7 @@ export class BalanceSheetService {
       const apAccount = await prisma.chartOfAccounts.findFirst({
         where: {
           OR: [
-            { accountNo: '2000' },
+            { accountNo: BALANCE_SHEET_AP_NO },
             { accountName: { contains: 'Creditors Control' } },
             { accountName: { contains: 'Accounts Payable' }, accountType: 'Current Liability' }
           ],

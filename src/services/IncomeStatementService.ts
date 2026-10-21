@@ -3,6 +3,10 @@ import { PrismaClient, ChartOfAccounts, JournalEntryLine } from "@prisma/client"
 import { prisma } from "../utils/database";
 import { Decimal } from "decimal.js";
 import { baseContext, isBaseReport, toBaseAmounts, journalsToBase, baseCurrencyRow } from "../utils/baseCurrencyAmounts";
+import { configuredChartOfAccountsNumber, COA_KEYS } from "../config/chartOfAccountsMapping";
+
+const INCOME_VAT_INPUT_NO = configuredChartOfAccountsNumber(COA_KEYS.VAT_INPUT, "1101");
+const INCOME_VAT_OUTPUT_NO = configuredChartOfAccountsNumber(COA_KEYS.VAT_OUTPUT, "2100");
 
 export interface IncomeStatementParams {
   startDate: Date;
@@ -612,7 +616,7 @@ export class IncomeStatementService {
         OR: [
           { accountName: { contains: 'VAT Input' } },
           { accountName: { contains: 'VAT Output' } },
-          { accountNo: { in: ['2100', '2110'] } }, // Common VAT account numbers
+          { accountNo: { in: [INCOME_VAT_INPUT_NO, INCOME_VAT_OUTPUT_NO, '2110'] } }, // Legacy VAT fallback retained
           { 
             accountName: { contains: 'VAT' },
             accountType: { in: ['Current Liability', 'Current Asset'] }
