@@ -15,6 +15,38 @@ import { Readable } from "stream";
 const googleCalendarService = new GoogleCalendarService();
 
 export const eventController = {
+  // Public tracking pixel. This records an image load, which is a useful
+  // signal but not a guarantee because mail clients may block or prefetch it.
+  async trackInvitationOpen(req: Request, res: Response) {
+    const pixel = Buffer.from("R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=", "base64");
+    res.set({ "Content-Type": "image/gif", "Content-Length": pixel.length, "Cache-Control": "no-store, no-cache, must-revalidate" });
+    res.status(200).end(pixel);
+    try {
+      const guest = await prisma.eventGuest.findUnique({
+        where: { invitationToken: req.params.invitationToken },
+        select: { id: true, openedAt: true },
+      });
+      if (guest) await prisma.eventGuest.update({
+        where: { invitationToken: req.params.invitationToken },
+        data: { openedAt: guest.openedAt || new Date(), lastOpenedAt: new Date(), openCount: { increment: 1 } },
+      });
+    } catch (error) {
+      // Keep the pixel response successful even for stale/invalid tokens.
+      console.warn("Could not record invitation open:", error);
+    }
+  },
+  async trackInvitationClick(req: Request, res: Response) {
+    const status = String(req.query.status || "").toLowerCase();
+    const portal = process.env.EVENTS_PORTAL_URL || process.env.FRONTEND_URL || "http://localhost:3001";
+    const target = `${portal.replace(/\/+$/, "")}/events/rsvp/${req.params.invitationToken}${status ? `?status=${encodeURIComponent(status)}` : ""}`;
+    try {
+      const guest = await prisma.eventGuest.findUnique({ where: { invitationToken: req.params.invitationToken }, select: { id: true, clickedAt: true } });
+      if (guest) await prisma.eventGuest.update({ where: { id: guest.id }, data: { clickedAt: guest.clickedAt || new Date(), lastClickedAt: new Date(), clickCount: { increment: 1 } } });
+    } catch (error) {
+      console.warn("Could not record invitation click:", error);
+    }
+    res.redirect(302, target);
+  },
   // Create a new event with enhanced features
   async createEvent(req: AuthRequest, res: Response) {
     try {
@@ -436,6 +468,7 @@ export const eventController = {
           email,
           phone,
           name,
+          salutation: asString(r.salutation || r.honorific || r.prefix),
           company: asString(r.company || r.organization || r.org),
           title: asString(r.title || r.role || r.position),
         };
@@ -576,11 +609,12 @@ export const eventController = {
     try {
       const format = String((req.query as any)?.format || "xlsx").toLowerCase();
 
-      const headers = ["name", "email", "phone", "company", "title"];
+      const headers = ["name", "email", "salutation", "phone", "company", "title"];
       const exampleRows = [
         {
           name: "Jane Doe",
           email: "jane.doe@example.com",
+          salutation: "Ms",
           phone: "+263771234567",
           company: "Arcus AI Pvt Ltd",
           title: "CFO",
@@ -588,6 +622,7 @@ export const eventController = {
         {
           name: "John Smith",
           email: "john.smith@example.com",
+          salutation: "Mr",
           phone: "+263774567890",
           company: "Example Co",
           title: "CEO",

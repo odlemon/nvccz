@@ -169,6 +169,14 @@ const MANAGER_ROLES = new Set([
   "Monitoring & Evaluation Officer",
 ]);
 
+// Marketing staff are not performance-management users. They may retain
+// self-service/timesheet access, but must not receive the Performance menu or
+// any Performance page/action grant through this migration.
+const PERFORMANCE_EXCLUDED_ROLES = new Set([
+  "Marketing Officer",
+  "Marketing Member",
+]);
+
 /** Local scratch roles created by verification runs — never granted anything. */
 const isScratchRole = (name: string) => /^local_dev_verify_/.test(name);
 
@@ -203,8 +211,11 @@ function appendPermission(permissions: unknown, key: string): any[] {
     }
 
     const have = permNames(role.permissions);
-    const wanted = [SELF_SERVICE_KEY, ...PERFORMANCE_VIEW_KEYS];
-    if (MANAGER_ROLES.has(role.name)) wanted.push(MANAGE_KEY, ...PERFORMANCE_MANAGE_KEYS);
+    const wanted = [SELF_SERVICE_KEY];
+    if (!PERFORMANCE_EXCLUDED_ROLES.has(role.name)) {
+      wanted.push(...PERFORMANCE_VIEW_KEYS);
+      if (MANAGER_ROLES.has(role.name)) wanted.push(MANAGE_KEY, ...PERFORMANCE_MANAGE_KEYS);
+    }
 
     const missing = wanted.filter((k) => !have.includes(k));
     if (missing.length === 0) {

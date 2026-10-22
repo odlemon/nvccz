@@ -47,6 +47,8 @@ const upload = multer({ storage: multer.memoryStorage() });
  *         description: Invalid invitation token
  */
 router.post("/rsvp/:invitationToken", eventController.handleRSVP);
+router.get("/rsvp/:invitationToken/open.gif", eventController.trackInvitationOpen);
+router.get("/rsvp/:invitationToken/click", eventController.trackInvitationClick);
 
 /**
  * @swagger

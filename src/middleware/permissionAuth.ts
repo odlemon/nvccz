@@ -83,7 +83,12 @@ export function requireCeoOrAdmin() {
       return;
     }
     const roleCode = String(req.user.roleCode || "").trim().toUpperCase();
-    if (!["CEO", "ADMIN", "ADMINISTRATOR", "SYSADMIN"].includes(roleCode)) {
+    const roleName = String((req.user as any).role?.name || "")
+      .trim()
+      .toUpperCase()
+      .replace(/\s+/g, "_");
+    const administrators = ["CEO", "ADMIN", "ADMINISTRATOR", "SYSADMIN", "SYSTEM_ADMIN", "SYSTEM_ADMINISTRATOR"];
+    if (!administrators.includes(roleCode) && !administrators.includes(roleName)) {
       res.status(403).json({ success: false, message: "Only the CEO or an administrator may view or manage user access." });
       return;
     }

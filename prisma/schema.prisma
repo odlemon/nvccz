@@ -561,10 +561,20 @@ model EventGuest {
   eventId             String
   email               String
   name                String
+  salutation          String?
   phone               String?
   company             String?
   title               String?
   invitationToken     String          @unique
+  invitationSentAt    DateTime?
+  deliveryStatus      String          @default("PENDING")
+  deliveryError       String?         @db.Text
+  openedAt            DateTime?
+  lastOpenedAt        DateTime?
+  openCount           Int             @default(0)
+  clickedAt           DateTime?
+  lastClickedAt       DateTime?
+  clickCount          Int             @default(0)
   rsvpStatus          RSVPStatus      @default(PENDING)
   rsvpRespondedAt     DateTime?
   rsvpNotes           String?         @db.Text

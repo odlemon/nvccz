@@ -38,6 +38,7 @@ import {
 } from "../utils/newsletterEmailLayout";
 import { buildVendorRfqResponsePageUrl } from "../utils/vendorRfqEmailLinks";
 import { buildVendorPoInvoiceResponsePageUrl } from "../utils/vendorPoInvoiceEmailLinks";
+import { getEventsPortalUrl } from "../utils/eventsPortal";
 
 export interface EmailNotificationData {
   applicantName: string;
@@ -62,17 +63,22 @@ export class EmailNotificationService {
     const cid = "zb-events-logo@nvccz";
     const branding: EmailBranding = {
       ...baseBranding,
-      companyName: process.env.EVENTS_BRAND_NAME || "ZB",
+      companyName:
+        process.env.EVENTS_BRAND_NAME ||
+        (process.env.NODE_ENV === "production" ? process.env.COMPANY_NAME_SHORT || "NVCCZ" : "ZB"),
       logoUrl: `cid:${cid}`,
       addressLines: [],
       contactEmail: null,
       contactPhone: null,
-      website: process.env.EVENTS_BRAND_WEBSITE || "https://zb.co.zw",
+      website:
+        process.env.EVENTS_BRAND_WEBSITE ||
+        (process.env.NODE_ENV === "production" ? getEventsPortalUrl() : "https://zb.co.zw"),
     };
 
-    const logoPath =
-      process.env.EVENTS_BRAND_LOGO_PATH ||
-      path.resolve(process.cwd(), "src/assets/events/zb-logo.png");
+    const logoPath = process.env.EVENTS_BRAND_LOGO_PATH ||
+      (process.env.NODE_ENV === "production"
+        ? ""
+        : path.resolve(process.cwd(), "src/assets/events/zb-logo.png"));
     try {
       const content = readFileSync(logoPath);
       return {
@@ -4661,7 +4667,7 @@ export class EmailNotificationService {
         </style>`;
 
     const bodyInner = `
-            <p>Dear ${data.guestName},</p>
+            <p>Dear ${data.guestSalutation ? `${data.guestSalutation} ` : ""}${data.guestName},</p>
             <p>You have been invited to attend an event organized by ${branding.companyName}.</p>
             <div class="event-details">
               <h3>📅 Event Details</h3>
@@ -4673,12 +4679,14 @@ export class EmailNotificationService {
             <div class="rsvp-section">
               <h3>📝 Please RSVP</h3>
               <p>Click one of the buttons below to respond to this invitation:</p>
-              <a href="${process.env.EVENTS_PORTAL_URL || "http://app.kyntaro.com"}/events/rsvp/${data.invitationToken}?status=accepted" class="rsvp-button">✅ Accept</a>
-              <a href="${process.env.EVENTS_PORTAL_URL || "http://app.kyntaro.com"}/events/rsvp/${data.invitationToken}?status=declined" class="rsvp-button decline">❌ Decline</a>
-              <a href="${process.env.EVENTS_PORTAL_URL || "http://app.kyntaro.com"}/events/rsvp/${data.invitationToken}?status=maybe" class="rsvp-button maybe">🤔 Maybe</a>
+              <a href="${(process.env.API_PUBLIC_BASE_URL || process.env.BASE_URL || process.env.API_URL || "http://localhost:3009/api").replace(/\/+$/, "")}/events/rsvp/${data.invitationToken}/click?status=accepted" class="rsvp-button">✅ Accept</a>
+              <a href="${(process.env.API_PUBLIC_BASE_URL || process.env.BASE_URL || process.env.API_URL || "http://localhost:3009/api").replace(/\/+$/, "")}/events/rsvp/${data.invitationToken}/click?status=declined" class="rsvp-button decline">❌ Decline</a>
+              <a href="${(process.env.API_PUBLIC_BASE_URL || process.env.BASE_URL || process.env.API_URL || "http://localhost:3009/api").replace(/\/+$/, "")}/events/rsvp/${data.invitationToken}/click?status=maybe" class="rsvp-button maybe">🤔 Maybe</a>
             </div>
             <p><strong>Note:</strong> This invitation is personalized for you. Please use the RSVP links above to respond.</p>
             <p>We look forward to seeing you at the event!</p>`;
+
+    const trackingPixel = `${(process.env.API_PUBLIC_BASE_URL || process.env.BASE_URL || process.env.API_URL || "http://localhost:3009/api").replace(/\/+$/, "")}/events/rsvp/${data.invitationToken}/open.gif`;
 
     return EmailNotificationService.composeNewsletterTransactionalHtml({
       branding,
@@ -4686,7 +4694,7 @@ export class EmailNotificationService {
       preheader: `${data.eventTitle} — ${branding.companyName}`,
       emailHeading: "Event invitation",
       headerTagline: "Events",
-      bodyInnerHtml: bodyInner,
+      bodyInnerHtml: `${bodyInner}<img src="${trackingPixel}" width="1" height="1" alt="" style="display:block;width:1px;height:1px;border:0;" />`,
       teamLabel: "Events Team",
       extraHeadInner,
     });

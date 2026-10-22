@@ -31,6 +31,7 @@ export interface EventCreationData {
 export interface GuestData {
   email: string;
   name: string;
+  salutation?: string;
   phone?: string;
   company?: string;
   title?: string;
@@ -52,6 +53,7 @@ export interface BudgetItemData {
   notes?: string;
 }
 
+// Invitation delivery/open tracking is persisted on EventGuest.
 export class EventService {
   /**
    * Create a new event with enhanced features
@@ -267,6 +269,7 @@ export class EventService {
               eventId,
               email: guest.email,
               name: guest.name,
+              salutation: guest.salutation,
               phone: guest.phone,
               company: guest.company,
               title: guest.title,
@@ -346,6 +349,7 @@ export class EventService {
       try {
         await EmailNotificationService.sendEventInvitationEmail({
           guestName: guest.name,
+          guestSalutation: guest.salutation,
           guestEmail: guest.email,
           eventTitle: event.title,
           eventDate: event.startDate,
@@ -353,9 +357,17 @@ export class EventService {
           invitationToken: guest.invitationToken,
           rsvpDeadline: event.rsvpDeadline,
         });
+        await prisma.eventGuest.update({
+          where: { id: guest.id },
+          data: { invitationSentAt: new Date(), deliveryStatus: "ACCEPTED", deliveryError: null },
+        });
         results.push({ guestId: guest.id, email: guest.email, status: "SENT" });
       } catch (emailError: any) {
         console.error(`Failed to send invitation to ${guest.email}:`, emailError);
+        await prisma.eventGuest.update({
+          where: { id: guest.id },
+          data: { deliveryStatus: "FAILED", deliveryError: emailError?.message || "Email delivery failed" },
+        }).catch((updateError) => console.error(`Failed to record delivery status for ${guest.email}:`, updateError));
         results.push({
           guestId: guest.id,
           email: guest.email,
