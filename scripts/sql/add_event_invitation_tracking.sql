@@ -9,8 +9,6 @@ SET @sql = IF((SELECT COUNT(*) FROM information_schema.columns WHERE table_schem
   'ALTER TABLE event_guests ADD COLUMN invitationSentAt DATETIME(3) NULL', 'SELECT 1');
 PREPARE stmt FROM @sql; EXECUTE stmt; DEALLOCATE PREPARE stmt;
 
-UPDATE event_guests SET deliveryStatus='ACCEPTED' WHERE deliveryStatus='SENT';
-
 SET @sql = IF((SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=@db_name AND table_name='event_guests' AND column_name='clickedAt')=0,
   'ALTER TABLE event_guests ADD COLUMN clickedAt DATETIME(3) NULL', 'SELECT 1');
 PREPARE stmt FROM @sql; EXECUTE stmt; DEALLOCATE PREPARE stmt;
@@ -42,3 +40,5 @@ PREPARE stmt FROM @sql; EXECUTE stmt; DEALLOCATE PREPARE stmt;
 SET @sql = IF((SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=@db_name AND table_name='event_guests' AND column_name='openCount')=0,
   'ALTER TABLE event_guests ADD COLUMN openCount INTEGER NOT NULL DEFAULT 0', 'SELECT 1');
 PREPARE stmt FROM @sql; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+UPDATE event_guests SET deliveryStatus='ACCEPTED' WHERE deliveryStatus='SENT';
