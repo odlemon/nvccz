@@ -1,5 +1,6 @@
 //@ts-nocheck
 import { emailTransport, getFromAddress } from "../config/email.config";
+import nodemailer from "nodemailer";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import {
@@ -49,6 +50,127 @@ export interface EmailNotificationData {
   additionalInfo?: any;
 }
 
+function isDailyLimitResponse(response: any, body: any): boolean {
+  const details = body?.error?.details ?? body?.details ?? [];
+  const dailyLimitCodes = new Set(["SM_133", "SMI_115"]);
+  return response?.status === 403 && Array.isArray(details) && details.some((item: any) =>
+    dailyLimitCodes.has(String(item?.code || ""))
+      && /trial mail sending limit|per day limit exhausted/i.test(String(item?.message || ""))
+  );
+}
+
+async function sendEventsEmailWithLimitFallback(options: any, apiPayload: any): Promise<any> {
+  try {
+    const result = await emailTransport.sendMail(options);
+    if (!Array.isArray(result.accepted) || result.accepted.length === 0) {
+      throw new Error(result.response || "Events email was not accepted by the primary mail server");
+    }
+    return result;
+  } catch (primaryError: any) {
+    const primaryMessage = String(primaryError?.message || primaryError || "");
+    if (!/5\.1\.8|sender org blocked/i.test(primaryMessage)) throw primaryError;
+
+    const primaryApiKey = process.env.ZEPTO_SMTP_KEY?.trim();
+    if (!primaryApiKey) throw primaryError;
+
+    let response: any;
+    let responseBody: any;
+    try {
+      response = await fetch("https://cpaas.zoho.com/v1.1/email", {
+        method: "POST",
+        headers: {
+          Authorization: `Zoho-enczapikey ${primaryApiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(apiPayload),
+        signal: AbortSignal.timeout(30000),
+      });
+      responseBody = await response.json();
+    } catch (probeError: any) {
+      throw new Error(`Primary SMTP rejected the Events email and the CPaaS limit check failed: ${probeError?.message || probeError}`);
+    }
+
+    if (response.ok && String(responseBody?.message || "").toLowerCase() === "ok") {
+      return {
+        accepted: [apiPayload.to[0].email_address.address],
+        rejected: [],
+        messageId: responseBody?.request_id || null,
+        response: "Accepted by Zoho CPaaS API",
+      };
+    }
+
+    if (!isDailyLimitResponse(response, responseBody)) {
+      const providerMessage = String(responseBody?.error?.message || responseBody?.message || "CPaaS did not report a daily sending limit");
+      throw new Error(`Primary SMTP rejected the Events email; fallback is limited to daily quota exhaustion. ${providerMessage}`);
+    }
+
+    const host = process.env.EVENTS_LIMIT_FALLBACK_SMTP_HOST?.trim();
+    const port = Number(process.env.EVENTS_LIMIT_FALLBACK_SMTP_PORT || 587);
+    const user = process.env.EVENTS_LIMIT_FALLBACK_SMTP_USER?.trim();
+    const pass = process.env.EVENTS_LIMIT_FALLBACK_SMTP_KEY?.trim();
+    const fallbackAddress = process.env.EVENTS_LIMIT_FALLBACK_FROM_ADDRESS?.trim();
+    if (!host || !user || !pass || !fallbackAddress) {
+      throw new Error("The primary Events mail limit is exhausted and the Events limit fallback is not fully configured.");
+    }
+
+    const fallbackTransport = nodemailer.createTransport({
+      host,
+      port,
+      secure: port === 465,
+      requireTLS: port !== 465,
+      connectionTimeout: 20000,
+      greetingTimeout: 20000,
+      socketTimeout: 30000,
+      auth: { user, pass },
+      tls: { rejectUnauthorized: false, minVersion: "TLSv1.2" },
+    });
+    try {
+      console.warn("[EventsEmail] Primary Zoho daily limit reached; using the configured ZB Events fallback sender.");
+      const fallbackResult = await fallbackTransport.sendMail({
+        ...options,
+        from: `\"ZB Events Team\" <${fallbackAddress}>`,
+      });
+      if (!Array.isArray(fallbackResult.accepted) || fallbackResult.accepted.length === 0) {
+        throw new Error(fallbackResult.response || "Fallback mail server did not accept the Events email");
+      }
+      return fallbackResult;
+    } finally {
+      fallbackTransport.close();
+    }
+  }
+}
+
+function buildZohoEventsApiPayload(input: {
+  from: { name: string; address: string };
+  to: { name: string; address: string };
+  subject: string;
+  html: string;
+  attachments: NewsletterInlineAttachment[];
+}): any {
+  const inlineImages: any[] = [];
+  const attachments: any[] = [];
+  for (const item of input.attachments || []) {
+    const content = Buffer.isBuffer(item.content) ? item.content : Buffer.from(item.content as any);
+    const asset = {
+      name: item.filename,
+      mime_type: item.contentType || "application/octet-stream",
+      content: content.toString("base64"),
+    };
+    if (item.cid) inlineImages.push({ ...asset, cid: item.cid });
+    else attachments.push(asset);
+  }
+  return {
+    from: input.from,
+    to: [{ email_address: input.to }],
+    subject: input.subject,
+    htmlbody: input.html,
+    ...(attachments.length ? { attachments } : {}),
+    ...(inlineImages.length ? { inline_images: inlineImages } : {}),
+    track_clicks: false,
+    track_opens: false,
+  };
+}
+
 export class EmailNotificationService {
   /**
    * Events mail uses the ZB letterhead rather than the accounting profile
@@ -64,21 +186,17 @@ export class EmailNotificationService {
     const branding: EmailBranding = {
       ...baseBranding,
       companyName:
-        process.env.EVENTS_BRAND_NAME ||
-        (process.env.NODE_ENV === "production" ? process.env.COMPANY_NAME_SHORT || "NVCCZ" : "ZB"),
+        (process.env.EVENTS_BRAND_NAME || "ZB"),
       logoUrl: `cid:${cid}`,
       addressLines: [],
       contactEmail: null,
       contactPhone: null,
       website:
-        process.env.EVENTS_BRAND_WEBSITE ||
-        (process.env.NODE_ENV === "production" ? getEventsPortalUrl() : "https://zb.co.zw"),
+        process.env.EVENTS_BRAND_WEBSITE || "https://zb.co.zw",
     };
 
     const logoPath = process.env.EVENTS_BRAND_LOGO_PATH ||
-      (process.env.NODE_ENV === "production"
-        ? ""
-        : path.resolve(process.cwd(), "src/assets/events/zb-logo.png"));
+      path.resolve(process.cwd(), "src/assets/events/zb-logo.png");
     try {
       const content = readFileSync(logoPath);
       return {
@@ -4539,23 +4657,61 @@ export class EmailNotificationService {
   }
 
   /**
-   * Send event invitation email
+   * Send the fixed ZB Save the Date artwork as the announcement email.
+   * This message intentionally has no RSVP links or tracking pixel.
+   */
+  static async sendEventAnnouncementEmail(data: any): Promise<void> {
+    const artwork = this.getEventSaveDateAttachments();
+    const from = getFromAddress('events');
+    const subject = `Save the date: ${data.eventTitle} - ZB Events`;
+    const html = this.getEventAnnouncementTemplate(data);
+    const options = {
+      from: `"${from.name}" <${from.address}>`,
+      to: `"${data.guestName}" <${data.guestEmail}>`,
+      subject,
+      html,
+      attachments: artwork,
+    };
+    const sendResult = await sendEventsEmailWithLimitFallback(options, buildZohoEventsApiPayload({
+      from,
+      to: { name: data.guestName, address: data.guestEmail },
+      subject,
+      html,
+      attachments: artwork,
+    }));
+
+    if (!Array.isArray(sendResult.accepted) || sendResult.accepted.length === 0) {
+      throw new Error(sendResult.response || "Announcement email was not accepted by the mail server");
+    }
+  }
+
+  /**
+   * Send personalized official event invitation with RSVP links.
    */
   static async sendEventInvitationEmail(data: any): Promise<void> {
     try {
-      const baseBranding = await getEmailBrandingCached();
-      const { branding, attachments } = this.getEventsEmailBranding(baseBranding);
-      const subject = `You're Invited: ${data.eventTitle} - ${branding.companyName}`;
-      const htmlContent = this.getEventInvitationTemplate(data, branding);
-      
+      const attachments = this.getEventInvitationArtworkAttachments();
+      const subject = `You're Invited: ${data.eventTitle} - ZB Events`;
+      const htmlContent = this.getZBEventInvitationArtworkTemplate(data);
       const from = getFromAddress('events');
-      await emailTransport.sendMail({
+      const options = {
         from: `"${from.name}" <${from.address}>`,
         to: `"${data.guestName}" <${data.guestEmail}>`,
         subject: subject,
         html: htmlContent,
-        attachments: attachments.length ? attachments : undefined,
-      });
+        attachments,
+      };
+      const sendResult = await sendEventsEmailWithLimitFallback(options, buildZohoEventsApiPayload({
+        from,
+        to: { name: data.guestName, address: data.guestEmail },
+        subject,
+        html: htmlContent,
+        attachments,
+      }));
+
+      if (!Array.isArray(sendResult.accepted) || sendResult.accepted.length === 0) {
+        throw new Error(sendResult.response || "Invitation email was not accepted by the mail server");
+      }
 
       console.log(`Event invitation email sent to ${data.guestEmail}`);
     } catch (error) {
@@ -4600,7 +4756,7 @@ export class EmailNotificationService {
       const subject = `Budget Approved: ${data.eventTitle} - ${branding.companyName}`;
       const htmlContent = this.getBudgetApprovalTemplate(data, branding);
       
-      const from = getFromAddress('finance');
+      const from = getFromAddress('events');
       await emailTransport.sendMail({
         from: `"${from.name}" <${from.address}>`,
         to: `"${data.organizerName}" <${data.organizerEmail}>`,
@@ -4666,27 +4822,31 @@ export class EmailNotificationService {
           }
         </style>`;
 
+    const esc = (value: unknown) => String(value ?? "").replace(/[&<>\"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]!);
+    const apiBase = this.getEventTrackingApiBase();
+    const recipientName = esc(data.guestName || "Guest");
+    const greeting = [data.guestSalutation, recipientName].filter(Boolean).map((part) => esc(part)).join(" ");
+    const rsvpUrl = (status: string) => `${apiBase}/events/rsvp/${encodeURIComponent(data.invitationToken)}/click?status=${encodeURIComponent(status)}`;
     const bodyInner = `
-            <p>Dear ${data.guestSalutation ? `${data.guestSalutation} ` : ""}${data.guestName},</p>
-            <p>You have been invited to attend an event organized by ${branding.companyName}.</p>
+            <p>Dear ${greeting},</p>
+            <p>You have been invited to attend <strong>${esc(data.eventTitle)}</strong>.</p>
             <div class="event-details">
               <h3>📅 Event Details</h3>
-              <p><strong>Event:</strong> ${data.eventTitle}</p>
-              <p><strong>Date & Time:</strong> ${eventDate}</p>
-              ${data.eventLocation ? `<p><strong>Location:</strong> ${data.eventLocation}</p>` : ""}
-              ${data.rsvpDeadline ? `<p><strong>RSVP Deadline:</strong> ${new Date(data.rsvpDeadline).toLocaleDateString()}</p>` : ""}
+              <p><strong>Event:</strong> ${esc(data.eventTitle)}</p>
+              <p><strong>Date &amp; Time:</strong> ${esc(eventDate)}</p>
+              ${data.eventLocation ? `<p><strong>Location:</strong> ${esc(data.eventLocation)}</p>` : ""}
+              ${data.rsvpDeadline ? `<p><strong>RSVP Deadline:</strong> ${esc(new Date(data.rsvpDeadline).toLocaleDateString())}</p>` : ""}
             </div>
             <div class="rsvp-section">
               <h3>📝 Please RSVP</h3>
               <p>Click one of the buttons below to respond to this invitation:</p>
-              <a href="${(process.env.API_PUBLIC_BASE_URL || process.env.BASE_URL || process.env.API_URL || "http://localhost:3009/api").replace(/\/+$/, "")}/events/rsvp/${data.invitationToken}/click?status=accepted" class="rsvp-button">✅ Accept</a>
-              <a href="${(process.env.API_PUBLIC_BASE_URL || process.env.BASE_URL || process.env.API_URL || "http://localhost:3009/api").replace(/\/+$/, "")}/events/rsvp/${data.invitationToken}/click?status=declined" class="rsvp-button decline">❌ Decline</a>
-              <a href="${(process.env.API_PUBLIC_BASE_URL || process.env.BASE_URL || process.env.API_URL || "http://localhost:3009/api").replace(/\/+$/, "")}/events/rsvp/${data.invitationToken}/click?status=maybe" class="rsvp-button maybe">🤔 Maybe</a>
+              <a href="${rsvpUrl("accepted")}" class="rsvp-button">✅ Accept</a>
+              <a href="${rsvpUrl("declined")}" class="rsvp-button decline">❌ Decline</a>
+              <a href="${rsvpUrl("maybe")}" class="rsvp-button maybe">🤔 Maybe</a>
             </div>
-            <p><strong>Note:</strong> This invitation is personalized for you. Please use the RSVP links above to respond.</p>
             <p>We look forward to seeing you at the event!</p>`;
 
-    const trackingPixel = `${(process.env.API_PUBLIC_BASE_URL || process.env.BASE_URL || process.env.API_URL || "http://localhost:3009/api").replace(/\/+$/, "")}/events/rsvp/${data.invitationToken}/open.gif`;
+    const trackingPixel = `${(process.env.API_PUBLIC_BASE_URL || process.env.BASE_URL || process.env.API_URL || "http://localhost:3009/api").replace(/\/+$/, "")}/events/rsvp/${encodeURIComponent(data.invitationToken)}/open.gif`;
 
     return EmailNotificationService.composeNewsletterTransactionalHtml({
       branding,
@@ -4695,9 +4855,112 @@ export class EmailNotificationService {
       emailHeading: "Event invitation",
       headerTagline: "Events",
       bodyInnerHtml: `${bodyInner}<img src="${trackingPixel}" width="1" height="1" alt="" style="display:block;width:1px;height:1px;border:0;" />`,
-      teamLabel: "Events Team",
+      teamLabel: "ZB Events Team",
       extraHeadInner,
     });
+  }
+
+  private static getEventAnnouncementTemplate(data: any): string {
+    const escape = (value: unknown) => String(value ?? "").replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]!);
+    const name = escape(data.guestName || "Guest");
+    const salutation = String(data.guestSalutation || "").trim().toLowerCase();
+    const honorific = salutation === "mrs" ? "Mrs" : salutation === "mr" ? "Mr" : "";
+    const greeting = `Dear ${honorific ? `${honorific} ` : ""}${name}`;
+
+    // Keep the approved illustrated artwork, but render the whole black panel
+    // as email HTML so the greeting is personal and the content is selectable.
+    return `<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1" /></head>
+      <body style="margin:0;padding:0;background:#ffffff;color:#f0f0f0;">
+      <table role="presentation" align="center" width="800" cellpadding="0" cellspacing="0" border="0" style="width:800px;max-width:800px;margin:0 auto;border-collapse:collapse;font-family:Arial,Helvetica,sans-serif;">
+        <tr><td colspan="3" style="padding:0;line-height:0;"><img src="cid:zb-gala-save-header-wide@nvccz" width="800" height="357" alt="ZB at 75 Stakeholder Appreciation Gala Dinner" style="display:block;width:800px;height:357px;border:0;" /></td></tr>
+        <tr>
+          <td width="340" height="465" valign="top" style="width:340px;height:465px;padding:0;line-height:0;"><img src="cid:zb-gala-save-girl-wide@nvccz" width="340" height="465" alt="ZB gala illustration" style="display:block;width:340px;height:465px;border:0;" /></td>
+          <td width="434" height="465" valign="top" style="width:434px;height:465px;padding:0;background:#050505;vertical-align:top;">
+            <table role="presentation" width="434" height="465" cellpadding="0" cellspacing="0" border="0" style="width:434px;height:465px;border:1px solid #c4c4c4;border-radius:19px;border-collapse:separate;background:#050505;">
+              <tr><td colspan="2" style="padding:15px 21px 0 21px;line-height:0;"><img src="cid:zb-gala-save-title-wide@nvccz" width="390" height="74" alt="Save the date" style="display:block;width:390px;height:74px;border:0;" /></td></tr>
+              <tr><td colspan="2" style="padding:18px 28px 0 28px;color:#eeeeee;font-size:17px;line-height:23px;white-space:nowrap;">${greeting}</td></tr>
+              <tr><td colspan="2" style="padding:22px 28px 0 28px;color:#eeeeee;font-size:17px;line-height:24px;">Please save the date for an evening<br />celebrating 75 years of shared progress,<br />partnership and trust.</td></tr>
+              <tr><td colspan="2" style="padding:18px 28px 29px 28px;"><div style="height:2px;background:#b9e86b;line-height:2px;font-size:2px;">&nbsp;</div></td></tr>
+              <tr><td width="132" style="padding:0 0 27px 28px;color:#b9e86b;font-size:17px;font-weight:700;white-space:nowrap;">Date</td><td style="padding:0 20px 27px 0;color:#dedede;font-size:16px;white-space:nowrap;">Saturday, 7 November 2026</td></tr>
+              <tr><td style="padding:0 0 27px 28px;color:#b9e86b;font-size:17px;font-weight:700;white-space:nowrap;">Time</td><td style="padding:0 20px 27px 0;color:#dedede;font-size:16px;white-space:nowrap;">6:30 p.m. for 7:00 p.m.</td></tr>
+              <tr><td style="padding:0 0 20px 28px;color:#b9e86b;font-size:17px;font-weight:700;white-space:nowrap;">Dress code</td><td style="padding:0 20px 20px 0;color:#dedede;font-size:16px;white-space:nowrap;">1950s vintage</td></tr>
+              <tr><td colspan="2" height="23" style="height:23px;padding:0;line-height:0;font-size:0;">&nbsp;</td></tr>
+            </table>
+          </td>
+          <td width="26" height="465" valign="top" style="width:26px;height:465px;padding:0;line-height:0;"><img src="cid:zb-gala-save-right-edge-wide@nvccz" width="26" height="465" alt="" style="display:block;width:26px;height:465px;border:0;" /></td>
+        </tr>
+        <tr><td colspan="3" style="padding:0;line-height:0;"><img src="cid:zb-gala-save-footer-wide@nvccz" width="800" height="243" alt="" style="display:block;width:800px;height:243px;border:0;" /></td></tr>
+        <tr><td colspan="3" style="padding:0;line-height:0;"><img src="cid:zb-gala-save-the-date-page-2@nvccz" width="800" alt="1950s vintage dress code inspiration" style="display:block;width:800px;height:auto;border:0;" /></td></tr>
+      </table></body></html>`;
+  }
+
+  private static getZBEventInvitationArtworkTemplate(data: any): string {
+    const escape = (value: unknown) => String(value ?? "").replace(/[&<>\"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '\"': "&quot;", "'": "&#39;" })[char]!);
+    const name = escape(data.guestName || "Guest");
+    const honorific = ["mr", "mrs"].includes(String(data.guestSalutation || "").trim().toLowerCase())
+      ? String(data.guestSalutation).trim().replace(/^./, (c: string) => c.toUpperCase())
+      : "Mr/Mrs";
+    const greeting = `Dear ${honorific} ${name},`;
+    const registrationUrl = `${this.getEventTrackingApiBase()}/events/rsvp/${encodeURIComponent(data.invitationToken)}/click`;
+    return `<!doctype html><html><body style="margin:0;padding:0;background:#f2f2f2;">
+      <div style="width:800px;max-width:800px;margin:0 auto;background:#fff;font-family:'DejaVu Sans',Verdana,Arial,sans-serif;color:#444444;">
+        <a href="${escape(registrationUrl)}" style="display:block;color:inherit;text-decoration:none;">
+          <img src="cid:zb-gala-invitation-header@nvccz" alt="ZB at 75 Stakeholder Appreciation Gala Dinner invitation" width="800" style="display:block;width:800px;height:auto;border:0;" />
+        </a>
+        <table role="presentation" width="800" cellpadding="0" cellspacing="0" border="0" style="width:800px;border-collapse:collapse;table-layout:fixed;">
+          <tr>
+            <td width="53" style="width:53px;background:#f4f4f2;padding:0;">&nbsp;</td>
+            <td width="694" style="width:694px;background:#ffffff;padding:0;">
+              <div style="padding:14px 34px 17px;font-family:'DejaVu Sans',Verdana,Arial,sans-serif;font-size:15px;line-height:22px;font-weight:400;color:#444444;text-align:left;">${greeting}</div>
+            </td>
+            <td width="53" style="width:53px;background:#f4f4f2;padding:0;">&nbsp;</td>
+          </tr>
+        </table>
+        <a href="${escape(registrationUrl)}" style="display:block;color:inherit;text-decoration:none;">
+          <img src="cid:zb-gala-invitation-body@nvccz" alt="Invitation details and registration" width="800" style="display:block;width:800px;height:auto;border:0;" />
+        </a>
+        <img src="cid:zb-gala-invitation-page-2@nvccz" alt="1950s Vintage Elegance dress code inspiration" width="800" style="display:block;width:800px;height:auto;border:0;" />
+        <p style="margin:0;padding:14px 12px;text-align:center;color:#526158;font-size:11px;">ZB Events Team</p>
+      </div></body></html>`;
+  }
+
+  private static getEventTrackingApiBase(): string {
+    const configured = process.env.EVENTS_TRACKING_API_BASE_URL?.trim()
+      || process.env.API_PUBLIC_BASE_URL?.trim()
+      || process.env.BASE_URL?.trim()
+      || process.env.API_URL?.trim()
+      || `http://127.0.0.1:${process.env.PORT || 3019}/api`;
+    const base = configured.replace(/\/+$/, "");
+    return /\/api$/i.test(base) ? base : `${base}/api`;
+  }
+
+  private static getEventInvitationArtworkAttachments(): NewsletterInlineAttachment[] {
+    const assetsDir = path.resolve(process.cwd(), "src/assets/events");
+    const names = ["zb-gala-invitation-header", "zb-gala-invitation-body", "zb-gala-invitation-page-2"];
+    return names.map((name) => ({
+      filename: `${name}.jpg`, content: readFileSync(path.join(assetsDir, `${name}.jpg`)),
+      cid: `${name.replace("zb-gala-invitation-", "zb-gala-invitation-")}@nvccz`,
+      contentType: "image/jpeg", contentDisposition: "inline",
+    }));
+  }
+
+  /** Inline page artwork from the approved ZB gala save-the-date PDF. */
+  private static getEventSaveDateAttachments(): NewsletterInlineAttachment[] {
+    const assetsDir = path.resolve(process.cwd(), "src/assets/events");
+    return [
+      ["zb-gala-save-header-wide", "zb-gala-save-header-wide"],
+      ["zb-gala-save-girl-wide", "zb-gala-save-girl-wide"],
+      ["zb-gala-save-right-edge-wide", "zb-gala-save-right-edge-wide"],
+      ["zb-gala-save-footer-wide", "zb-gala-save-footer-wide"],
+      ["zb-gala-save-title-wide", "zb-gala-save-title-wide"],
+      ["zb-gala-save-the-date-2", "zb-gala-save-the-date-page-2"],
+    ].map(([filename, cid]) => ({
+      filename: `${filename}.jpg`,
+      content: readFileSync(path.join(assetsDir, `${filename}.jpg`)),
+      cid: `${cid}@nvccz`,
+      contentType: "image/jpeg",
+      contentDisposition: "inline",
+    }));
   }
 
   /**

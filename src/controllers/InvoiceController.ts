@@ -139,7 +139,8 @@ export class InvoiceController {
         currencyId,
         startDate,
         endDate,
-        status
+        status,
+        search
       } = req.query;
 
       const params = {
@@ -149,7 +150,8 @@ export class InvoiceController {
         currencyId: currencyId as string,
         startDate: startDate ? new Date(startDate as string) : undefined,
         endDate: endDate ? new Date(endDate as string) : undefined,
-        status: status as string
+        status: status as string,
+        search: search as string
       };
 
       const result = await InvoiceService.getInvoices(params);
@@ -383,4 +385,4 @@ export class InvoiceController {
       );
     }
   }
-} 
+}

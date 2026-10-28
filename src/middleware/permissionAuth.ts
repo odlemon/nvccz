@@ -3,6 +3,44 @@ import { Request, Response, NextFunction } from "express";
 import { userHasEffectivePermission } from "../config/cfoModulePermissions";
 import { AuthRequest, authorize } from "./authenticate";
 import { isExternalPortalUser } from "../utils/portalAuth";
+import { RbacService } from "../services/RbacService";
+
+/**
+ * Portfolio feature gate. With no active Portfolio policy it deliberately
+ * delegates to the route's existing legacy role/data-scope checks. Once a
+ * policy is active, an explicit false is authoritative and cannot be rescued
+ * by a legacy role allowlist.
+ */
+export function requirePortfolioPermission(resource: string, action: string, legacyRoles?: string[]) {
+  return async (req: AuthRequest, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      const access = await RbacService.effectivePortfolio(req.user);
+      if (access.source === "configured") {
+        const allowed = access.permissions[`portfolio.${resource}.${action}`] === true || access.permissions[`portfolio.${resource}.manage`] === true;
+        if (!allowed) {
+          res.status(403).json({ success: false, code: "PORTFOLIO_PERMISSION_DENIED", message: "Portfolio permission denied." });
+          return;
+        }
+        next();
+        return;
+      }
+      if (access.source === "protected-admin") {
+        next();
+        return;
+      }
+      // Preserve the old role-code gate only for roles that have no configured
+      // Portfolio policy yet. Once a policy is configured, its grant is the
+      // authoritative check and legacy role names cannot override it.
+      if (legacyRoles?.length) {
+        authorize(legacyRoles)(req, res, next);
+        return;
+      }
+      next();
+    } catch (_error) {
+      res.status(503).json({ success: false, code: "PORTFOLIO_AUTHORIZATION_UNAVAILABLE", message: "Portfolio authorization is temporarily unavailable." });
+    }
+  };
+}
 
 export { authorize };
 

@@ -113,7 +113,7 @@ export function renderTransactionalEmailHeaderRows(
   const tagline = clean(opts.headerTagline) || "Notification";
   const heading = clean(opts.emailHeading) || "Update";
   const logoTag = branding.logoUrl
-    ? `<img src="${escapeAttrForEmail(branding.logoUrl)}" alt="${escapeHtmlForEmail(branding.companyName)}" width="64" height="64" style="width:64px;height:64px;border-radius:999px;object-fit:cover;display:inline-block;border:2px solid rgba(255,255,255,0.6);" />`
+    ? `<img src="${escapeAttrForEmail(branding.logoUrl)}" alt="${escapeHtmlForEmail(branding.companyName)}" width="112" height="56" style="display:block;width:112px;height:56px;object-fit:contain;border:0;border-radius:0;" />`
     : "";
   return (
     buildNewsletterHeaderTr(branding, {

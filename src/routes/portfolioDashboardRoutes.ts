@@ -2,6 +2,7 @@
 import { Router } from "express";
 import { PortfolioDashboardController } from "../controllers/PortfolioDashboardController";
 import { authenticate } from "../middleware/authenticate";
+import { requirePortfolioPermission } from "../middleware/permissionAuth";
 
 const router = Router();
 
@@ -331,6 +332,7 @@ const router = Router();
 router.get(
   "/kpi-timeseries",
   authenticate,
+  requirePortfolioPermission("dashboard", "view"),
   PortfolioDashboardController.getKpiTimeSeries
 );
 
@@ -346,12 +348,14 @@ router.get(
 router.get(
   "/company/:portfolioCompanyId",
   authenticate,
+  requirePortfolioPermission("companies", "view"),
   PortfolioDashboardController.getDashboardForCompany
 );
 
 router.get(
   "/",
   authenticate,
+  requirePortfolioPermission("dashboard", "view"),
   PortfolioDashboardController.getDashboard
 );
 

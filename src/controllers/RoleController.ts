@@ -33,9 +33,13 @@ export class RoleController {
       }
 
       // Create the role
+      const code = String(req.body?.code || name.toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_|_$/g, "")).slice(0, 64);
       const role = await prisma.role.create({
         data: {
-          name: name.toLowerCase(),
+          name: String(name).trim(),
+          code,
+          level: Number(req.body?.level) || 1,
+          department: String(req.body?.department || "General").trim(),
           description: description || null,
           permissions: permissions
         }

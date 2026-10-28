@@ -6,7 +6,7 @@
 import { Router, Response, NextFunction } from "express";
 import multer from "multer";
 import { authenticate } from "../middleware/authenticate";
-import { requireInternalStaffUser } from "../middleware/permissionAuth";
+import { requireInternalStaffUser, requirePortfolioPermission } from "../middleware/permissionAuth";
 import {
   FundraisingRequest,
   requireFundraisingView,
@@ -34,6 +34,7 @@ router.use(authenticate);
 // External portal accounts are refused the whole module rather than route by
 // route, so a new unguarded route cannot reopen the hole.
 router.use(requireInternalStaffUser());
+router.use(requirePortfolioPermission("deals", "view"));
 
 async function requireIrOpportunityView(req: FundraisingRequest, res: Response, next: NextFunction) {
   try {

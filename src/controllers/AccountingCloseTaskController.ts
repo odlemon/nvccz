@@ -71,6 +71,36 @@ export default class AccountingCloseTaskController {
     }
   }
 
+  static async assignTask(req: AuthRequest, res: Response) {
+    try {
+      const ownerId = req.body?.ownerId;
+      if (ownerId !== null && (typeof ownerId !== "string" || !ownerId.trim())) {
+        res.status(400).json({ success: false, message: "ownerId must be a user id or null" });
+        return;
+      }
+      const updated = await AccountingCloseTaskService.assignTask(req.params.taskId, ownerId);
+      res.json({ success: true, data: updated });
+    } catch (e: any) {
+      const status = typeof e?.statusCode === "number" ? e.statusCode : 500;
+      res.status(status).json({ success: false, message: e?.message ?? "Failed to assign close task" });
+    }
+  }
+
+  static async updateTaskDetails(req: AuthRequest, res: Response) {
+    try {
+      const { taskId } = req.params;
+      const body = req.body as { ownerId?: string | null; dueAt?: string | null };
+      const updated = await AccountingCloseTaskService.updateTaskDetails(taskId, {
+        ownerId: body && "ownerId" in body ? body.ownerId ?? null : undefined,
+        dueAt: body && "dueAt" in body ? body.dueAt ?? null : undefined,
+      });
+      res.json({ success: true, data: updated });
+    } catch (e: any) {
+      const status = typeof e?.statusCode === "number" ? e.statusCode : 500;
+      res.status(status).json({ success: false, message: e?.message ?? "Failed to update close task" });
+    }
+  }
+
   static async readiness(req: AuthRequest, res: Response) {
     try {
       res.json({ success: true, data: await AccountingCloseTaskService.readiness(req.params.fiscalPeriodId) });

@@ -6,8 +6,12 @@ import {
   DistributionController,
 } from "../controllers/LpFeesAndDistributionsController";
 import { authenticate } from "../middleware/authenticate";
+import { requirePortfolioPermission } from "../middleware/permissionAuth";
 
 const router = express.Router({ mergeParams: true });
+const portfolioView = requirePortfolioPermission("distributions", "view");
+const portfolioWrite = requirePortfolioPermission("distributions", "edit");
+router.use(authenticate, portfolioView);
 
 /**
  * @swagger
@@ -87,7 +91,7 @@ const router = express.Router({ mergeParams: true });
  *       400: { description: Validation error }
  */
 router.get("/:fundId/fee-policy", authenticate, FundFeePolicyController.get);
-router.put("/:fundId/fee-policy", authenticate, FundFeePolicyController.upsert);
+router.put("/:fundId/fee-policy", authenticate, portfolioWrite, FundFeePolicyController.upsert);
 
 /**
  * @swagger
@@ -160,7 +164,7 @@ router.put("/:fundId/fee-policy", authenticate, FundFeePolicyController.upsert);
  *       400: { description: Validation or missing fee policy }
  */
 router.get("/:fundId/management-fees", authenticate, ManagementFeeController.list);
-router.post("/:fundId/management-fees", authenticate, ManagementFeeController.accrue);
+router.post("/:fundId/management-fees", authenticate, portfolioWrite, ManagementFeeController.accrue);
 
 /**
  * @swagger
@@ -186,6 +190,7 @@ router.post("/:fundId/management-fees", authenticate, ManagementFeeController.ac
 router.get(
   "/:fundId/management-fees/:periodId",
   authenticate,
+  portfolioWrite,
   ManagementFeeController.getOne
 );
 
@@ -231,6 +236,7 @@ router.get(
 router.post(
   "/:fundId/management-fees/:periodId/send-invoices",
   authenticate,
+  portfolioWrite,
   ManagementFeeController.sendInvoices
 );
 
@@ -363,7 +369,7 @@ router.post(
  *       400: { description: Validation error }
  */
 router.get("/:fundId/distributions", authenticate, DistributionController.list);
-router.post("/:fundId/distributions", authenticate, DistributionController.create);
+router.post("/:fundId/distributions", authenticate, portfolioWrite, DistributionController.create);
 
 /**
  * @swagger
@@ -389,6 +395,7 @@ router.post("/:fundId/distributions", authenticate, DistributionController.creat
 router.get(
   "/:fundId/distributions/:distributionId",
   authenticate,
+  portfolioWrite,
   DistributionController.getOne
 );
 
@@ -432,6 +439,7 @@ router.get(
 router.post(
   "/:fundId/distributions/:distributionId/send-notices",
   authenticate,
+  portfolioWrite,
   DistributionController.sendNotices
 );
 

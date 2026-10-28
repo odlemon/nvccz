@@ -34,6 +34,37 @@ async function auditBank(req: any, action: string, id: string, oldValues: any, n
 }
 
 export default class CashbookController {
+  /** Standard cashbook entry forms use customer receipts and vendor payments. */
+  private static entryInputError(body: any, receipt: boolean): string | null {
+    const allowed = receipt ? ['CUSTOMER', 'GL'] : ['SUPPLIER', 'GL'];
+    if (!allowed.includes(body.counterpartyType)) return receipt
+      ? 'A receipt must be from a customer or a GL account.'
+      : 'A payment must be to a vendor or a GL account.';
+    if (!['number', 'string'].includes(typeof body.amount) || !Number.isFinite(Number(body.amount)) || Number(body.amount) <= 0) return 'Amount must be a positive number.';
+    if (typeof body.description !== 'string' || !body.description.trim()) return 'Description is required.';
+    if (typeof body.transactionDate !== 'string' || !body.transactionDate.trim() || Number.isNaN(new Date(body.transactionDate).getTime())) return 'A valid transaction date is required.';
+    const key = body.counterpartyType === 'GL' ? 'glAccountId' : receipt ? 'customerId' : 'vendorId';
+    if (typeof body[key] !== 'string' || !body[key].trim()) return 'Select a customer, vendor or GL account from the available records.';
+    if (['glAccountId', 'customerId', 'vendorId'].some((id) => id !== key && !!body[id])) return 'Only provide the selected counterparty details.';
+    return null;
+  }
+
+  private static async entrySelectionError(body: any, bankId: string): Promise<string | null> {
+    const bank = await prisma.bank.findUnique({ where: { id: bankId }, select: { isActive: true, glAccountId: true } });
+    if (!bank?.isActive || !bank.glAccountId) return 'Select an active bank account linked to the ledger.';
+    if (body.counterpartyType === 'GL') {
+      const account = await prisma.chartOfAccounts.findUnique({ where: { id: body.glAccountId }, select: { isActive: true } });
+      if (!account?.isActive) return 'Select an active GL account from the available records.';
+      const bankAccount = await prisma.bank.findFirst({ where: { glAccountId: body.glAccountId }, select: { id: true } });
+      if (bankAccount) return 'Use a cashbook transfer to move money between bank accounts.';
+    } else {
+      const person = body.counterpartyType === 'CUSTOMER'
+        ? await prisma.customer.findUnique({ where: { id: body.customerId }, select: { isActive: true } })
+        : await prisma.vendor.findUnique({ where: { id: body.vendorId }, select: { isActive: true } });
+      if (!person?.isActive) return 'Select an active customer or vendor from the available records.';
+    }
+    return null;
+  }
   /**
    * Magic bankId values: resolve or create the operating ZiG bank (same as CashbookService.ensureZigCashbookBank).
    * Use these instead of a separate flag — it's still just `bankId`.
@@ -91,7 +122,13 @@ export default class CashbookController {
         discount
       } = req.body;
 
+      const inputError = CashbookController.entryInputError(req.body, true);
+      if (inputError) return ResponseHelper.badRequest(res, inputError);
       const resolvedBankId = await CashbookController.resolveCashbookBankId(bankId);
+      if (resolvedBankId) {
+        const selectionError = await CashbookController.entrySelectionError(req.body, resolvedBankId);
+        if (selectionError) return ResponseHelper.badRequest(res, selectionError);
+      }
 
       // Validate required fields
       if (!resolvedBankId || !transactionDate || !description || !amount || !counterpartyType) {
@@ -121,7 +158,7 @@ export default class CashbookController {
         bankId: resolvedBankId,
         transactionDate: parseDate(transactionDate),
         description,
-        amount: parseFloat(amount),
+        amount: Number(amount),
         reference,
         counterpartyType,
         glAccountId,
@@ -174,7 +211,13 @@ export default class CashbookController {
         discount
       } = req.body;
 
+      const inputError = CashbookController.entryInputError(req.body, false);
+      if (inputError) return ResponseHelper.badRequest(res, inputError);
       const resolvedBankId = await CashbookController.resolveCashbookBankId(bankId);
+      if (resolvedBankId) {
+        const selectionError = await CashbookController.entrySelectionError(req.body, resolvedBankId);
+        if (selectionError) return ResponseHelper.badRequest(res, selectionError);
+      }
 
       // Validate required fields
       if (!resolvedBankId || !transactionDate || !description || !amount || !counterpartyType) {
@@ -204,7 +247,7 @@ export default class CashbookController {
         bankId: resolvedBankId,
         transactionDate: parseDate(transactionDate),
         description,
-        amount: parseFloat(amount),
+        amount: Number(amount),
         reference,
         counterpartyType,
         glAccountId,
@@ -355,27 +398,38 @@ export default class CashbookController {
         bankId,
         currencyId,
         transactionType,
+        type,
         status,
         dateFrom,
         dateTo,
+        startDate,
+        endDate,
+        search,
         limit,
-        offset
+        offset,
+        page,
       } = req.query;
 
       const filters: any = {};
 
       if (bankId) filters.bankId = bankId as string;
       if (currencyId) filters.currencyId = currencyId as string;
-      if (transactionType) filters.transactionType = transactionType as string;
+      if (transactionType || type) filters.transactionType = (transactionType || type) as string;
       if (status) filters.status = status as string;
-      if (dateFrom) filters.dateFrom = parseDate(dateFrom as string);
-      if (dateTo) filters.dateTo = parseDate(dateTo as string);
-      if (limit) filters.limit = parseInt(limit as string);
-      if (offset) filters.offset = parseInt(offset as string);
-      
-      const entries = await CashbookService.getCashbookEntries(filters);
+      if (dateFrom || startDate) filters.dateFrom = parseDate((dateFrom || startDate) as string);
+      if (dateTo || endDate) filters.dateTo = parseDate((dateTo || endDate) as string);
+      if (search) filters.search = String(search).slice(0, 160);
+      const pageNumber = Math.max(1, Number.parseInt(String(page || '1'), 10) || 1);
+      const pageLimit = Math.min(100, Math.max(1, Number.parseInt(String(limit || '9'), 10) || 9));
+      filters.limit = pageLimit;
+      filters.offset = offset != null ? Math.max(0, Number.parseInt(String(offset), 10) || 0) : (pageNumber - 1) * pageLimit;
 
-      return ResponseHelper.success(res, 'Cashbook entries retrieved successfully', entries);
+      const result = await CashbookService.getCashbookEntriesPage(filters);
+
+      return ResponseHelper.success(res, 'Cashbook entries retrieved successfully', {
+        entries: result.entries,
+        pagination: { page: pageNumber, limit: pageLimit, total: result.total, pages: Math.max(1, Math.ceil(result.total / pageLimit)) },
+      });
 
     } catch (error: any) {
       console.error('Error in CashbookController.getCashbookEntries:', error);

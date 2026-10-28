@@ -857,8 +857,9 @@ export default class PeriodLockService {
     };
   }
 
-  static async listAuditLogs(params: { take?: number; skip?: number }) {
+  static async listAuditLogs(params: { take?: number; skip?: number; fiscalPeriodId?: string }) {
     const rows = await prisma.periodLockAuditLog.findMany({
+      ...(params.fiscalPeriodId ? { where: { fiscalPeriodId: params.fiscalPeriodId } } : {}),
       take: params.take ?? 100,
       skip: params.skip ?? 0,
       orderBy: { createdAt: "desc" },

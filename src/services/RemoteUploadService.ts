@@ -201,6 +201,9 @@ const UPLOAD_TYPE_MAP: Record<string, string> = {
   "newsletter-covers": "newsletters",
   "newsletter-cover": "newsletters",
 
+  // ZB@75 event anniversary videos
+  "event-anniversary-videos": "event-anniversary-videos",
+
   // Company profile / letterhead
   "company-profile": "application-documents",
   "company-profile-logos": "application-documents",
@@ -391,8 +394,13 @@ export class RemoteUploadService {
         fileCount: normalizedFiles.length,
       });
 
-      const primaryUploadUrl = resolveUploadServiceUrl();
-      const canUseLocalFallback = usingDefaultRemoteUploadUrl();
+      const eventVideo = uploadType === "event-anniversary-videos";
+      const primaryUploadUrl = eventVideo
+        ? (process.env.EVENTS_UPLOAD_SERVICE_URL?.trim() || resolveUploadServiceUrl())
+        : resolveUploadServiceUrl();
+      // A guest video must never be reported as saved on the media server when
+      // the remote service is down and only a local mock accepted it.
+      const canUseLocalFallback = !eventVideo && usingDefaultRemoteUploadUrl();
       let uploadData: { success: boolean; files?: any[]; message?: string; error?: string };
       let usedUploadUrl = primaryUploadUrl;
 
@@ -417,7 +425,9 @@ export class RemoteUploadService {
       if (uploadData.success && uploadData.files) {
         logger.info(`Successfully uploaded ${uploadData.files.length} file(s) via ${usedUploadUrl}`);
         const usedLocalMock = usedUploadUrl === LOCAL_FALLBACK_UPLOAD_SERVICE_URL;
-        const mediaBase = usedLocalMock ? localDevPublicMediaBase() : undefined;
+        const mediaBase = eventVideo
+          ? process.env.EVENTS_MEDIA_PUBLIC_BASE_URL?.trim() || undefined
+          : usedLocalMock ? localDevPublicMediaBase() : undefined;
         if (usedLocalMock) {
           logger.info("Using local public-media base for uploaded file URLs", { mediaBase });
         }

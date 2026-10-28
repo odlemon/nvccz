@@ -1176,6 +1176,52 @@ export class VendorController {
     }
   }
 
+  /** GET /vendors/compliance-assessment: read-only assessment of every vendor. */
+  static async getComplianceAssessment(_req: AuthRequest, res: Response) {
+    try {
+      const vendors = await prisma.vendor.findMany({
+        select: {
+          id: true, name: true, vendorCode: true, isActive: true, isBlacklisted: true,
+          lifecycleStatus: true, approvalStatus: true, complianceStatus: true,
+          taxComplianceStatus: true, taxClearanceExpiryDate: true,
+        },
+        orderBy: { name: "asc" },
+      });
+      const docs = await prisma.vendorKycDocument.findMany({
+        where: { expiryDate: { not: null } },
+        select: { vendorId: true, documentType: true, expiryDate: true, notifyDaysBefore: true },
+      });
+      const docsByVendor = new Map<string, typeof docs>();
+      for (const doc of docs) {
+        const vendorDocs = docsByVendor.get(doc.vendorId) || [];
+        vendorDocs.push(doc);
+        docsByVendor.set(doc.vendorId, vendorDocs);
+      }
+      const noticeDays = await VendorGateService.noticeDays();
+      const counts = { COMPLIANT: 0, EXPIRING_SOON: 0, NON_COMPLIANT: 0, PENDING: 0 };
+      const rows = vendors.map((vendor) => {
+        const result = VendorGateService.summarize(vendor, docsByVendor.get(vendor.id) || [], noticeDays);
+        counts[result.compliance.status]++;
+        return {
+          id: vendor.id,
+          vendorCode: vendor.vendorCode,
+          name: vendor.name,
+          isActive: vendor.isActive,
+          isBlacklisted: vendor.isBlacklisted,
+          lifecycleStatus: vendor.lifecycleStatus,
+          status: result.compliance.status,
+          issues: result.compliance.issues,
+          warnings: result.compliance.warnings,
+          transactable: result.transactable,
+          eligibilityReasons: result.blockedReasons,
+        };
+      });
+      res.status(200).json({ success: true, data: { checkedAt: new Date().toISOString(), total: rows.length, counts, vendors: rows } });
+    } catch (error: any) {
+      res.status(500).json({ success: false, message: "Vendor compliance assessment failed" });
+    }
+  }
+
   /** POST /vendors/compliance-cycle: run the expiry sync and pre-expiry notifications now. */
   static async runComplianceCycle(_req: AuthRequest, res: Response) {
     try {

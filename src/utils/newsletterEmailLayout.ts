@@ -50,7 +50,7 @@ export function buildNewsletterHeaderTr(
                 <div style="margin-top:4px;font-family:Helvetica,Arial,sans-serif;font-size:12px;letter-spacing:2px;text-transform:uppercase;opacity:0.85;">${opts.taglineEscaped}</div>
                 ${addressBlock}
               </td>
-              <td style="vertical-align:middle;text-align:right;width:84px;">
+              <td style="vertical-align:middle;text-align:right;width:128px;">
                 ${opts.logoImgTagOrEmpty}
               </td>
             </tr>

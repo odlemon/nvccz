@@ -8,7 +8,6 @@ import { AumRealtimeSyncService } from './AumRealtimeSyncService';
 import {
   assignNextAuditIdAndCreateJournal,
   createJournalEntryWithAuditSequence,
-  reserveAuditSequences,
   resolveDefaultForecastEntityId,
 } from './AuditTrailSequenceService';
 import { resolveUsdZwgAvgForSnapshot } from './UsdZwgRateResolver';
@@ -44,6 +43,7 @@ export interface DepreciationCalculationParams {
   assetId: string;
   period: string; // YYYY-MM format
   createdById: string;
+  asOfDate?: Date;
 }
 
 export interface AssetDisposalParams {
@@ -510,92 +510,20 @@ export class AssetService {
    */
   static async calculateDepreciation(params: DepreciationCalculationParams): Promise<DepreciationRecord> {
     try {
-      const { assetId, period, createdById } = params;
-
-      // Get asset details
-      const asset = await prisma.asset.findUnique({
-        where: { id: assetId }
-      });
-
-      if (!asset) {
-        throw new Error('Asset not found');
+      const { assetId, period, createdById, asOfDate } = params;
+      if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(period || '')) throw new Error('Invalid depreciation period (expected YYYY-MM).');
+      const [year, month] = period.split('-').map(Number);
+      const fromDate = new Date(year, month - 1, 1);
+      const endOfMonth = new Date(year, month, 0, 23, 59, 59, 999);
+      if (asOfDate && (Number.isNaN(asOfDate.getTime()) || asOfDate < fromDate || asOfDate > endOfMonth)) throw new Error('The depreciation date must fall within the selected period.');
+      const throughDate = asOfDate && asOfDate < endOfMonth ? asOfDate : endOfMonth;
+      const result = await this.backfillDepreciationToDate({ assetId, fromDate, throughDate, createdById, autoPost: false, depreciationDate: asOfDate });
+      if (!result.created.includes(period)) {
+        const exists = await prisma.depreciationRecord.findUnique({ where: { assetId_period: { assetId, period } } });
+        if (exists) throw new Error(`Depreciation already calculated for period ${period}`);
+        throw new Error(result.errors[0]?.message || 'No depreciation is due for this asset and period.');
       }
-
-      if (asset.status !== 'IN_USE') {
-        throw new Error('Cannot calculate depreciation for disposed assets');
-      }
-
-      // Check if depreciation already calculated for this period
-      const existingDepreciation = await prisma.depreciationRecord.findUnique({
-        where: {
-          assetId_period: {
-            assetId,
-            period
-          }
-        }
-      });
-
-      if (existingDepreciation) {
-        throw new Error(`Depreciation already calculated for period ${period}`);
-      }
-
-      const rawPeriodAmount = this.computeRawPeriodDepreciation(asset, period);
-      const depreciationAmount = this.capDepreciationBySalvage(asset, rawPeriodAmount);
-
-      if (depreciationAmount <= 0) {
-        const salvage = Number(asset.salvageValue ?? 0);
-        const book = Number(asset.currentBookValue);
-        if (book <= salvage + AssetService.DEPRECIATION_SALVAGE_EPSILON) {
-          throw new Error(
-            'No depreciation to post: book value is at or below scrap value (residual).'
-          );
-        }
-        throw new Error('No depreciation to calculate for this period');
-      }
-
-      // Get current accumulated depreciation
-      const lastDepreciation = await prisma.depreciationRecord.findFirst({
-        where: { assetId },
-        orderBy: { period: 'desc' }
-      });
-
-      const currentAccumulatedDepreciation = lastDepreciation 
-        ? Number(lastDepreciation.accumulatedDepreciation)
-        : 0;
-
-      const newAccumulatedDepreciation = currentAccumulatedDepreciation + depreciationAmount;
-      const newBookValue = Number(asset.cost) - newAccumulatedDepreciation;
-
-      // Create depreciation record
-      const depreciationRecord = await prisma.depreciationRecord.create({
-        data: {
-          assetId,
-          period,
-          depreciationAmount: new Decimal(depreciationAmount),
-          accumulatedDepreciation: new Decimal(newAccumulatedDepreciation),
-          bookValue: new Decimal(newBookValue),
-          createdById
-        }
-      });
-
-      // Update asset book value
-      await prisma.asset.update({
-        where: { id: assetId },
-        data: {
-          currentBookValue: new Decimal(newBookValue)
-        }
-      });
-
-      // Audit log
-      await AuditService.log({
-        userId: createdById,
-        action: 'CREATE',
-        entityType: 'DepreciationRecord',
-        entityId: depreciationRecord.id,
-        newValues: depreciationRecord,
-      });
-
-      return depreciationRecord;
+      return (await prisma.depreciationRecord.findUniqueOrThrow({ where: { assetId_period: { assetId, period } } }));
     } catch (error) {
       console.error('Error calculating depreciation:', error);
       throw error;
@@ -629,7 +557,10 @@ export class AssetService {
    */
   static async postDepreciation(depreciationId: string, createdById: string): Promise<void> {
     try {
-      const depreciation = await prisma.depreciationRecord.findUnique({
+      const postedAt = new Date();
+      await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM depreciation_records WHERE id = ${depreciationId} FOR UPDATE`;
+      const depreciation = await tx.depreciationRecord.findUnique({
         where: { id: depreciationId },
         include: {
           asset: {
@@ -657,25 +588,26 @@ export class AssetService {
         );
       }
 
-      // Resolve currency: use default or first active (JournalEntry.currencyId is FK to Currency.id)
-      const currency = await prisma.currency.findFirst({
-        where: { isActive: true },
-        orderBy: [{ isDefault: 'desc' }]
-      });
+      // Keep the depreciation journal in the asset's recorded currency. Falling back to the
+      // tenant default silently mislabels foreign-currency asset amounts (for example ZIG as USD).
+      const recordedCurrencyId = depreciation.asset.recordedCurrencyId || depreciation.recordedCurrencyId;
+      const currency = recordedCurrencyId
+        ? await tx.currency.findUnique({ where: { id: recordedCurrencyId } })
+        : await tx.currency.findFirst({ where: { isActive: true }, orderBy: [{ isDefault: 'desc' }] });
       if (!currency) {
-        throw new Error('No active currency found. Create a currency before posting depreciation.');
+        throw new Error('The asset has no recorded currency and no active default currency is available. Set the asset currency before posting depreciation.');
       }
 
       // Unique reference (JournalEntry.referenceNumber is unique; multiple assets can share same period)
       const referenceNumber = `DEP-${depreciation.period}-${depreciationId.slice(-8)}`;
 
-      const transactionDate = this.getDepreciationJournalDateForPeriod(
+      const transactionDate = depreciation.depreciationDate || this.getDepreciationJournalDateForPeriod(
         depreciation.asset.purchaseDate,
         depreciation.period
       );
 
       // Create journal entry
-      const journalEntry = await createJournalEntryWithAuditSequence({
+      const journalEntry = await assignNextAuditIdAndCreateJournal(tx, {
         transactionDate,
         referenceNumber,
         description: `Depreciation for ${depreciation.asset.assetName} - ${depreciation.period}`,
@@ -686,37 +618,40 @@ export class AssetService {
       });
 
       // Create journal entry lines (accounts come from the asset: typically Dr 5130 expense, Cr 1550 accum. depr.)
-      await prisma.journalEntryLine.create({
+      await tx.journalEntryLine.create({
         data: {
           journalEntryId: journalEntry.id,
           chartOfAccountId: depreciation.asset.depreciationExpenseAccountId,
           debitAmount: depreciation.depreciationAmount,
           creditAmount: new Decimal(0),
           description: `Depreciation expense: ${depreciation.asset.assetName}`,
-          vatAmount: new Decimal(0)
+          vatAmount: new Decimal(0),
+          recordedCurrencyId: currency.id
         }
       });
 
       // Cr Accumulated Depreciation
-      await prisma.journalEntryLine.create({
+      await tx.journalEntryLine.create({
         data: {
           journalEntryId: journalEntry.id,
           chartOfAccountId: depreciation.asset.accumulatedDepreciationAccountId,
           debitAmount: new Decimal(0),
           creditAmount: depreciation.depreciationAmount,
           description: `Accumulated depreciation: ${depreciation.asset.assetName}`,
-          vatAmount: new Decimal(0)
+          vatAmount: new Decimal(0),
+          recordedCurrencyId: currency.id
         }
       });
 
       // Update depreciation record as posted
-      await prisma.depreciationRecord.update({
+      await tx.depreciationRecord.update({
         where: { id: depreciationId },
         data: {
           isPosted: true,
-          postedAt: new Date()
+          postedAt
         }
       });
+      }, { maxWait: 10000, timeout: 30000 });
 
       // Audit log
       await AuditService.log({
@@ -724,7 +659,7 @@ export class AssetService {
         action: 'UPDATE',
         entityType: 'DepreciationRecord',
         entityId: depreciationId,
-        newValues: { isPosted: true, postedAt: new Date() },
+        newValues: { isPosted: true, postedAt },
       });
     } catch (error) {
       console.error('Error posting depreciation:', error);
@@ -1245,6 +1180,7 @@ export class AssetService {
    * Get depreciation schedule
    */
   static async getDepreciationSchedule(assetId: string): Promise<Array<{
+    id: string;
     period: string;
     depreciationAmount: number;
     accumulatedDepreciation: number;
@@ -1258,6 +1194,7 @@ export class AssetService {
       });
 
       return depreciationRecords.map(record => ({
+        id: record.id,
         period: record.period,
         depreciationAmount: Number(record.depreciationAmount),
         accumulatedDepreciation: Number(record.accumulatedDepreciation),
@@ -1417,7 +1354,7 @@ export class AssetService {
       if (!(amount > 0)) return { ...base, amount: 0, outcome: 'fully_depreciated' };
       return { ...base, amount: Math.round(amount * 100) / 100, outcome: 'to_post' };
     });
-    const toPost = rows.filter((r) => r.outcome === 'to_post');
+    const toPost = rows.filter((r) => r.outcome === 'to_post' || r.outcome === 'calculated_not_posted');
     return { period, assets: rows, toPost: toPost.length, total: Math.round(toPost.reduce((t, r) => t + r.amount, 0) * 100) / 100, alreadyPosted: rows.filter((r) => r.outcome === 'already_posted').length };
   }
 
@@ -1473,11 +1410,9 @@ export class AssetService {
           continue;
         }
         try {
-          const depreciationRecord = await this.calculateDepreciation({
-            assetId: asset.id,
-            period,
-            createdById: params.createdById,
-          });
+          const existing = await prisma.depreciationRecord.findUnique({ where: { assetId_period: { assetId: asset.id, period } } });
+          if (existing?.isPosted) { skippedNotDue++; continue; }
+          const depreciationRecord = existing || await this.calculateDepreciation({ assetId: asset.id, period, createdById: params.createdById });
 
           await this.postDepreciation(depreciationRecord.id, params.createdById);
 
@@ -1527,6 +1462,7 @@ export class AssetService {
     throughDate: Date;
     createdById: string;
     autoPost: boolean;
+    depreciationDate?: Date;
   }): Promise<{
     periodsAttempted: string[];
     created: string[];
@@ -1534,241 +1470,125 @@ export class AssetService {
     skipped: string[];
     errors: Array<{ period: string; message: string }>;
   }> {
-    // ── 1. Load everything we need once (including rate — resolved once, reused for all writes) ──
-    const [asset, existingRecords, currency, rateSnapshot] = await Promise.all([
-      prisma.asset.findUnique({
-        where: { id: params.assetId },
-        include: {
-          depreciationExpenseAccount: true,
-          accumulatedDepreciationAccount: true,
-        },
-      }),
-      prisma.depreciationRecord.findMany({
-        where: { assetId: params.assetId },
-        orderBy: { period: 'asc' },
-      }),
-      params.autoPost
-        ? prisma.currency.findFirst({ where: { isActive: true }, orderBy: [{ isDefault: 'desc' }] })
-        : Promise.resolve(null),
-      // Resolve USD/ZWG rate once — injected into every write so middleware skips re-fetching
-      resolveUsdZwgAvgForSnapshot(prisma as any).catch(() => null),
-    ]);
-
-    // Decimal snapshot to stamp on every write (middleware skips resolution when this is present)
+    if (!params.throughDate || Number.isNaN(params.throughDate.getTime()) || (params.fromDate && Number.isNaN(params.fromDate.getTime()))) {
+      throw new Error('Choose valid start and end dates.');
+    }
+    const rateSnapshot = await resolveUsdZwgAvgForSnapshot(prisma as any).catch(() => null);
     const rateSnapshotDecimal = rateSnapshot != null ? new Decimal(rateSnapshot) : undefined;
+    const round = (amount: number) => Math.round((amount + Number.EPSILON) * 100) / 100;
 
-    if (!asset) throw new Error('Asset not found');
-    if (asset.status !== 'IN_USE') throw new Error('Cannot backfill depreciation for disposed assets');
-    if (params.autoPost && !currency) throw new Error('No active currency found. Create a currency before posting depreciation.');
+    const planned = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM assets WHERE id = ${params.assetId} FOR UPDATE`;
+      const asset = await tx.asset.findUnique({ where: { id: params.assetId } });
+      if (!asset) throw new Error('Asset not found');
+      if (asset.status !== 'IN_USE' || !asset.isActive) throw new Error('Cannot calculate depreciation for an inactive or disposed asset.');
+      const existingRecords = await tx.depreciationRecord.findMany({ where: { assetId: params.assetId }, orderBy: { period: 'asc' } });
+      const existingByPeriod = new Map(existingRecords.map((record) => [record.period, record]));
+      const purchase = asset.purchaseDate;
+      const requestedFrom = params.fromDate ?? purchase;
+      const from = this.startOfLocalDay(requestedFrom).getTime() < this.startOfLocalDay(purchase).getTime() ? purchase : requestedFrom;
+      const through = params.throughDate;
+      if (this.startOfLocalDay(through).getTime() < this.startOfLocalDay(from).getTime()) throw new Error('End date must be on or after the start date and purchase date.');
 
-    const purchase = asset.purchaseDate;
-    const through = params.throughDate;
+      const fromPeriod = `${from.getFullYear()}-${String(from.getMonth() + 1).padStart(2, '0')}`;
+      const throughPeriod = `${through.getFullYear()}-${String(through.getMonth() + 1).padStart(2, '0')}`;
+      const prior = existingRecords.filter((record) => record.period < fromPeriod).at(-1);
+      const first = existingRecords[0];
+      const opening = first ? round(Number(first.accumulatedDepreciation) - Number(first.depreciationAmount)) : 0;
+      let runningAccumulated = prior ? Number(prior.accumulatedDepreciation) : Math.max(0, opening);
+      let runningBookValue = prior ? Number(prior.bookValue) : round(Number(asset.cost) - runningAccumulated);
+      let insertedEarlier = false;
+      const periodsAttempted: string[] = [];
+      const skipped: string[] = [];
+      const created: any[] = [];
+      const revisions: Array<{ id: string; period: string; previousAccumulated: number; previousBook: number; accumulated: number; book: number }> = [];
+      const postQueue: Array<{ period: string; id: string }> = [];
 
-    const requestedFrom = params.fromDate ?? purchase;
-    const from =
-      this.startOfLocalDay(requestedFrom).getTime() < this.startOfLocalDay(purchase).getTime()
-        ? purchase
-        : requestedFrom;
+      const includeRecorded = (record: any) => {
+        if (!insertedEarlier) {
+          runningAccumulated = Number(record.accumulatedDepreciation);
+          runningBookValue = Number(record.bookValue);
+          return;
+        }
+        runningAccumulated = round(runningAccumulated + Number(record.depreciationAmount));
+        runningBookValue = round(Number(asset.cost) - runningAccumulated);
+        if (runningBookValue < Number(asset.salvageValue || 0) - AssetService.DEPRECIATION_SALVAGE_EPSILON) {
+          throw new Error(`Cannot fill this gap: the existing ${record.period} charge would take the asset below its residual value.`);
+        }
+        if (Math.abs(Number(record.accumulatedDepreciation) - runningAccumulated) > 0.005 || Math.abs(Number(record.bookValue) - runningBookValue) > 0.005) {
+          revisions.push({ id: record.id, period: record.period, previousAccumulated: Number(record.accumulatedDepreciation), previousBook: Number(record.bookValue), accumulated: runningAccumulated, book: runningBookValue });
+        }
+      };
 
-    if (this.startOfLocalDay(through).getTime() < this.startOfLocalDay(from).getTime()) {
-      throw new Error('endDate must be on or after startDate');
-    }
-
-    // ── 2. Build lookup: period -> existing record ────────────────────────────
-    const existingByPeriod = new Map(existingRecords.map((r) => [r.period, r]));
-
-    // Running totals — seed from last record before our range
-    let runningAccumulated = 0;
-    let runningBookValue = Number(asset.cost);
-    const fromPeriod = `${from.getFullYear()}-${String(from.getMonth() + 1).padStart(2, '0')}`;
-    for (const r of existingRecords) {
-      if (r.period < fromPeriod) {
-        runningAccumulated = Number(r.accumulatedDepreciation);
-        runningBookValue = Number(r.bookValue);
-      }
-    }
-
-    // ── 3. Enumerate periods ──────────────────────────────────────────────────
-    const periodsAttempted: string[] = [];
-    const skipped: string[] = [];
-    const errors: Array<{ period: string; message: string }> = [];
-
-    type PeriodPlan = {
-      period: string;
-      depreciationAmount: number;
-      accumulatedDepreciation: number;
-      bookValue: number;
-      existingRecordId?: string; // set when dep record already exists but is unposted
-    };
-    const toCreate: PeriodPlan[] = [];   // need new dep record + JE
-    const toPost: PeriodPlan[] = [];     // dep record exists but JE missing — just post
-
-    let y = from.getFullYear();
-    let m = from.getMonth() + 1;
-    const tY = through.getFullYear();
-    const tM = through.getMonth() + 1;
-
-    while (y < tY || (y === tY && m <= tM)) {
-      const period = `${y}-${String(m).padStart(2, '0')}`;
-      periodsAttempted.push(period);
-
-      const lastDayOfMonth = new Date(y, m, 0);
-      const asOf = lastDayOfMonth.getTime() <= through.getTime() ? lastDayOfMonth : through;
-      const existing = existingByPeriod.get(period);
-
-      if (existing) {
-        runningAccumulated = Number(existing.accumulatedDepreciation);
-        runningBookValue = Number(existing.bookValue);
-        if (existing.isPosted) {
-          // Fully done — skip
+      let year = from.getFullYear();
+      let month = from.getMonth() + 1;
+      while (year < through.getFullYear() || (year === through.getFullYear() && month <= through.getMonth() + 1)) {
+        const period = `${year}-${String(month).padStart(2, '0')}`;
+        periodsAttempted.push(period);
+        const existing = existingByPeriod.get(period);
+        const monthEnd = new Date(year, month, 0, 23, 59, 59, 999);
+        const asOf = monthEnd < through ? monthEnd : through;
+        if (existing) {
+          includeRecorded(existing);
+          if (!existing.isPosted && params.autoPost) postQueue.push({ period, id: existing.id });
+          else skipped.push(period);
+        } else if (!this.isDepreciationPeriodDue(purchase, year, month, asOf)) {
           skipped.push(period);
         } else {
-          // Dep record exists but JE was never created (e.g. interrupted run) — queue for posting only
-          toPost.push({
-            period,
-            depreciationAmount: Number(existing.depreciationAmount),
-            accumulatedDepreciation: Number(existing.accumulatedDepreciation),
-            bookValue: Number(existing.bookValue),
-            existingRecordId: existing.id,
-          });
-        }
-      } else if (!this.isDepreciationPeriodDue(purchase, y, m, asOf)) {
-        skipped.push(period);
-      } else {
-        const assetSnapshot = { ...asset, currentBookValue: new Decimal(runningBookValue) } as typeof asset;
-        const rawAmount = this.computeRawPeriodDepreciation(assetSnapshot, period);
-        const depreciationAmount = this.capDepreciationBySalvage(assetSnapshot, rawAmount);
-
-        if (depreciationAmount <= 0) {
-          const salvage = Number(asset.salvageValue ?? 0);
-          if (runningBookValue <= salvage + AssetService.DEPRECIATION_SALVAGE_EPSILON) {
+          if (!prior && first && period < first.period && opening > AssetService.DEPRECIATION_SALVAGE_EPSILON) {
+            throw new Error('The first existing depreciation record includes an opening balance. Reconcile that history before adding an earlier period.');
+          }
+          const snapshot = { ...asset, currentBookValue: new Decimal(runningBookValue) } as typeof asset;
+          const amount = this.capDepreciationBySalvage(snapshot, this.computeRawPeriodDepreciation(snapshot, period));
+          if (!(amount > 0)) {
             skipped.push(period);
           } else {
-            errors.push({ period, message: 'No depreciation to calculate for this period' });
-          }
-        } else {
-          runningAccumulated += depreciationAmount;
-          runningBookValue = Number(asset.cost) - runningAccumulated;
-          toCreate.push({ period, depreciationAmount, accumulatedDepreciation: runningAccumulated, bookValue: runningBookValue });
-        }
-      }
-
-      m += 1;
-      if (m > 12) { m = 1; y += 1; }
-    }
-
-    const allToPost = [...toCreate.map(p => ({ ...p, existingRecordId: undefined })), ...toPost];
-    if (toCreate.length === 0 && toPost.length === 0) {
-      return { periodsAttempted, created: [], posted: [], skipped, errors };
-    }
-
-    // ── 4. Create new DepreciationRecord rows in parallel ─────────────────────
-    const created: string[] = [];
-    const posted: string[] = [];
-
-    let newDepRecords: any[] = [];
-    if (toCreate.length > 0) {
-      newDepRecords = await Promise.all(
-        toCreate.map((p) =>
-          prisma.depreciationRecord.create({
-            data: {
-              assetId: params.assetId,
-              period: p.period,
-              depreciationAmount: new Decimal(p.depreciationAmount),
-              accumulatedDepreciation: new Decimal(p.accumulatedDepreciation),
-              bookValue: new Decimal(p.bookValue),
-              createdById: params.createdById,
+            runningAccumulated = round(runningAccumulated + amount);
+            runningBookValue = round(Number(asset.cost) - runningAccumulated);
+            const record = await tx.depreciationRecord.create({ data: {
+              assetId: params.assetId, period, depreciationAmount: new Decimal(amount),
+              accumulatedDepreciation: new Decimal(runningAccumulated), bookValue: new Decimal(runningBookValue),
+              recordedCurrencyId: asset.recordedCurrencyId, createdById: params.createdById,
+              ...(params.depreciationDate ? { depreciationDate: params.depreciationDate } : {}),
               ...(rateSnapshotDecimal !== undefined ? { usdZwgRateSnapshot: rateSnapshotDecimal } : {}),
-            },
-          })
-        )
-      );
-      newDepRecords.forEach((_, i) => created.push(toCreate[i].period));
-    }
-
-    // Merge: map each plan to its dep record id
-    const postQueue: Array<{ plan: PeriodPlan; depRecordId: string }> = [];
-    for (let i = 0; i < toCreate.length; i++) {
-      postQueue.push({ plan: toCreate[i], depRecordId: newDepRecords[i].id });
-    }
-    for (const p of toPost) {
-      postQueue.push({ plan: p, depRecordId: p.existingRecordId! });
-    }
-
-    // ── 5. Post JEs in parallel (reserve all sequence numbers in ONE transaction) ─
-    if (params.autoPost && currency && postQueue.length > 0) {
-      const firstSeq = await reserveAuditSequences(postQueue.length);
-      const now = new Date();
-      const forecastEntityId = await resolveDefaultForecastEntityId(prisma);
-
-      await Promise.all(
-        postQueue.map(async ({ plan, depRecordId }, i) => {
-          try {
-            const auditTrailSequenceNumber = firstSeq + i;
-            const referenceNumber = `DEP-${plan.period}-${depRecordId.slice(-8)}`;
-            const transactionDate = this.getDepreciationJournalDateForPeriod(asset.purchaseDate, plan.period);
-
-            // Create JE directly (sequence already reserved — no transaction needed)
-            const journalEntry = await prisma.journalEntry.create({
-              data: {
-                transactionDate,
-                referenceNumber,
-                description: `Depreciation for ${asset.assetName} - ${plan.period}`,
-                totalAmount: new Decimal(plan.depreciationAmount),
-                currencyId: currency.id,
-                status: 'POSTED',
-                createdById: params.createdById,
-                auditTrailSequenceNumber,
-                forecastEntityId,
-                ...(rateSnapshotDecimal !== undefined ? { usdZwgRateSnapshot: rateSnapshotDecimal } : {}),
-              },
-            });
-
-            await prisma.journalEntryLine.createMany({
-              data: [
-                {
-                  journalEntryId: journalEntry.id,
-                  chartOfAccountId: asset.depreciationExpenseAccountId,
-                  debitAmount: new Decimal(plan.depreciationAmount),
-                  creditAmount: new Decimal(0),
-                  description: `Depreciation expense: ${asset.assetName}`,
-                  vatAmount: new Decimal(0),
-                },
-                {
-                  journalEntryId: journalEntry.id,
-                  chartOfAccountId: asset.accumulatedDepreciationAccountId,
-                  debitAmount: new Decimal(0),
-                  creditAmount: new Decimal(plan.depreciationAmount),
-                  description: `Accumulated depreciation: ${asset.assetName}`,
-                  vatAmount: new Decimal(0),
-                },
-              ],
-            });
-
-            await prisma.depreciationRecord.update({
-              where: { id: depRecordId },
-              data: { isPosted: true, postedAt: now },
-            });
-
-            posted.push(plan.period);
-          } catch (e: any) {
-            errors.push({ period: plan.period, message: e?.message || String(e) });
+            } });
+            created.push(record);
+            if (params.autoPost) postQueue.push({ period, id: record.id });
+            insertedEarlier = true;
           }
-        })
-      );
-    }
+        }
+        month += 1;
+        if (month > 12) { month = 1; year += 1; }
+      }
+      if (insertedEarlier) {
+        for (const record of existingRecords.filter((item) => item.period > throughPeriod)) includeRecorded(record);
+        for (const revision of revisions) {
+          await tx.depreciationRecord.update({ where: { id: revision.id }, data: { accumulatedDepreciation: new Decimal(revision.accumulated), bookValue: new Decimal(revision.book) } });
+        }
+        await tx.asset.update({ where: { id: params.assetId }, data: { currentBookValue: new Decimal(runningBookValue) } });
+      }
+      return { periodsAttempted, skipped, created, revisions, postQueue };
+    }, { maxWait: 10000, timeout: 60000 });
 
-    // ── 6. Single asset book value update ─────────────────────────────────────
-    const allPeriodPlans = [...toCreate, ...toPost];
-    if (allPeriodPlans.length > 0) {
-      const lastPlan = allPeriodPlans.reduce((a, b) => (a.period > b.period ? a : b));
-      await prisma.asset.update({
-        where: { id: params.assetId },
-        data: { currentBookValue: new Decimal(lastPlan.bookValue) },
-      });
+    for (const record of planned.created) {
+      await AuditService.log({ userId: params.createdById, action: 'CREATE', entityType: 'DepreciationRecord', entityId: record.id, newValues: record });
     }
-
-    return { periodsAttempted, created, posted, skipped, errors };
+    for (const revision of planned.revisions) {
+      await AuditService.log({ userId: params.createdById, action: 'UPDATE', entityType: 'DepreciationRecord', entityId: revision.id,
+        oldValues: { accumulatedDepreciation: revision.previousAccumulated, bookValue: revision.previousBook },
+        newValues: { accumulatedDepreciation: revision.accumulated, bookValue: revision.book, reason: 'Recalculated after filling an earlier depreciation period' } });
+    }
+    const posted: string[] = [];
+    const errors: Array<{ period: string; message: string }> = [];
+    for (const item of planned.postQueue.sort((a, b) => a.period.localeCompare(b.period))) {
+      try {
+        await this.postDepreciation(item.id, params.createdById);
+        posted.push(item.period);
+      } catch (error: any) {
+        errors.push({ period: item.period, message: error?.message || String(error) });
+      }
+    }
+    return { periodsAttempted: planned.periodsAttempted, created: planned.created.map((record) => record.period), posted, skipped: planned.skipped, errors };
   }
 
   /**
@@ -1833,6 +1653,7 @@ export class AssetService {
               depreciationAmount: new Decimal(annualDepreciation),
               accumulatedDepreciation: new Decimal(newAccumulatedDepreciation),
               bookValue: new Decimal(newBookValue),
+              recordedCurrencyId: asset.recordedCurrencyId,
               isPosted: false,
               createdById,
             },

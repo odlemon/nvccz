@@ -58,6 +58,26 @@ export const STAFF_RBAC_CATALOG: RbacResource[] = [
   actions("payroll", "runs", "Payroll Runs", ["view", "create", "edit", "approve", "export"]),
   actions("payroll", "documents", "Document Vault", ["view", "create", "edit", "export", "manage"]),
   actions("payroll", "access", "Roles and Access", ["view", "manage"]),
+  // FP&A uses the `forecasting` module id in the staff UI and `fpa-*` page ids.
+  // Keep the page-view catalogue here so live RBAC can expose and gate the same
+  // routes as the older role-code policy without granting additional actions.
+  actions("forecasting", "fpa_home", "FP&A Home", ["view"]),
+  actions("forecasting", "fpa_models", "Model Planning", ["view"]),
+  actions("forecasting", "fpa_model_builder", "Model Builder", ["view"]),
+  actions("forecasting", "fpa_worksheet", "Worksheet", ["view"]),
+  actions("forecasting", "fpa_scenarios", "Scenarios", ["view"]),
+  actions("forecasting", "fpa_budget", "Budgeting", ["view"]),
+  actions("forecasting", "fpa_rolling", "Forecasts", ["view"]),
+  actions("forecasting", "fpa_drivers", "Assumptions", ["view"]),
+  actions("forecasting", "fpa_workforce", "Workforce", ["view"]),
+  actions("forecasting", "fpa_revenue", "Revenue", ["view"]),
+  actions("forecasting", "fpa_expenses", "Expenses", ["view"]),
+  actions("forecasting", "fpa_cashflow", "Cash Flow", ["view"]),
+  actions("forecasting", "fpa_variance", "Variance", ["view"]),
+  actions("forecasting", "fpa_reports", "Reports", ["view"]),
+  actions("forecasting", "fpa_workflow", "Workflow", ["view"]),
+  actions("forecasting", "fpa_audit_logs", "Audit Logs", ["view"]),
+  actions("forecasting", "fpa_settings", "Settings", ["view"]),
 ];
 
 export const rbacKey = (module: string, resource: string, action: RbacAction) => `${module}.${resource}.${action}`;

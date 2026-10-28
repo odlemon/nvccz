@@ -448,6 +448,7 @@ export class InvoiceService {
     startDate?: Date;
     endDate?: Date;
     status?: string;
+    search?: string;
   }): Promise<{
     invoices: InvoiceWithRelations[];
     total: number;
@@ -463,7 +464,8 @@ export class InvoiceService {
         currencyId,
         startDate,
         endDate,
-        status
+        status,
+        search
       } = params;
 
       const skip = (page - 1) * limit;
@@ -472,6 +474,11 @@ export class InvoiceService {
       const where: any = { isActive: true };
 
       if (customerId) where.customerId = customerId;
+      if (search?.trim()) where.OR = [
+        { invoiceNumber: { contains: search.trim() } },
+        { description: { contains: search.trim() } },
+        { customer: { name: { contains: search.trim() } } },
+      ];
       if (currencyId) where.currencyId = currencyId;
       if (status) {
         const s = String(status).toUpperCase();
@@ -1497,4 +1504,4 @@ export class InvoiceService {
       throw new Error(`Failed to void invoice: ${error.message}`);
     }
   }
-} 
+}

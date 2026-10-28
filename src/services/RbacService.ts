@@ -1,6 +1,7 @@
 import { prisma } from "../utils/database";
 import AuditService from "./AuditService";
 import { STAFF_RBAC_CATALOG, STAFF_MODULE_ALIASES, moduleAccessKey, rbacKey, type RbacAction } from "../config/rbacCatalog";
+import { PORTFOLIO_CATALOGUE_VERSION, PORTFOLIO_PERMISSION_KEYS, portfolioCatalogue } from "../config/portfolioRbacCatalog";
 
 type Entry = { name: string; value: boolean };
 
@@ -22,6 +23,201 @@ const isRbacAdmin = (user: any) => {
 
 export class RbacService {
   static isAdministrator(user: any) { return isRbacAdmin(user); }
+  static isPortfolioPolicyAdmin(user: any) {
+    const code = String(user?.roleCode || "").trim().toUpperCase();
+    const name = String(user?.role?.name || "").trim().toUpperCase().replace(/\s+/g, "_");
+    return ["ADMIN", "ADMINISTRATOR", "SYSADMIN", "SYSTEM_ADMIN", "SYSTEM_ADMINISTRATOR"].includes(code) ||
+      ["ADMIN", "ADMINISTRATOR", "SYSADMIN", "SYSTEM_ADMIN", "SYSTEM_ADMINISTRATOR"].includes(name);
+  }
+
+  static async effectivePortfolio(user: any) {
+    const legacy = this.permissionNames(user?.role?.permissions);
+    // Temporary, reversible rollback mode while Portfolio role policy semantics
+    // are being confirmed. Routes then continue through their pre-existing
+    // legacy role and business-scope guards; no policy or assignment data is
+    // modified by this switch.
+    if (String(process.env.PORTFOLIO_RBAC_MODE || "").trim().toLowerCase() === "legacy") {
+      return { source: "legacy", subjectId: null, policyVersion: null, assignmentRevision: null, permissions: Object.fromEntries(PORTFOLIO_PERMISSION_KEYS.map((key) => [key, legacy.has(key)])), canManagePolicies: false };
+    }
+    if (this.isPortfolioPolicyAdmin(user)) return { source: "protected-admin", subjectId: null, policyVersion: null, assignmentRevision: null, permissions: Object.fromEntries(PORTFOLIO_PERMISSION_KEYS.map((key) => [key, true])), canManagePolicies: true };
+    const assignment = await (prisma as any).portfolioRoleAssignment.findUnique({ where: { userId: user.id }, include: { subject: { include: { activeVersion: true } } } });
+    const subject = assignment?.subject || await (prisma as any).portfolioAccessRole.findUnique({ where: { globalRoleId: user.roleId }, include: { activeVersion: true } });
+    const version = subject?.status === "enabled" ? subject.activeVersion : null;
+    if (!version) return { source: "legacy", subjectId: subject?.id || null, policyVersion: null, assignmentRevision: assignment?.revision || null, permissions: Object.fromEntries(PORTFOLIO_PERMISSION_KEYS.map((key) => [key, legacy.has(key)])), canManagePolicies: false };
+    const raw = version.permissions && typeof version.permissions === "object" ? version.permissions as Record<string, unknown> : {};
+    const permissions = Object.fromEntries(PORTFOLIO_PERMISSION_KEYS.map((key) => [key, raw[key] === true]));
+    return { source: "configured", subjectId: subject.id, policyVersion: version.version, assignmentRevision: assignment?.revision || null, permissions, canManagePolicies: false };
+  }
+
+  static async portfolioCatalogue() { return portfolioCatalogue(); }
+  static async portfolioRoles() {
+    const roles = await (prisma as any).portfolioAccessRole.findMany({
+      include: {
+        activeVersion: true,
+        draftVersion: true,
+        globalRole: {
+          include: {
+            users: {
+              select: {
+                id: true, firstName: true, lastName: true, email: true,
+                departmentRole: true, updatedAt: true,
+                portfolioRoleAssignment: { select: { subjectId: true } },
+              },
+            },
+          },
+        },
+        assignments: {
+          include: {
+            user: {
+              select: {
+                id: true, firstName: true, lastName: true, email: true,
+                departmentRole: true, updatedAt: true,
+              },
+            },
+          },
+        },
+        _count: { select: { assignments: true } },
+      },
+      orderBy: { name: "asc" },
+    });
+
+    return roles.map((role: any) => {
+      const inheritedMembers = (role.globalRole?.users || []).filter(
+        (user: any) => !user.portfolioRoleAssignment || user.portfolioRoleAssignment.subjectId === role.id,
+      );
+      const membersById = new Map<string, any>();
+      for (const user of inheritedMembers) membersById.set(user.id, user);
+      for (const assignment of role.assignments || []) membersById.set(assignment.user.id, assignment.user);
+      const legacyPermissions = role.globalRole
+        ? [...this.permissionNames(role.globalRole.permissions)].filter((key) => PORTFOLIO_PERMISSION_KEYS.includes(key as any))
+        : [];
+
+      return {
+        ...role,
+        globalRole: role.globalRole
+          ? { id: role.globalRole.id, name: role.globalRole.name, description: role.globalRole.description }
+          : null,
+        legacyPermissions,
+        members: [...membersById.values()],
+        memberCount: membersById.size,
+      };
+    });
+  }
+
+  static async createPortfolioRole(input: any, actor: any) {
+    const name = String(input?.name || "").trim();
+    if (!name || name.length > 80) throw new Error("Role name must contain 1 to 80 characters.");
+    const code = String(input?.code || name.toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_|_$/g, "")).slice(0, 64);
+    const permissions = input?.permissions && typeof input.permissions === "object" ? input.permissions : {};
+    const role = await prisma.$transaction(async (tx: any) => {
+      let globalRole = input?.globalRoleId ? await tx.role.findUnique({ where: { id: String(input.globalRoleId) } }) : await tx.role.findUnique({ where: { name } });
+      if (!globalRole) globalRole = await tx.role.create({ data: { name, code, level: 1, department: "Portfolio", description: String(input?.description || "").trim() || null, permissions: [] } });
+      const linkedPolicy = await tx.portfolioAccessRole.findUnique({ where: { globalRoleId: globalRole.id } });
+      if (linkedPolicy) throw new Error("This global role already has a Portfolio policy.");
+      const subject = await tx.portfolioAccessRole.create({ data: { name: globalRole.name, description: String(input?.description || globalRole.description || "").trim() || null, globalRoleId: globalRole.id, createdById: actor.id } });
+      return subject;
+    });
+    if (input?.permissions) await this.savePortfolioDraft(role.id, permissions, 0, actor);
+    return (prisma as any).portfolioAccessRole.findUnique({
+      where: { id: role.id },
+      include: { activeVersion: true, draftVersion: true, _count: { select: { assignments: true } } },
+    });
+  }
+
+  static validatePortfolioPermissions(raw: any) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("Portfolio permissions must be an object.");
+    for (const key of Object.keys(raw)) if (!PORTFOLIO_PERMISSION_KEYS.includes(key as any) || typeof raw[key] !== "boolean") throw new Error(`Invalid Portfolio permission: ${key}`);
+    for (const key of PORTFOLIO_PERMISSION_KEYS) if (!(key in raw)) throw new Error(`Missing Portfolio permission: ${key}`);
+  }
+
+  static async savePortfolioDraft(subjectId: string, permissions: any, expectedRevision: number, actor: any) {
+    this.validatePortfolioPermissions(permissions);
+    return prisma.$transaction(async (tx: any) => {
+      const subject = await tx.portfolioAccessRole.findUnique({ where: { id: subjectId } });
+      if (!subject) throw new Error("Portfolio role not found.");
+      if (subject.revision !== expectedRevision) { const e: any = new Error("Portfolio role was changed by another user."); e.code = "CONFLICT"; throw e; }
+      const next = await tx.portfolioPolicyVersion.count({ where: { subjectId } }) + 1;
+      const version = await tx.portfolioPolicyVersion.create({ data: { subjectId, version: next, catalogueVersion: PORTFOLIO_CATALOGUE_VERSION, permissions, state: "draft", createdById: actor.id } });
+      await tx.portfolioAccessRole.update({ where: { id: subjectId }, data: { draftVersionId: version.id, revision: { increment: 1 } } });
+      await AuditService.log({ userId: actor.id, action: "PORTFOLIO_POLICY_DRAFT_SAVED", entityType: "PortfolioAccessRole", entityId: subjectId, newValues: { version: next }, eventType: "PERMISSION_CHANGE" });
+      return version;
+    });
+  }
+
+  static async activatePortfolioRole(subjectId: string, expectedRevision: number, actor: any) {
+    return prisma.$transaction(async (tx: any) => {
+      const subject = await tx.portfolioAccessRole.findUnique({ where: { id: subjectId }, include: { draftVersion: true } });
+      if (!subject) throw new Error("Portfolio role not found.");
+      if (subject.revision !== expectedRevision) { const e: any = new Error("Portfolio role was changed by another user."); e.code = "CONFLICT"; throw e; }
+      if (!subject.draftVersion) throw new Error("A draft policy is required before activation.");
+      await tx.portfolioAccessRole.update({ where: { id: subjectId }, data: { activeVersionId: subject.draftVersion.id, status: "enabled", revision: { increment: 1 } } });
+      return { subjectId, version: subject.draftVersion.version };
+    });
+  }
+  static async setPortfolioRoleStatus(subjectId: string, status: "disabled" | "enabled", expectedRevision: number, actor: any) {
+    return prisma.$transaction(async (tx: any) => {
+      const subject = await tx.portfolioAccessRole.findUnique({ where: { id: subjectId } });
+      if (!subject) throw new Error("Portfolio role not found.");
+      if (subject.revision !== expectedRevision) { const e: any = new Error("Portfolio role was changed by another user."); e.code = "CONFLICT"; throw e; }
+      const updated = await tx.portfolioAccessRole.update({ where: { id: subjectId }, data: { status, revision: { increment: 1 } } });
+      await AuditService.log({ userId: actor.id, action: status === "disabled" ? "PORTFOLIO_POLICY_DISABLED" : "PORTFOLIO_POLICY_RESTORED", entityType: "PortfolioAccessRole", entityId: subjectId, newValues: { status }, eventType: "PERMISSION_CHANGE" });
+      return updated;
+    });
+  }
+  static async previewPortfolioRole(subjectId: string) {
+    const subject = await (prisma as any).portfolioAccessRole.findUnique({ where: { id: subjectId }, include: { activeVersion: true, draftVersion: true, _count: { select: { assignments: true } } } });
+    if (!subject) throw new Error("Portfolio role not found.");
+    const active = subject.activeVersion?.permissions || {};
+    const draft = subject.draftVersion?.permissions || active;
+    const changed = PORTFOLIO_PERMISSION_KEYS.filter((key) => Boolean(active[key]) !== Boolean(draft[key])).map((key) => ({ key, from: active[key] === true, to: draft[key] === true }));
+    return { subjectId, role: subject.name, status: subject.status, revision: subject.revision, activeVersion: subject.activeVersion?.version || null, draftVersion: subject.draftVersion?.version || null, affectedAssignments: subject._count.assignments, changed, legacyFallbackOnDisable: subject.status !== "disabled" };
+  }
+  static async portfolioHistory(subjectId?: string) {
+    return prisma.auditLog.findMany({ where: { entityType: { in: ["PortfolioAccessRole", "PortfolioRoleAssignment"] }, ...(subjectId ? { entityId: subjectId } : {}) }, orderBy: { createdAt: "desc" }, take: 100, select: { id: true, action: true, entityType: true, entityId: true, userId: true, oldValues: true, newValues: true, createdAt: true } });
+  }
+
+  static async assignPortfolioRole(userId: string, subjectId: string, actor: any) {
+    return prisma.$transaction(async (tx: any) => {
+      const [user, subject] = await Promise.all([
+        tx.user.findUnique({ where: { id: userId }, include: { role: true } }),
+        tx.portfolioAccessRole.findUnique({ where: { id: subjectId }, include: { globalRole: true } }),
+      ]);
+      if (!user || !subject) throw new Error("User or Portfolio role not found.");
+      if (!subject.globalRole) throw new Error("This Portfolio role is not linked to a staff role and cannot be assigned.");
+      const existing = await tx.portfolioRoleAssignment.findUnique({ where: { userId } });
+      const previousRoleId = existing?.previousRoleId || user.roleId;
+      const previousRoleCode = existing?.previousRoleCode ?? user.roleCode ?? null;
+      await tx.user.update({ where: { id: userId }, data: { roleId: subject.globalRoleId, roleCode: subject.globalRole.code || String(subject.globalRole.name).toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_|_$/g, "") } });
+      const result = await tx.portfolioRoleAssignment.upsert({
+        where: { userId },
+        create: { userId, subjectId, previousRoleId, previousRoleCode, assignedById: actor.id },
+        update: { subjectId, previousRoleId, previousRoleCode, assignedById: actor.id, revision: { increment: 1 } },
+      });
+      await AuditService.log({ userId: actor.id, action: "PORTFOLIO_ROLE_ASSIGNED", entityType: "PortfolioRoleAssignment", entityId: result.id, oldValues: { roleId: user.roleId, role: user.role?.name }, newValues: { userId, subjectId, roleId: subject.globalRoleId, role: subject.globalRole.name }, eventType: "PERMISSION_CHANGE" });
+      return result;
+    });
+  }
+
+  static async removePortfolioRole(userId: string, actor?: any) {
+    return prisma.$transaction(async (tx: any) => {
+      const assignment = await tx.portfolioRoleAssignment.findUnique({ where: { userId }, include: { subject: { select: { globalRoleId: true, name: true } } } });
+      if (!assignment) throw new Error("Portfolio role assignment not found.");
+      const user = await tx.user.findUnique({ where: { id: userId } });
+      const currentRoleId = assignment.subject.globalRoleId;
+      const shouldRestore = user && currentRoleId && user.roleId === currentRoleId && assignment.previousRoleId;
+      if (shouldRestore) await tx.user.update({ where: { id: userId }, data: { roleId: assignment.previousRoleId, roleCode: assignment.previousRoleCode } });
+      await tx.portfolioRoleAssignment.delete({ where: { userId } });
+      if (actor) await AuditService.log({ userId: actor.id, action: "PORTFOLIO_ROLE_UNASSIGNED", entityType: "PortfolioRoleAssignment", entityId: assignment.id, oldValues: { userId, subjectId: assignment.subjectId, role: assignment.subject.name }, newValues: shouldRestore ? { roleId: assignment.previousRoleId, roleCode: assignment.previousRoleCode } : null, eventType: "PERMISSION_CHANGE" });
+      return assignment;
+    });
+  }
+  static async deletePortfolioRole(subjectId: string) {
+    const subject = await (prisma as any).portfolioAccessRole.findUnique({ where: { id: subjectId }, include: { _count: { select: { assignments: true } } } });
+    if (!subject) throw new Error("Portfolio role not found.");
+    if (subject._count.assignments > 0) throw new Error("Remove Portfolio assignments before deleting this role.");
+    await (prisma as any).portfolioPolicyVersion.deleteMany({ where: { subjectId } });
+    return (prisma as any).portfolioAccessRole.delete({ where: { id: subjectId } });
+  }
 
   static permissionNames(raw: unknown) {
     return new Set(asEntries(raw).filter((entry) => entry.value).map((entry) => entry.name));
@@ -98,7 +294,8 @@ export class RbacService {
     if (await prisma.role.findUnique({ where: { name } })) throw new Error("A role with this name already exists.");
     const clone = input?.cloneFromId ? await prisma.role.findUnique({ where: { id: String(input.cloneFromId) } }) : null;
     if (input?.cloneFromId && !clone) throw new Error("The role to clone was not found.");
-    const created = await prisma.role.create({ data: { name, description: String(input?.description || "").trim() || null, permissions: clone ? asEntries(clone.permissions) : [] } });
+    const code = String(input?.code || name.toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_|_$/g, "")).slice(0, 64);
+    const created = await prisma.role.create({ data: { name, code, level: Number(input?.level) || 1, department: String(input?.department || "General").trim(), description: String(input?.description || "").trim() || null, permissions: clone ? asEntries(clone.permissions) : [] } });
     await AuditService.log({ userId: actor.id, action: "RBAC_ROLE_CREATED", entityType: "Role", entityId: created.id, newValues: { name: created.name, clonedFrom: clone?.id || null }, eventType: "PERMISSION_CHANGE" });
     return { id: created.id, name: created.name, description: created.description, permissions: [...this.permissionNames(created.permissions)] };
   }
@@ -107,7 +304,10 @@ export class RbacService {
     const [user, role] = await Promise.all([prisma.user.findUnique({ where: { id: userId }, include: { role: true } }), prisma.role.findUnique({ where: { id: roleId } })]);
     if (!user || !role) throw new Error(!user ? "User not found." : "Role not found.");
     if (user.id === actor.id && !isRbacAdmin({ ...actor, role, roleCode: role.name })) throw new Error("You cannot remove your own administrative role.");
-    await prisma.user.update({ where: { id: userId }, data: { roleId } });
+    await prisma.$transaction(async (tx: any) => {
+      await tx.user.update({ where: { id: userId }, data: { roleId, roleCode: role.code || String(role.name).toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_|_$/g, "") } });
+      await tx.portfolioRoleAssignment.deleteMany({ where: { userId } });
+    });
     await AuditService.log({ userId: actor.id, action: "RBAC_ROLE_ASSIGNED", entityType: "User", entityId: userId, oldValues: { role: user.role?.name }, newValues: { role: role.name }, eventType: "PERMISSION_CHANGE" });
     return { userId, roleId, role: role.name };
   }

@@ -9,6 +9,9 @@ import { BankReconciliationWorkbenchService as W } from "../services/BankReconci
 
 const run = (fn) => async (req: AuthRequest, res: Response) => {
   try {
+    if (!userHasEffectivePermission(req.user, "bank_reconciliation")) {
+      throw Object.assign(new Error("Bank reconciliation permission is required."), { statusCode: 403 });
+    }
     res.json({ success: true, data: await fn(req) });
   } catch (e: any) {
     res.status(typeof e?.statusCode === "number" ? e.statusCode : 400).json({ success: false, message: e?.message || "Error" });
@@ -26,6 +29,7 @@ export const BankReconciliationWorkbenchController = {
       items: req.body?.items,
       openingBalance: req.body?.openingBalance != null && req.body.openingBalance !== "" ? Number(req.body.openingBalance) : null,
       closingBalance: req.body?.closingBalance != null && req.body.closingBalance !== "" ? Number(req.body.closingBalance) : null,
+      preview: req.query?.preview === '1' || req.body?.preview === true,
     })
   ),
   autoMatch: run((req) => W.autoMatch(req.params.sessionId, req.user.id)),

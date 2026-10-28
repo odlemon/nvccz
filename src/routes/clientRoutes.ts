@@ -2,7 +2,7 @@
 import express from "express";
 import { ClientController } from "../controllers/ClientController";
 import { authenticate } from "../middleware/authenticate";
-import { authorize } from "../middleware/permissionAuth";
+import { requirePortfolioPermission } from "../middleware/permissionAuth";
 
 const router = express.Router();
 
@@ -192,7 +192,7 @@ const router = express.Router();
  *       409:
  *         description: Conflict - client already exists
  */
-router.post("/", authenticate, authorize(["admin", "portfolio_mgr"]), ClientController.createClient);
+router.post("/", authenticate, requirePortfolioPermission("lp_management", "create", ["admin", "portfolio_mgr"]), ClientController.createClient);
 
 /**
  * @swagger
@@ -282,7 +282,7 @@ router.post("/", authenticate, authorize(["admin", "portfolio_mgr"]), ClientCont
  *                     totalPages:
  *                       type: integer
  */
-router.get("/", authenticate, authorize(["admin", "fund_manager", "portfolio_mgr", "inv_analyst"]), ClientController.getAllClients);
+router.get("/", authenticate, requirePortfolioPermission("lp_management", "view", ["admin", "fund_manager", "portfolio_mgr", "inv_analyst"]), ClientController.getAllClients);
 
 /**
  * @swagger
@@ -320,7 +320,7 @@ router.get("/", authenticate, authorize(["admin", "fund_manager", "portfolio_mgr
  *                     totalCommitmentAmount:
  *                       type: number
  */
-router.get("/statistics", authenticate, authorize(["admin", "fund_manager", "portfolio_mgr", "inv_analyst"]), ClientController.getClientStatistics);
+router.get("/statistics", authenticate, requirePortfolioPermission("lp_management", "view", ["admin", "fund_manager", "portfolio_mgr", "inv_analyst"]), ClientController.getClientStatistics);
 
 /**
  * @swagger
@@ -344,7 +344,7 @@ router.get("/statistics", authenticate, authorize(["admin", "fund_manager", "por
  *       404:
  *         description: Client not found
  */
-router.get("/:id", authenticate, authorize(["admin", "fund_manager", "portfolio_mgr", "inv_analyst"]), ClientController.getClientById);
+router.get("/:id", authenticate, requirePortfolioPermission("lp_management", "view", ["admin", "fund_manager", "portfolio_mgr", "inv_analyst"]), ClientController.getClientById);
 
 /**
  * @swagger
@@ -368,7 +368,7 @@ router.get("/:id", authenticate, authorize(["admin", "fund_manager", "portfolio_
  *       404:
  *         description: Client not found
  */
-router.get("/investor/:investorId", authenticate, authorize(["admin", "fund_manager", "portfolio_mgr", "inv_analyst"]), ClientController.getClientByInvestorId);
+router.get("/investor/:investorId", authenticate, requirePortfolioPermission("lp_management", "view", ["admin", "fund_manager", "portfolio_mgr", "inv_analyst"]), ClientController.getClientByInvestorId);
 
 /**
  * @swagger
@@ -462,8 +462,8 @@ router.get("/investor/:investorId", authenticate, authorize(["admin", "fund_mana
  *       409:
  *         description: Conflict - duplicate investor ID or email
  */
-router.put("/:id/link-user", authenticate, authorize(["admin", "fund_manager", "portfolio_mgr", "inv_analyst"]), ClientController.linkUser);
-router.put("/:id", authenticate, authorize(["admin", "portfolio_mgr"]), ClientController.updateClient);
+router.put("/:id/link-user", authenticate, requirePortfolioPermission("lp_management", "edit", ["admin", "fund_manager", "portfolio_mgr", "inv_analyst"]), ClientController.linkUser);
+router.put("/:id", authenticate, requirePortfolioPermission("lp_management", "edit", ["admin", "portfolio_mgr"]), ClientController.updateClient);
 
 /**
  * @swagger
@@ -489,7 +489,7 @@ router.put("/:id", authenticate, authorize(["admin", "portfolio_mgr"]), ClientCo
  *       400:
  *         description: Cannot delete client with active commitments
  */
-router.delete("/:id", authenticate, authorize(["admin"]), ClientController.deleteClient);
+router.delete("/:id", authenticate, requirePortfolioPermission("lp_management", "delete", ["admin"]), ClientController.deleteClient);
 
 
 export default router;

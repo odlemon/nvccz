@@ -666,21 +666,18 @@ This is an automated message. Please do not reply to this email.
   static async resolveRoleIdFromRoleCode(roleCode: string): Promise<{ id: string; name: string; code: string }> {
     const { getRoleByCode } = await import('../config/hardcodedRoles');
     const hardcodedRole = getRoleByCode(roleCode);
-
-    if (!hardcodedRole) {
-      throw new Error(`Invalid roleCode: ${roleCode}. Role code not found in hardcoded roles.`);
+    let role = await prisma.role.findFirst({ where: { code: roleCode } });
+    if (!role) {
+      const dynamicRoles = await prisma.role.findMany({ where: { code: null } });
+      role = dynamicRoles.find((candidate) => String(candidate.name).toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_|_$/g, "") === String(roleCode).toUpperCase()) || null;
     }
 
-    // Find the Role record in database by name
-    // Try exact match first, then case-insensitive if needed
-    let role = await prisma.role.findFirst({
-      where: {
-        name: hardcodedRole.name
-      }
-    });
+    // Legacy roles are upgraded gradually; keep resolving their old code/name
+    // mapping until the metadata backfill has populated Role.code.
+    if (!role && hardcodedRole) role = await prisma.role.findFirst({ where: { name: hardcodedRole.name } });
 
     // If exact match fails, try case-insensitive (for MySQL compatibility)
-    if (!role) {
+    if (!role && hardcodedRole) {
       const allRoles = await prisma.role.findMany({
         where: {
           name: {
@@ -688,14 +685,11 @@ This is an automated message. Please do not reply to this email.
           }
         }
       });
-      role = allRoles.find(r => r.name.toLowerCase() === hardcodedRole.name.toLowerCase());
+      role = allRoles.find(r => r.name.toLowerCase() === hardcodedRole.name.toLowerCase()) || null;
     }
 
-    if (!role) {
-      throw new Error(`Role "${hardcodedRole.name}" not found in database. Please ensure roles are synced by running: npx ts-node scripts/sync-hardcoded-roles.ts`);
-    }
-
-    return { id: role.id, name: role.name, code: hardcodedRole.code };
+    if (!role) throw new Error(`Invalid role code: ${roleCode}. Select a role that exists in Admin Management.`);
+    return { id: role.id, name: role.name, code: role.code || hardcodedRole?.code || roleCode };
   }
 
   /**
@@ -1136,6 +1130,11 @@ This is an automated message. Please do not reply to this email.
         userData.roleId != null && String(userData.roleId) !== String(existingUser.roleId);
       const roleCodeChanged =
         userData.roleCode != null && String(userData.roleCode) !== String(existingUser.roleCode ?? "");
+      if (roleIdChanged || roleCodeChanged) {
+        // Admin Management is the canonical staff-role assignment surface. Remove
+        // any Portfolio mirror assignment so access follows the newly selected Role.
+        await (prisma as any).portfolioRoleAssignment.deleteMany({ where: { userId: id } });
+      }
       if (auditContext?.actorUserId && (roleIdChanged || roleCodeChanged)) {
         await AuditService.log({
           userId: auditContext.actorUserId,

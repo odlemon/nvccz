@@ -63,6 +63,7 @@ model User {
   /// decision time in ProcurementRequisitionApprovalService.decide().
   approvalLimit                         Decimal?                        @map("approval_limit") @db.Decimal(15, 2)
   role                                  Role                            @relation(fields: [roleId], references: [id])
+  portfolioRoleAssignment              PortfolioRoleAssignment?
   posts                                 Post[]
   replies                               Reply[]
   newsletters                           Newsletter[]
@@ -410,6 +411,9 @@ model CalendarEntry {
 model Role {
   id                           String                     @id @default(cuid())
   name                         String                     @unique
+  code                         String?                    @unique @db.VarChar(64)
+  level                        Int?                       @db.Int
+  department                   String?                    @db.VarChar(128)
   description                  String?
   permissions                  Json
   /// Portfolio module's own page-level read/write matrix (Settings > Roles & Access).
@@ -421,8 +425,62 @@ model Role {
   updatedAt                    DateTime                   @updatedAt
   users                        User[]
   approvalStages               ProcurementApprovalStage[] @relation("ApprovalStageRole")
+  portfolioAccessRole          PortfolioAccessRole?
 
   @@map("roles")
+}
+
+model PortfolioAccessRole {
+  id                String                    @id @default(cuid())
+  name              String                    @unique
+  description       String?
+  globalRoleId      String?                   @unique @map("global_role_id")
+  activeVersionId   String?                   @unique @map("active_version_id")
+  draftVersionId    String?                   @unique @map("draft_version_id")
+  revision          Int                       @default(0)
+  status            String                    @default("enabled")
+  createdById       String                    @map("created_by_id")
+  createdAt         DateTime                  @default(now()) @map("created_at")
+  updatedAt         DateTime                  @updatedAt @map("updated_at")
+  globalRole        Role?                     @relation(fields: [globalRoleId], references: [id], onDelete: SetNull, onUpdate: NoAction)
+  activeVersion     PortfolioPolicyVersion?   @relation("PortfolioActiveVersion", fields: [activeVersionId], references: [id], onDelete: SetNull, onUpdate: NoAction)
+  draftVersion      PortfolioPolicyVersion?   @relation("PortfolioDraftVersion", fields: [draftVersionId], references: [id], onDelete: SetNull, onUpdate: NoAction)
+  versions          PortfolioPolicyVersion[]  @relation("PortfolioPolicyVersions")
+  assignments       PortfolioRoleAssignment[]
+  @@map("portfolio_access_roles")
+}
+
+model PortfolioPolicyVersion {
+  id                String              @id @default(cuid())
+  subjectId         String              @map("subject_id")
+  version           Int
+  catalogueVersion  String              @map("catalogue_version")
+  permissions       Json
+  state             String              @default("draft")
+  createdById       String              @map("created_by_id")
+  createdAt         DateTime            @default(now()) @map("created_at")
+  subject           PortfolioAccessRole @relation("PortfolioPolicyVersions", fields: [subjectId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  activeFor         PortfolioAccessRole? @relation("PortfolioActiveVersion")
+  draftFor          PortfolioAccessRole? @relation("PortfolioDraftVersion")
+  @@unique([subjectId, version])
+  @@index([subjectId, state])
+  @@map("portfolio_policy_versions")
+}
+
+model PortfolioRoleAssignment {
+  id            String              @id @default(cuid())
+  userId        String              @unique @map("user_id")
+  subjectId     String              @map("subject_id")
+  previousRoleId   String?           @map("previous_role_id")
+  previousRoleCode String?           @map("previous_role_code") @db.VarChar(64)
+  revision      Int                 @default(0)
+  assignedById  String              @map("assigned_by_id")
+  createdAt     DateTime            @default(now()) @map("created_at")
+  updatedAt     DateTime            @updatedAt @map("updated_at")
+  user          User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  subject       PortfolioAccessRole @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+  @@index([subjectId])
+  @@map("portfolio_role_assignments")
 }
 
 /// Shared by the Home hub's News feed and Forums: `category` null = a News/company post,
@@ -557,40 +615,45 @@ model Event {
 }
 
 model EventGuest {
-  id                  String          @id @default(cuid())
-  eventId             String
-  email               String
-  name                String
-  salutation          String?
-  phone               String?
-  company             String?
-  title               String?
-  invitationToken     String          @unique
-  invitationSentAt    DateTime?
-  deliveryStatus      String          @default("PENDING")
-  deliveryError       String?         @db.Text
-  openedAt            DateTime?
-  lastOpenedAt        DateTime?
-  openCount           Int             @default(0)
-  clickedAt           DateTime?
-  lastClickedAt       DateTime?
-  clickCount          Int             @default(0)
-  rsvpStatus          RSVPStatus      @default(PENDING)
-  rsvpRespondedAt     DateTime?
-  rsvpNotes           String?         @db.Text
-  checkedIn           Boolean         @default(false)
-  checkedInAt         DateTime?
-  checkedInBy         String?
-  dietaryRequirements String?         @db.Text
-  accessibilityNeeds  String?         @db.Text
-  emergencyContact    String?
-  emergencyPhone      String?
-  createdAt           DateTime        @default(now())
-  updatedAt           DateTime        @updatedAt
-  event               Event           @relation(fields: [eventId], references: [id], onDelete: Cascade)
-  checkedInUser       User?           @relation("EventGuestCheckIn", fields: [checkedInBy], references: [id])
-  feedback            EventFeedback[]
-  checkIns            EventCheckIn[]
+  id                         String          @id @default(cuid())
+  eventId                    String
+  email                      String
+  name                       String
+  salutation                 String?
+  phone                      String?
+  company                    String?
+  title                      String?
+  invitationToken            String          @unique
+  announcementSentAt         DateTime?
+  announcementDeliveryStatus String          @default("PENDING")
+  announcementDeliveryError  String?         @db.Text
+  anniversaryVideoUrl        String?         @db.Text
+  videoConsentAt             DateTime?
+  invitationSentAt           DateTime?
+  deliveryStatus             String          @default("PENDING")
+  deliveryError              String?         @db.Text
+  openedAt                   DateTime?
+  lastOpenedAt               DateTime?
+  openCount                  Int             @default(0)
+  clickedAt                  DateTime?
+  lastClickedAt              DateTime?
+  clickCount                 Int             @default(0)
+  rsvpStatus                 RSVPStatus      @default(PENDING)
+  rsvpRespondedAt            DateTime?
+  rsvpNotes                  String?         @db.Text
+  checkedIn                  Boolean         @default(false)
+  checkedInAt                DateTime?
+  checkedInBy                String?
+  dietaryRequirements        String?         @db.Text
+  accessibilityNeeds         String?         @db.Text
+  emergencyContact           String?
+  emergencyPhone             String?
+  createdAt                  DateTime        @default(now())
+  updatedAt                  DateTime        @updatedAt
+  event                      Event           @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  checkedInUser              User?           @relation("EventGuestCheckIn", fields: [checkedInBy], references: [id])
+  feedback                   EventFeedback[]
+  checkIns                   EventCheckIn[]
 
   @@unique([eventId, email])
   @@map("event_guests")
@@ -1114,30 +1177,30 @@ model JournalEntryLine {
 }
 
 model Expense {
-  id                 String          @id @default(cuid())
+  id                 String               @id @default(cuid())
   vendorId           String
   categoryId         String
-  amount             Decimal         @db.Decimal(15, 2)
-  vatAmount          Decimal         @default(0.00) @db.Decimal(15, 2)
-  totalAmount        Decimal         @db.Decimal(15, 2)
+  amount             Decimal              @db.Decimal(15, 2)
+  vatAmount          Decimal              @default(0.00) @db.Decimal(15, 2)
+  totalAmount        Decimal              @db.Decimal(15, 2)
   currencyId         String
   transactionDate    DateTime
   description        String
   receiptNumber      String?
-  isTaxable          Boolean         @default(false)
-  paymentMethod      String          @default("BANK")
-  status             String          @default("DRAFT")
-  isActive           Boolean         @default(true)
+  isTaxable          Boolean              @default(false)
+  paymentMethod      String               @default("BANK")
+  status             String               @default("DRAFT")
+  isActive           Boolean              @default(true)
   journalEntryId     String?
   createdById        String
-  createdAt          DateTime        @default(now())
-  updatedAt          DateTime        @updatedAt
-  vendor             Vendor          @relation(fields: [vendorId], references: [id])
-  category           ExpenseCategory @relation(fields: [categoryId], references: [id])
-  currency           Currency        @relation(fields: [currencyId], references: [id])
-  journalEntry       JournalEntry?   @relation(fields: [journalEntryId], references: [id])
-  createdBy          User            @relation(fields: [createdById], references: [id])
-  usdZwgRateSnapshot Decimal?        @map("usd_zwg_rate_snapshot") @db.Decimal(18, 6)
+  createdAt          DateTime             @default(now())
+  updatedAt          DateTime             @updatedAt
+  vendor             Vendor               @relation(fields: [vendorId], references: [id])
+  category           ExpenseCategory      @relation(fields: [categoryId], references: [id])
+  currency           Currency             @relation(fields: [currencyId], references: [id])
+  journalEntry       JournalEntry?        @relation(fields: [journalEntryId], references: [id])
+  createdBy          User                 @relation(fields: [createdById], references: [id])
+  usdZwgRateSnapshot Decimal?             @map("usd_zwg_rate_snapshot") @db.Decimal(18, 6)
   attachments        AccountingDocument[] @relation("ExpenseAttachments")
 
   @@map("expenses")
@@ -4255,6 +4318,7 @@ model DepreciationRecord {
   id                      String    @id @default(cuid())
   assetId                 String
   period                  String
+  depreciationDate        DateTime? @map("depreciation_date") @db.Date
   depreciationAmount      Decimal   @db.Decimal(15, 2)
   accumulatedDepreciation Decimal   @db.Decimal(15, 2)
   bookValue               Decimal   @db.Decimal(15, 2)
@@ -8270,7 +8334,7 @@ model AccountingDocument {
   createdAt     DateTime @default(now()) @map("created_at")
   updatedAt     DateTime @updatedAt @map("updated_at")
 
-  uploadedBy User? @relation(fields: [uploadedById], references: [id], onDelete: SetNull)
+  uploadedBy User?    @relation(fields: [uploadedById], references: [id], onDelete: SetNull)
   expense    Expense? @relation("ExpenseAttachments", fields: [expenseId], references: [id], onDelete: Cascade)
 
   @@index([category], map: "accounting_documents_category_idx")
@@ -10751,9 +10815,9 @@ model FundraisingKycCase {
   createdAt        DateTime  @default(now()) @map("created_at")
   updatedAt        DateTime  @updatedAt @map("updated_at")
 
-  investor    InvestorOrganisation       @relation(fields: [investorId], references: [id], onDelete: Restrict)
-  invitations   FundraisingKycInvitation[]
-  livenessSessions FundraisingKycLivenessSession[]
+  investor          InvestorOrganisation             @relation(fields: [investorId], references: [id], onDelete: Restrict)
+  invitations       FundraisingKycInvitation[]
+  livenessSessions  FundraisingKycLivenessSession[]
   externalAuditLogs FundraisingKycExternalAuditLog[]
 
   @@index([investorId], map: "fundraising_kyc_cases_investor_idx")
@@ -10771,7 +10835,7 @@ model FundraisingKycInvitation {
   createdAt DateTime  @default(now()) @map("created_at")
   updatedAt DateTime  @updatedAt @map("updated_at")
 
-  kycCase FundraisingKycCase @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  kycCase           FundraisingKycCase               @relation(fields: [caseId], references: [id], onDelete: Cascade)
   externalAuditLogs FundraisingKycExternalAuditLog[]
   uploadedDocuments FundraisingDocument[]
   livenessSessions  FundraisingKycLivenessSession[]
@@ -10800,16 +10864,16 @@ model FundraisingKycExternalAuditLog {
 }
 
 model FundraisingKycLivenessSession {
-  id              String   @id @default(cuid())
-  caseId          String   @map("case_id")
-  invitationId    String   @map("invitation_id")
-  challenge       String   @db.VarChar(128)
-  status          String   @default("PENDING") @db.VarChar(32)
-  evidenceRef     String?  @map("evidence_ref") @db.VarChar(512)
-  resultMetadata  Json?    @map("result_metadata")
-  expiresAt       DateTime @map("expires_at")
-  createdAt       DateTime @default(now()) @map("created_at")
-  updatedAt       DateTime @updatedAt @map("updated_at")
+  id             String   @id @default(cuid())
+  caseId         String   @map("case_id")
+  invitationId   String   @map("invitation_id")
+  challenge      String   @db.VarChar(128)
+  status         String   @default("PENDING") @db.VarChar(32)
+  evidenceRef    String?  @map("evidence_ref") @db.VarChar(512)
+  resultMetadata Json?    @map("result_metadata")
+  expiresAt      DateTime @map("expires_at")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
 
   kycCase    FundraisingKycCase       @relation(fields: [caseId], references: [id], onDelete: Cascade)
   invitation FundraisingKycInvitation @relation(fields: [invitationId], references: [id], onDelete: Cascade)
@@ -11229,10 +11293,10 @@ model FundraisingDocument {
   createdAt            DateTime @default(now()) @map("created_at")
   updatedAt            DateTime @updatedAt @map("updated_at")
 
-  campaign FundraisingCampaign?         @relation(fields: [campaignId], references: [id], onDelete: SetNull)
-  investor InvestorOrganisation?        @relation(fields: [investorId], references: [id], onDelete: SetNull)
-  externalInvitation FundraisingKycInvitation? @relation(fields: [externalInvitationId], references: [id], onDelete: SetNull)
-  versions FundraisingDocumentVersion[]
+  campaign           FundraisingCampaign?         @relation(fields: [campaignId], references: [id], onDelete: SetNull)
+  investor           InvestorOrganisation?        @relation(fields: [investorId], references: [id], onDelete: SetNull)
+  externalInvitation FundraisingKycInvitation?    @relation(fields: [externalInvitationId], references: [id], onDelete: SetNull)
+  versions           FundraisingDocumentVersion[]
 
   @@index([campaignId], map: "fundraising_documents_campaign_idx")
   @@index([investorId], map: "fundraising_documents_investor_idx")

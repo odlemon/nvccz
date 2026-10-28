@@ -24,7 +24,10 @@ async function main() {
         where: { id: existing.id },
         data: {
           name: hardcoded.name,
-          description: hardcoded.description
+          description: hardcoded.description,
+          code: hardcoded.code,
+          level: hardcoded.level,
+          department: hardcoded.department,
         }
       });
       console.log(`🔁 Updated existing role: ${hardcoded.name}`);
@@ -33,7 +36,10 @@ async function main() {
         data: {
           name: hardcoded.name,
           description: hardcoded.description,
-          permissions: []
+          permissions: [],
+          code: hardcoded.code,
+          level: hardcoded.level,
+          department: hardcoded.department,
         }
       });
       console.log(`➕ Created new role: ${hardcoded.name}`);

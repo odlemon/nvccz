@@ -2,7 +2,7 @@
 import { Router } from "express";
 import multer from "multer";
 import { authenticate } from "../middleware/authenticate";
-import { authorize } from "../middleware/permissionAuth";
+import { requirePortfolioPermission } from "../middleware/permissionAuth";
 import {
   requireDealExecutionPackEdit,
   requireDealExecutionPackExecute,
@@ -18,7 +18,7 @@ const upload = multer({
 });
 
 router.use(authenticate);
-router.use(authorize(gpRoles));
+router.use(requirePortfolioPermission("deals", "view", gpRoles));
 
 router.get("/", DealExecutionPackController.list);
 router.post("/", requireDealExecutionPackEdit, DealExecutionPackController.create);
@@ -28,6 +28,7 @@ router.get("/:packId/dashboard", requireDealExecutionPackView, DealExecutionPack
 router.get("/:packId/documents", requireDealExecutionPackView, DealExecutionPackController.listDocuments);
 router.post(
   "/:packId/documents/:slotCode/upload",
+  requirePortfolioPermission("documents_vault", "edit"),
   requireDealExecutionPackView,
   requireDealExecutionPackEdit,
   upload.single("document"),
@@ -60,10 +61,11 @@ router.patch(
 router.post("/:packId/cps/:cpId/satisfy", requireDealExecutionPackView, DealExecutionPackController.satisfyCp);
 
 router.get("/:packId/signatures", requireDealExecutionPackView, DealExecutionPackController.listSignatures);
-router.post("/:packId/signatures/:signatureId/sign", requireDealExecutionPackView, DealExecutionPackController.sign);
+router.post("/:packId/signatures/:signatureId/sign", requirePortfolioPermission("e_signatures", "approve"), requireDealExecutionPackView, DealExecutionPackController.sign);
 
 router.post(
   "/:packId/execute",
+  requirePortfolioPermission("e_signatures", "approve"),
   requireDealExecutionPackView,
   requireDealExecutionPackExecute,
   DealExecutionPackController.execute

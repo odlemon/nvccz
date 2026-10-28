@@ -13,6 +13,7 @@ import { prisma } from "../utils/database";
 import AuditService from "./AuditService";
 import FiscalCalendarService from "./FiscalCalendarService";
 import { parseBankStatementCSV } from "./BankStatementUploadService";
+import { parseCBZStatementPdf } from "./CBZStatementPdfParser";
 import { CashbookReconciliationSessionService } from "./CashbookReconciliationSessionService";
 import { CashbookService } from "./CashbookService";
 
@@ -64,11 +65,14 @@ export class BankReconciliationWorkbenchService {
   }
 
   /** Import the statement for a draft: CSV (bank template) or typed lines. Replaces an earlier import on the draft. */
-  static async importStatement(params: { sessionId: string; userId: string; fileBuffer?: Buffer; fileName?: string | null; items?: any[]; openingBalance?: number | null; closingBalance?: number | null }) {
+  static async importStatement(params: { sessionId: string; userId: string; fileBuffer?: Buffer; fileName?: string | null; items?: any[]; openingBalance?: number | null; closingBalance?: number | null; preview?: boolean }) {
     const s = await this.draftSession(params.sessionId);
     let parsed: any;
     if (params.fileBuffer) {
-      parsed = parseBankStatementCSV(params.fileBuffer);
+      const name = String(params.fileName || '').toLowerCase();
+      if (name.endsWith('.pdf')) parsed = await parseCBZStatementPdf(params.fileBuffer);
+      else if (name.endsWith('.csv')) parsed = parseBankStatementCSV(params.fileBuffer);
+      else throw fail('Upload a PDF or CSV bank statement.');
     } else {
       parsed = {
         openingBalance: params.openingBalance ?? null,
@@ -83,9 +87,14 @@ export class BankReconciliationWorkbenchService {
       if ((Number(i.debitAmount) || 0) && (Number(i.creditAmount) || 0)) throw fail(`A statement line is a debit or a credit, not both (${i.description || i.reference || "line"}).`);
     }
     const lines = items.map((i) => ({ ...i, day: statementDay(i.transactionDate) }));
+    const bank = await prisma.bank.findUnique({ where: { id: s.bankId }, include: { currency: { select: { code: true } } } });
+    if (parsed.accountNumber && bank?.accountNumber && String(parsed.accountNumber).replace(/\D/g, '') !== String(bank.accountNumber).replace(/\D/g, '')) throw fail('The statement account does not match the selected bank.');
+    if (parsed.accountCurrency && bank?.currency?.code && String(parsed.accountCurrency).toUpperCase() !== String(bank.currency.code).toUpperCase()) throw fail('The statement currency does not match the selected bank.');
     const end = new Date(s.statementDate); end.setHours(23, 59, 59, 999);
     const late = lines.filter((l) => l.day > end);
     if (late.length) throw fail(`${late.length} statement line(s) are dated after this reconciliation's statement date; set the statement date to the statement's last day.`);
+    const earliest = lines.filter((l) => l.day < new Date(s.statementDate.getTime() - 31 * 86400000));
+    if (earliest.length) throw fail(`${earliest.length} statement line(s) fall more than 31 days before the statement date.`);
     const credits = r2(lines.reduce((t, l) => t + (Number(l.creditAmount) || 0), 0));
     const debits = r2(lines.reduce((t, l) => t + (Number(l.debitAmount) || 0), 0));
     const prior = await CashbookReconciliationSessionService.getPriorClosingBalance(s.bankId, s.id);
@@ -100,7 +109,16 @@ export class BankReconciliationWorkbenchService {
       throw fail(`The statement opens at ${opening.toFixed(2)} but the last reconciliation of this account closed at ${prior.toFixed(2)}; a statement is missing in between.`);
     }
 
+    if (params.preview) return { preview: true, lines: lines.length, openingBalance: opening, closingBalance: closing, totalDebits: debits, totalCredits: credits, items: lines.map((l, index) => ({ row: index + 1, transactionDate: l.day.toISOString().slice(0, 10), valueDate: l.valueDate ? statementDay(l.valueDate).toISOString().slice(0, 10) : null, reference: l.reference || null, description: l.description, debitAmount: Number(l.debitAmount) || 0, creditAmount: Number(l.creditAmount) || 0, balance: l.balance ?? null })) };
+
     const old = await this.link(s.id);
+    if (old) {
+      const existing = await prisma.bankStatement.findUnique({ where: { id: old.bank_statement_id }, include: { items: true } });
+      if (existing && existing.items.length === lines.length && Math.abs(num(existing.openingBalance) - opening) < 0.01 && Math.abs(num(existing.closingBalance) - closing) < 0.01 && Math.abs(num(existing.totalDebits) - debits) < 0.01 && Math.abs(num(existing.totalCredits) - credits) < 0.01 && existing.items.every((item: any, index: number) => {
+        const row = lines[index];
+        return item.transactionDate.toISOString().slice(0, 10) === row.day.toISOString().slice(0, 10) && Math.abs(num(item.debitAmount) - (Number(row.debitAmount) || 0)) < 0.01 && Math.abs(num(item.creditAmount) - (Number(row.creditAmount) || 0)) < 0.01;
+      })) throw fail('This statement is already imported into the reconciliation.');
+    }
     const stmtId = await prisma.$transaction(async (tx) => {
       if (old) {
         await tx.$executeRawUnsafe("DELETE FROM cashbook_reconciliation_statements WHERE session_id = ?", s.id);
@@ -267,6 +285,7 @@ export class BankReconciliationWorkbenchService {
     if (s.status !== "FINALIZED") throw fail("Only a finished reconciliation can be reopened.");
     const latest = await prisma.cashbookReconciliationSession.findFirst({ where: { bankId: s.bankId, status: "FINALIZED" }, orderBy: [{ statementDate: "desc" }, { finishedAt: "desc" }] });
     if (!latest || latest.id !== s.id) throw fail("Only the latest finished reconciliation of an account can be reopened; reopen the later ones first.");
+    await PeriodLockService.assertModuleDateOpen({ moduleCode: "BANK", accountingDate: s.statementDate, userId, source: "API", actionType: "REOPEN_BANK_RECONCILIATION" });
     const link = await this.link(s.id);
     await prisma.$transaction(async (tx) => {
       await tx.cashbookEntry.updateMany({ where: { cashbookReconciliationSessionId: s.id }, data: { isReconciled: false, reconciledAt: null, reconciledById: null, cashbookReconciliationSessionId: null } });
