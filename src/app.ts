@@ -477,11 +477,14 @@ app.use(async (req, res, next) => {
 import { attachRequestMeta } from "./middleware/requestMeta"
 app.use(attachRequestMeta)
 
-// SRD §33: audit history is read-only for everyone. No route writes, edits or deletes an audit entry, and any attempt to
-// (PUT / PATCH / DELETE / POST on an audit path) is refused here before it reaches a controller.
+// SRD §33: audit history is append-only. General audit write routes are refused here; the one
+// permission-checked Payroll export endpoint below may append an export event to its separate
+// Payroll audit ledger. No caller can edit or delete existing audit entries.
 app.use((req, res, next) => {
   if (["GET", "HEAD", "OPTIONS"].includes(req.method)) return next();
-  if (/(^|\/)audit([-_](logs?|events?|trail|entries))?(\/|$)/i.test(req.path.replace(/^\/api/i, ""))) {
+  const auditPath = req.path.replace(/^\/api/i, "");
+  const payrollAuditExportAppend = req.method === "POST" && /^\/payroll\/audit\/export\/?$/i.test(auditPath);
+  if (!payrollAuditExportAppend && /(^|\/)audit([-_](logs?|events?|trail|entries))?(\/|$)/i.test(auditPath)) {
     return res.status(405).json({ success: false, code: "AUDIT_IMMUTABLE", message: "Audit history is immutable: entries cannot be created, edited or deleted through the API." });
   }
   next();

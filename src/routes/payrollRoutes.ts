@@ -6,11 +6,15 @@ import { PayrollExtendedController } from '../controllers/PayrollExtendedControl
 import { PayrollAccessController } from '../controllers/PayrollAccessController';
 import { PayrollEmployeeProvisionController } from '../controllers/PayrollEmployeeProvisionController';
 import { PayrollDocumentController } from '../controllers/PayrollDocumentController';
+import { PayrollReportController } from '../controllers/PayrollReportController';
 import { PayrollAccessRosterService } from '../services/payroll/PayrollAccessRosterService';
 import { authenticate } from '../middleware/authenticate';
+import { payrollAuditRequest } from '../middleware/payrollAudit';
 import { requireAnyPermission } from '../middleware/permissionAuth';
 import { PAYROLL_PERMISSIONS as P } from '../config/payrollPermissions';
 import { PayrollVendorService } from '../services/payroll/PayrollVendorService';
+import { PayrollAuditService } from '../services/payroll/PayrollAuditService';
+import { PayrollAccessPolicyService } from '../services/payroll/PayrollAccessPolicyService';
 import {
   PayrollInputService,
   PayrollCalendarService,
@@ -33,6 +37,9 @@ import {
  * authenticated user may read their own pay data and nobody else's.
  */
 const router = Router();
+// Wrap every route before permission/controller middleware so the response
+// hook can record successful changes, failed attempts, and sensitive detail views.
+router.use(payrollAuditRequest);
 
 const canViewEmployees = requireAnyPermission([P.employeesView, P.employeesManage]);
 const canManageEmployees = requireAnyPermission([P.employeesManage]);
@@ -56,6 +63,8 @@ const canManageCalendar = requireAnyPermission([P.calendarManage]);
 const canViewOnboarding = requireAnyPermission([P.onboardingView, P.onboardingManage]);
 const canManageOnboarding = requireAnyPermission([P.onboardingManage]);
 const canManageSettings = requireAnyPermission([P.settingsManage]);
+const canViewReports = requireAnyPermission([P.reportsView, P.reportsManage]);
+const canManageReports = requireAnyPermission([P.reportsManage]);
 
 const employeePictureUpload = multer({
   storage: multer.memoryStorage(),
@@ -89,6 +98,18 @@ router.get('/me/access', authenticate, PayrollAccessController.getMyAccess);
 // array that died with the page, so the governance screen showed invented
 // history. Backed by payroll_audit_events (npm run db:migrate:payroll-v6-audit-table).
 router.get('/audit', authenticate, requireAnyPermission([P.auditView]), PayrollAccessController.listAudit);
+router.post('/audit/export', authenticate, requireAnyPermission([P.auditView]), async (req, res) => {
+  const format = String(req.body?.format || '').toLowerCase();
+  if (!['pdf', 'excel', 'csv'].includes(format)) {
+    return res.status(400).json({ success: false, message: 'Choose PDF, Excel, or CSV.' });
+  }
+  await PayrollAuditService.record({
+    action: 'AUDIT_EVIDENCE_EXPORTED', eventClass: 'Access', entityType: 'payroll_audit_export',
+    entityLabel: format.toUpperCase(), detail: `Exported the filtered Payroll audit ledger as ${format.toUpperCase()}.`,
+    actor: (req as any).user, request: req,
+  });
+  res.json({ success: true, message: 'Audit export recorded.' });
+});
 
 // ===== EMPLOYEE MANAGEMENT ROUTES =====
 /* Swagger: multipart create/update in src/config/payroll-endpoints.ts (Payroll tag) */
@@ -165,6 +186,8 @@ router.put('/statutory/brackets/:id', authenticate, canManageTax, PayrollExtende
 router.delete('/statutory/brackets/:id', authenticate, canManageTax, PayrollExtendedController.deleteBracket);
 router.get('/statutory/levies', authenticate, canViewTax, PayrollExtendedController.listLevies);
 router.put('/statutory/levies', authenticate, canManageTax, PayrollExtendedController.upsertLevies);
+router.get('/statutory/mappings', authenticate, canViewTax, PayrollController.listStatutoryMappings);
+router.put('/statutory/mappings', authenticate, canManageTax, PayrollController.updateStatutoryMapping);
 
 // ===== SALARY STRUCTURE MANAGEMENT =====
 router.post('/salary-structures', authenticate, canManageComponents, PayrollController.createSalaryStructure);
@@ -175,6 +198,7 @@ router.delete('/salary-structures/:id', authenticate, canManageComponents, Payro
 // ===== LEAVE BALANCE MANAGEMENT =====
 router.post('/leave-balances', authenticate, canManageLeave, PayrollController.updateLeaveBalance);
 router.get('/leave-balances', authenticate, canViewLeave, PayrollController.getAllLeaveBalances);
+router.get('/leave-balances/employee-options', authenticate, canManageLeave, PayrollController.getLeaveBalanceEmployees);
 
 // ===== TAX RULES MANAGEMENT =====
 router.post('/tax-rules', authenticate, canManageTax, PayrollController.createTaxRule);
@@ -183,6 +207,9 @@ router.put('/tax-rules/:id', authenticate, canManageTax, PayrollController.updat
 router.delete('/tax-rules/:id', authenticate, canManageTax, PayrollController.deleteTaxRule);
 
 // ===== ALLOWANCE TYPES MANAGEMENT =====
+router.get('/component-accounts', authenticate, requireAnyPermission([P.componentsView, P.componentsManage, P.taxView, P.taxManage]), PayrollController.listComponentAccounts);
+router.get('/component-employees', authenticate, canManageComponents, PayrollController.listComponentEmployees);
+router.post('/component-assignments', authenticate, canManageComponents, PayrollController.assignComponent);
 router.post('/allowance-types', authenticate, canManageComponents, PayrollController.createAllowanceType);
 router.get('/allowance-types', authenticate, canViewComponents, PayrollController.getAllowanceTypes);
 router.put('/allowance-types/:id', authenticate, canManageComponents, PayrollController.updateAllowanceType);
@@ -256,6 +283,7 @@ router.delete('/bank-templates/:id', authenticate, canManageSettings, PayrollCon
 // register, because nothing existed behind them to read. authenticate and the grant run
 // before multer, so an unauthorised upload is refused without its body being parsed.
 const canViewAccess = requireAnyPermission([P.accessView, P.accessManage]);
+const canManageAccess = requireAnyPermission([P.accessManage]);
 const canViewVault = requireAnyPermission([P.vaultView, P.vaultManage]);
 const canManageVault = requireAnyPermission([P.vaultManage]);
 
@@ -277,8 +305,46 @@ function payrollDocumentMultipart(req: any, res: any, next: any) {
 }
 
 router.get('/access/roster', authenticate, canViewAccess, handle(() => PayrollAccessRosterService.roster()));
+router.get('/access/roles', authenticate, canViewAccess, async (_req, res) => {
+  try { res.json({ success: true, data: await PayrollAccessPolicyService.list() }); }
+  catch (error: any) { res.status(500).json({ success: false, message: error?.message || 'Payroll roles could not be loaded.' }); }
+});
+router.get('/access/assignable-users', authenticate, canManageAccess, async (req, res) => {
+  try {
+    const data = await PayrollAccessPolicyService.assignableUsers({ search: String(req.query.search || ''), page: Number(req.query.page) || 1, limit: Number(req.query.limit) || 20 });
+    res.json({ success: true, data });
+  } catch (error: any) { res.status(500).json({ success: false, message: error?.message || 'Staff accounts could not be loaded.' }); }
+});
+router.post('/access/roles', authenticate, canManageAccess, async (req, res) => {
+  try { res.status(201).json({ success: true, data: await PayrollAccessPolicyService.create(req.body, (req as any).user, req) }); }
+  catch (error: any) { res.status(/exists|unique/i.test(error?.message || '') ? 409 : 422).json({ success: false, message: error?.message || 'Payroll role could not be created.' }); }
+});
+router.put('/access/roles/:roleId/draft', authenticate, canManageAccess, async (req, res) => {
+    try { res.json({ success: true, data: await PayrollAccessPolicyService.saveDraft(req.params.roleId, req.body?.permissions, Number(req.body?.expectedRevision ?? -1), (req as any).user, req, req.body?.description) }); }
+  catch (error: any) { res.status(error?.code === 'CONFLICT' ? 409 : /not found/i.test(error?.message || '') ? 404 : 422).json({ success: false, message: error?.message || 'Payroll role draft could not be saved.' }); }
+});
+router.post('/access/roles/:roleId/activate', authenticate, canManageAccess, async (req, res) => {
+  try { res.json({ success: true, data: await PayrollAccessPolicyService.activate(req.params.roleId, Number(req.body?.expectedRevision ?? -1), (req as any).user, req) }); }
+  catch (error: any) { res.status(error?.code === 'CONFLICT' ? 409 : /not found/i.test(error?.message || '') ? 404 : 422).json({ success: false, message: error?.message || 'Payroll role could not be activated.' }); }
+});
+router.post('/access/roles/:roleId/status', authenticate, canManageAccess, async (req, res) => {
+  try { res.json({ success: true, data: await PayrollAccessPolicyService.setStatus(req.params.roleId, req.body?.enabled === true, Number(req.body?.expectedRevision ?? -1), (req as any).user, req) }); }
+  catch (error: any) { res.status(error?.code === 'CONFLICT' ? 409 : /not found/i.test(error?.message || '') ? 404 : 422).json({ success: false, message: error?.message || 'Payroll role status could not be changed.' }); }
+});
+router.put('/access/role-assignments/:userId', authenticate, canManageAccess, async (req, res) => {
+  try { res.json({ success: true, data: await PayrollAccessPolicyService.assign(req.params.userId, String(req.body?.roleId || ''), (req as any).user, req) }); }
+  catch (error: any) { res.status(error?.code === 'CONFLICT' ? 409 : /not found/i.test(error?.message || '') ? 404 : 422).json({ success: false, message: error?.message || 'Payroll role could not be assigned.' }); }
+});
+router.delete('/access/role-assignments/:userId', authenticate, canManageAccess, async (req, res) => {
+  try { res.json({ success: true, data: await PayrollAccessPolicyService.unassign(req.params.userId, (req as any).user, req) }); }
+  catch (error: any) { res.status(/not found/i.test(error?.message || '') ? 404 : 422).json({ success: false, message: error?.message || 'Payroll role assignment could not be removed.' }); }
+});
 router.get('/documents', authenticate, canViewVault, PayrollDocumentController.list);
 router.post('/documents', authenticate, canManageVault, payrollDocumentMultipart, PayrollDocumentController.upload);
 router.get('/documents/:id/download', authenticate, canViewVault, PayrollDocumentController.download);
+
+// ===== COMPLIANCE REPORT STUDIO =====
+router.get('/reports', authenticate, canViewReports, PayrollReportController.list);
+router.post('/reports/generate', authenticate, canManageReports, PayrollReportController.generate);
 
 export default router;

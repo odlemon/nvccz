@@ -236,7 +236,7 @@ export class PayrollCalendarService {
   static async listGroups() {
     const groups = await db().payrollPayGroup.findMany({
       orderBy: { name: "asc" },
-      include: { periods: { orderBy: { periodStart: "desc" } } },
+      include: { periods: { orderBy: { periodStart: "desc" } }, currencies: { orderBy: { currencyCode: "asc" } } },
     });
     const items = groups.map((g: any) => ({
       id: g.id,
@@ -245,6 +245,7 @@ export class PayrollCalendarService {
       frequency: g.frequency,
       payDayOfMonth: g.payDayOfMonth,
       currencyCode: g.currencyCode,
+      currencyCodes: g.currencies?.length ? g.currencies.map((c: any) => c.currencyCode) : [g.currencyCode],
       isActive: g.isActive,
       periodCount: g.periods.length,
       openPeriods: g.periods.filter((p: any) => p.status === "OPEN").length,
@@ -277,9 +278,16 @@ export class PayrollCalendarService {
 
   static async createGroup(params: Record<string, unknown>) {
     const name = String(params.name ?? "").trim();
-    const code = String(params.code ?? "").trim().toUpperCase();
+    let code = String(params.code ?? "").trim().toUpperCase();
     if (!name) throw bad("name is required");
-    if (!code) throw bad("code is required");
+    if (!code) {
+      const base = name.normalize("NFKD").replace(/[^A-Za-z0-9]+/g, "-").replace(/^-|-$/g, "").toUpperCase().slice(0, 22) || "PAY-GROUP";
+      code = base;
+      let suffix = 1;
+      while (await db().payrollPayGroup.findUnique({ where: { code }, select: { id: true } })) {
+        code = `${base.slice(0, 22)}-${suffix++}`;
+      }
+    }
     const frequency = String(params.frequency ?? "MONTHLY").toUpperCase();
     if (!["MONTHLY", "FORTNIGHTLY", "WEEKLY"].includes(frequency)) {
       throw bad("frequency must be MONTHLY, FORTNIGHTLY or WEEKLY");
@@ -287,13 +295,20 @@ export class PayrollCalendarService {
     const existing = await db().payrollPayGroup.findUnique({ where: { code } });
     if (existing) throw bad(`A pay group with code ${code} already exists`, 409);
 
+    const currencyCodes = Array.isArray(params.currencyCodes)
+      ? [...new Set(params.currencyCodes.map((v) => String(v).trim().toUpperCase()).filter(Boolean))]
+      : [];
+    const legacyCurrencyCode = String(params.currencyCode ?? currencyCodes[0] ?? "USD").trim();
+    const enabledCurrencies = currencyCodes.length ? currencyCodes : [legacyCurrencyCode];
+    if (enabledCurrencies.some((currency) => !['USD', 'ZIG'].includes(currency.toUpperCase()))) throw bad("Payroll currently supports USD and ZiG salary currencies");
     await db().payrollPayGroup.create({
       data: {
         name,
         code,
         frequency,
         payDayOfMonth: params.payDayOfMonth == null ? null : Number(params.payDayOfMonth),
-        currencyCode: String(params.currencyCode ?? "USD").toUpperCase(),
+        currencyCode: enabledCurrencies[0],
+        currencies: { create: enabledCurrencies.map((currencyCode) => ({ currencyCode })) },
         isActive: params.isActive == null ? true : !!params.isActive,
       },
     });
@@ -392,11 +407,13 @@ export class PayrollOnboardingService {
     const firstName = String(params.firstName ?? "").trim();
     const lastName = String(params.lastName ?? "").trim();
     if (!firstName || !lastName) throw bad("firstName and lastName are required");
-    await db().payrollOnboardingCandidate.create({
+    const email = params.email ? String(params.email).trim().toLowerCase() : null;
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw bad("A valid email address is required");
+    const created = await db().payrollOnboardingCandidate.create({
       data: {
         firstName,
         lastName,
-        email: params.email ? String(params.email).trim().toLowerCase() : null,
+        email,
         position: params.position ? String(params.position) : null,
         department: params.department ? String(params.department) : null,
         startDate: params.startDate ? new Date(String(params.startDate)) : null,
@@ -405,7 +422,21 @@ export class PayrollOnboardingService {
         createdById: params.createdById ? String(params.createdById) : null,
       },
     });
-    return this.list();
+    return {
+      id: created.id,
+      firstName: created.firstName,
+      lastName: created.lastName,
+      name: `${created.firstName} ${created.lastName}`.trim(),
+      email: created.email,
+      position: created.position,
+      department: created.department,
+      startDate: created.startDate,
+      payGroupId: created.payGroupId,
+      status: created.status,
+      checklist: created.checklist,
+      employeeId: created.employeeId,
+      completedAt: created.completedAt,
+    };
   }
 
   static async update(id: string, params: Record<string, unknown>) {
@@ -425,6 +456,7 @@ export class PayrollOnboardingService {
     }
     if (params.startDate != null) data.startDate = new Date(String(params.startDate));
     if (params.checklist !== undefined) data.checklist = params.checklist;
+    if (params.employeeId !== undefined) data.employeeId = params.employeeId ? String(params.employeeId) : null;
     if (params.payGroupId !== undefined) {
       data.payGroupId = params.payGroupId ? String(params.payGroupId) : null;
     }

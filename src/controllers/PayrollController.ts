@@ -20,6 +20,97 @@ import {
 } from '../services/payrollEmployeePictureUpload';
 
 export class PayrollController {
+  static async listComponentAccounts(req: Request, res: Response) {
+    try {
+      const data = await prisma.chartOfAccounts.findMany({
+        where: { isActive: true },
+        select: { id: true, accountNo: true, accountName: true, accountType: true },
+        orderBy: { accountNo: 'asc' },
+      });
+      return res.json({ success: true, data });
+    } catch (error) {
+      return res.status(500).json({ success: false, message: 'Unable to load payroll ledger accounts' });
+    }
+  }
+
+  static async listComponentEmployees(req: Request, res: Response) {
+    try {
+      const data = await prisma.employee.findMany({
+        where: { isActive: true, terminated: false },
+        select: { id: true, employeeNumber: true, user: { select: { firstName: true, lastName: true } } },
+        orderBy: { employeeNumber: 'asc' },
+      });
+      return res.json({ success: true, data });
+    } catch (error) {
+      return res.status(500).json({ success: false, message: 'Unable to load employees for component assignment.' });
+    }
+  }
+
+  static async assignComponent(req: Request, res: Response) {
+    try {
+      const { kind, componentId, currencyId } = req.body;
+      const employeeIds = [...new Set(Array.isArray(req.body.employeeIds) ? req.body.employeeIds.filter((x: unknown) => typeof x === 'string' && x) : [])];
+      const start = new Date(req.body.effectiveDate);
+      const end = req.body.endDate ? new Date(req.body.endDate) : null;
+      const amount = req.body.amount === '' || req.body.amount == null ? null : Number(req.body.amount);
+      const rate = req.body.rate === '' || req.body.rate == null ? null : Number(req.body.rate);
+      if (!['EARNING', 'DEDUCTION'].includes(kind) || !componentId || !employeeIds.length || !req.body.effectiveDate || Number.isNaN(start.getTime()) || (end && (Number.isNaN(end.getTime()) || end < start))) return res.status(400).json({ success: false, message: 'Choose a component, employees and valid effective dates.' });
+      if ((amount !== null && (!Number.isFinite(amount) || amount < 0)) || (rate !== null && (!Number.isFinite(rate) || rate < 0 || rate > 100)) || (amount !== null && rate !== null)) return res.status(400).json({ success: false, message: 'Enter either a non-negative fixed amount or a rate between 0 and 100 percent.' });
+      const employees = await prisma.employee.findMany({ where: { id: { in: employeeIds }, isActive: true, terminated: false }, select: { id: true } });
+      if (employees.length !== employeeIds.length) return res.status(400).json({ success: false, message: 'All selected employees must be active.' });
+      if (currencyId) {
+        const currency = await prisma.currency.findFirst({ where: { id: currencyId, isActive: true } });
+        if (!currency || !['USD', 'ZIG'].includes(String(currency.code).toUpperCase())) return res.status(400).json({ success: false, message: 'Choose an active USD or ZiG currency.' });
+      }
+      const overlaps = { isActive: true, effectiveDate: end ? { lte: end } : undefined, OR: [{ endDate: null }, { endDate: { gte: start } }] };
+      if (kind === 'EARNING') {
+        const component = await prisma.allowanceTypes.findFirst({ where: { id: componentId, isActive: true } });
+        if (!component) return res.status(400).json({ success: false, message: 'Earning component not found or inactive.' });
+        if (component.calculationMethod === 'FIXED' && amount === null) return res.status(400).json({ success: false, message: 'Enter the fixed earning amount.' });
+        const existing = await prisma.salaryStructure.findFirst({ where: { ...overlaps, employeeId: { in: employeeIds }, allowanceTypeId: componentId } });
+        if (existing) return res.status(409).json({ success: false, message: 'An employee already has an overlapping assignment for this earning.' });
+        await prisma.salaryStructure.createMany({ data: employeeIds.map(employeeId => ({ employeeId, allowanceTypeId: componentId, amount: component.calculationMethod === 'FIXED' ? amount : 0, currencyId: currencyId || null, effectiveDate: start, endDate: end })) });
+      } else {
+        const component = await prisma.deductionTypes.findFirst({ where: { id: componentId, isActive: true } });
+        if (!component || component.isStatutory) return res.status(400).json({ success: false, message: 'Choose an active non-statutory deduction; statutory deductions apply automatically.' });
+        const existing = await prisma.employeeDeduction.findFirst({ where: { ...overlaps, employeeId: { in: employeeIds }, deductionTypeId: componentId } });
+        if (existing) return res.status(409).json({ success: false, message: 'An employee already has an overlapping assignment for this deduction.' });
+        await prisma.employeeDeduction.createMany({ data: employeeIds.map(employeeId => ({ employeeId, deductionTypeId: componentId, amount, rate, effectiveDate: start, endDate: end })) });
+      }
+      return res.status(201).json({ success: true, data: { assigned: employeeIds.length } });
+    } catch (error) {
+      return res.status(500).json({ success: false, message: 'Unable to assign the pay component.' });
+    }
+  }
+
+  static async listStatutoryMappings(req: Request, res: Response) {
+    try {
+      const data = await prisma.deductionTypes.findMany({
+        where: { isActive: true, OR: [{ isStatutory: true }, { code: { in: ['PAYE', 'NSSA', 'AIDS_LEVY', 'SDL'] } }] },
+        select: { id: true, code: true, name: true, glAccountId: true, effectiveDate: true },
+        orderBy: { code: 'asc' },
+      });
+      return res.json({ success: true, data });
+    } catch (error) {
+      return res.status(500).json({ success: false, message: 'Unable to load statutory account mappings' });
+    }
+  }
+
+  static async updateStatutoryMapping(req: Request, res: Response) {
+    try {
+      const { deductionTypeId, glAccountId } = req.body;
+      const type = await prisma.deductionTypes.findFirst({ where: { id: deductionTypeId, isActive: true, OR: [{ isStatutory: true }, { code: { in: ['PAYE', 'NSSA', 'AIDS_LEVY', 'SDL'] } }] } });
+      if (!type) return res.status(400).json({ success: false, message: 'Choose an active statutory deduction component.' });
+      if (glAccountId) {
+        const account = await prisma.chartOfAccounts.findFirst({ where: { id: glAccountId, isActive: true } });
+        if (!account || !String(account.accountType).toLowerCase().includes('liabil')) return res.status(400).json({ success: false, message: 'Choose an active liability account.' });
+      }
+      const data = await prisma.deductionTypes.update({ where: { id: type.id }, data: { glAccountId: glAccountId || null } });
+      return res.json({ success: true, data });
+    } catch (error) {
+      return res.status(500).json({ success: false, message: 'Unable to save statutory account mapping' });
+    }
+  }
   /**
    * Create a new employee from user
    */
@@ -323,6 +414,7 @@ export class PayrollController {
         entityLabel: (payrollRun as any)?.name ?? null,
         detail: `Created payroll run for ${(payrollRun as any)?.payPeriod ?? 'an unnamed period'}`,
         actor: (req as any).user,
+        request: req,
       });
       res.status(201).json({
         success: true,
@@ -359,6 +451,7 @@ export class PayrollController {
         entityLabel: (payrollRun as any)?.name ?? null,
         detail: `Calculated payroll and generated payslips: gross ${(payrollRun as any)?.totalGrossPay ?? '0'}, net ${(payrollRun as any)?.totalNetPay ?? '0'}`,
         actor: (req as any).user,
+        request: req,
       });
       res.json({
         success: true,
@@ -558,6 +651,13 @@ export class PayrollController {
    */
   static async createAllowanceType(req: Request, res: Response) {
     try {
+      const method = String(req.body.calculationMethod || 'FIXED').toUpperCase();
+      const calculationRate = req.body.calculationRate;
+      if (!['FIXED', 'PERCENT_BASIC'].includes(method) || (method === 'PERCENT_BASIC' && (calculationRate === null || calculationRate === undefined || calculationRate === '' || !Number.isFinite(Number(calculationRate)) || Number(calculationRate) < 0 || Number(calculationRate) > 100))) return res.status(400).json({ success: false, message: 'Choose a calculation method and a rate between 0 and 100 percent.' });
+      if (req.body.glAccountId) {
+        const account = await prisma.chartOfAccounts.findFirst({ where: { id: req.body.glAccountId, isActive: true } });
+        if (!account || !String(account.accountType).toLowerCase().includes('expense')) return res.status(400).json({ success: false, message: 'Choose an active expense account for the earning.' });
+      }
       const {
         name,
         code,
@@ -572,6 +672,9 @@ export class PayrollController {
           name,
           code,
           description,
+          glAccountId: req.body.glAccountId || null,
+          calculationMethod: method,
+          calculationRate: method === 'PERCENT_BASIC' ? new Decimal(calculationRate) : null,
           isTaxable: isTaxable === 'true' || isTaxable === true,
           createdById
         },
@@ -630,6 +733,10 @@ export class PayrollController {
    */
   static async createDeductionType(req: Request, res: Response) {
     try {
+      if (req.body.glAccountId) {
+        const account = await prisma.chartOfAccounts.findFirst({ where: { id: req.body.glAccountId, isActive: true } });
+        if (!account || !String(account.accountType).toLowerCase().includes('liabil')) return res.status(400).json({ success: false, message: 'Choose an active liability account for the deduction.' });
+      }
       const {
         name,
         code,
@@ -656,6 +763,7 @@ export class PayrollController {
           name,
           code,
           description,
+          glAccountId: req.body.glAccountId || null,
           rate: new Decimal(rate || 0),
           threshold: threshold ? new Decimal(threshold) : null,
           ceiling: ceiling ? new Decimal(ceiling) : null,
@@ -1496,14 +1604,26 @@ export class PayrollController {
         employeeId,
         leaveType,
         balance,
-        currencyId
       } = req.body;
+
+      const normalizedType = String(leaveType || "").trim().toUpperCase();
+      const parsedBalance = Number(balance);
+      if (!employeeId || !/^[A-Z][A-Z0-9_]{1,39}$/.test(normalizedType) || !Number.isFinite(parsedBalance) || parsedBalance < 0) {
+        return res.status(400).json({ success: false, message: "Choose an employee and leave type, and enter a non-negative balance." });
+      }
+      const employee = await prisma.employee.findFirst({
+        where: { id: String(employeeId), isActive: true, terminated: false },
+        select: { id: true },
+      });
+      if (!employee) {
+        return res.status(400).json({ success: false, message: "Choose an active employee." });
+      }
 
       // First, try to find existing leave balance
       const existingBalance = await prisma.leaveBalance.findFirst({
         where: {
-          employeeId,
-          leaveType
+          employeeId: employee.id,
+          leaveType: normalizedType,
         }
       });
 
@@ -1513,8 +1633,7 @@ export class PayrollController {
         leaveBalance = await prisma.leaveBalance.update({
           where: { id: existingBalance.id },
           data: {
-            balance: parseFloat(balance),
-            currencyId
+            balance: parsedBalance,
           },
           include: {
             employee: {
@@ -1531,10 +1650,9 @@ export class PayrollController {
         // Create new balance
         leaveBalance = await prisma.leaveBalance.create({
           data: {
-            employeeId,
-            leaveType,
-            balance: parseFloat(balance),
-            currencyId
+            employeeId: employee.id,
+            leaveType: normalizedType,
+            balance: parsedBalance,
           },
           include: {
             employee: {
@@ -1561,6 +1679,26 @@ export class PayrollController {
         message: 'Failed to update leave balance',
         error: error instanceof Error ? error.message : 'Unknown error'
       });
+    }
+  }
+
+  /** Active employee options for the Leave & Benefits balance form. */
+  static async getLeaveBalanceEmployees(_req: Request, res: Response) {
+    try {
+      const employees = await prisma.employee.findMany({
+        where: { isActive: true, terminated: false },
+        select: {
+          id: true,
+          employeeNumber: true,
+          departmentCode: true,
+          user: { select: { firstName: true, lastName: true } },
+        },
+        orderBy: [{ user: { firstName: "asc" } }, { user: { lastName: "asc" } }],
+      });
+      res.json({ success: true, data: employees });
+    } catch (error) {
+      console.error("Error getting leave balance employee options:", error);
+      res.status(500).json({ success: false, message: "Could not load active employees." });
     }
   }
 
@@ -1633,12 +1771,12 @@ export class PayrollController {
         data: {
           name,
           type,
-          rate: rate ? parseFloat(rate) : undefined,
-          threshold: threshold ? parseFloat(threshold) : undefined,
-          ceiling: ceiling ? parseFloat(ceiling) : undefined,
+          rate: rate !== undefined ? parseFloat(rate) : undefined,
+          threshold: threshold === undefined ? undefined : threshold === null || threshold === '' ? null : parseFloat(threshold),
+          ceiling: ceiling === undefined ? undefined : ceiling === null || ceiling === '' ? null : parseFloat(ceiling),
           isActive: isActive !== undefined ? isActive : undefined,
           effectiveDate: effectiveDate ? new Date(effectiveDate) : undefined,
-          endDate: endDate ? new Date(endDate) : undefined,
+          endDate: endDate === undefined ? undefined : endDate ? new Date(endDate) : null,
           currencyId
         },
         include: {
@@ -1694,6 +1832,15 @@ export class PayrollController {
    */
   static async updateAllowanceType(req: Request, res: Response) {
     try {
+      const existing = await prisma.allowanceTypes.findUnique({ where: { id: req.params.id } });
+      if (!existing) return res.status(404).json({ success: false, message: 'Earning component not found.' });
+      const method = String(req.body.calculationMethod ?? existing.calculationMethod ?? 'FIXED').toUpperCase();
+      const calculationRate = req.body.calculationRate === undefined ? existing.calculationRate : req.body.calculationRate;
+      if (!['FIXED', 'PERCENT_BASIC'].includes(method) || (method === 'PERCENT_BASIC' && (calculationRate === null || calculationRate === undefined || calculationRate === '' || !Number.isFinite(Number(calculationRate)) || Number(calculationRate) < 0 || Number(calculationRate) > 100))) return res.status(400).json({ success: false, message: 'Choose a calculation method and a rate between 0 and 100 percent.' });
+      if (req.body.glAccountId) {
+        const account = await prisma.chartOfAccounts.findFirst({ where: { id: req.body.glAccountId, isActive: true } });
+        if (!account || !String(account.accountType).toLowerCase().includes('expense')) return res.status(400).json({ success: false, message: 'Choose an active expense account for the earning.' });
+      }
       const { id } = req.params;
       const {
         name,
@@ -1709,6 +1856,9 @@ export class PayrollController {
           name,
           code,
           description,
+          glAccountId: req.body.glAccountId === undefined ? undefined : req.body.glAccountId || null,
+          calculationMethod: method,
+          calculationRate: method === 'PERCENT_BASIC' ? new Decimal(calculationRate) : null,
           isTaxable: isTaxable !== undefined ? isTaxable : undefined,
           isActive: isActive !== undefined ? isActive : undefined
         },
@@ -1764,6 +1914,10 @@ export class PayrollController {
    */
   static async updateDeductionType(req: Request, res: Response) {
     try {
+      if (req.body.glAccountId) {
+        const account = await prisma.chartOfAccounts.findFirst({ where: { id: req.body.glAccountId, isActive: true } });
+        if (!account || !String(account.accountType).toLowerCase().includes('liabil')) return res.status(400).json({ success: false, message: 'Choose an active liability account for the deduction.' });
+      }
       const { id } = req.params;
       const {
         name,
@@ -1783,8 +1937,9 @@ export class PayrollController {
         name,
         code,
         description,
-        isStatutory: isStatutory === 'true' || isStatutory === true,
-        isActive: isActive === 'true' || isActive === true
+        glAccountId: req.body.glAccountId === undefined ? undefined : req.body.glAccountId || null,
+        isStatutory: isStatutory === undefined ? undefined : isStatutory === 'true' || isStatutory === true,
+        isActive: isActive === undefined ? undefined : isActive === 'true' || isActive === true
       };
 
       // Only update fields that are provided

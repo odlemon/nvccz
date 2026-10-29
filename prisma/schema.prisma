@@ -63,7 +63,7 @@ model User {
   /// decision time in ProcurementRequisitionApprovalService.decide().
   approvalLimit                         Decimal?                        @map("approval_limit") @db.Decimal(15, 2)
   role                                  Role                            @relation(fields: [roleId], references: [id])
-  portfolioRoleAssignment              PortfolioRoleAssignment?
+  portfolioRoleAssignment               PortfolioRoleAssignment?
   posts                                 Post[]
   replies                               Reply[]
   newsletters                           Newsletter[]
@@ -167,6 +167,7 @@ model User {
   payrollRunsCreated                    PayrollRun[]                    @relation("PayrollRunCreatedBy")
   payrollRunsApproved                   PayrollRun[]                    @relation("PayrollRunApprovedBy")
   payrollRunsSubmitted                  PayrollRun[]                    @relation("PayrollRunSubmittedBy")
+  payrollReportRunsGenerated            PayrollReportRun[]              @relation("PayrollReportGeneratedBy")
   employeeChangeRequestsMade            EmployeeChangeRequest[]         @relation("EmployeeChangeRequestMaker")
   employeeChangeRequestsChecked         EmployeeChangeRequest[]         @relation("EmployeeChangeRequestChecker")
   employeeCertificationsVerified        EmployeeCertification[]         @relation("EmployeeCertificationVerifiedBy")
@@ -269,6 +270,7 @@ model User {
   projectsCreated                       Project[]
   timesheets                            Timesheet[]                     @relation("TimesheetUser")
   timesheetsApproved                    Timesheet[]                     @relation("TimesheetApprover")
+  payrollAccessRoleAssignment           PayrollAccessRoleAssignment?
 
   @@index([status], map: "users_status_idx")
   @@map("users")
@@ -431,54 +433,57 @@ model Role {
 }
 
 model PortfolioAccessRole {
-  id                String                    @id @default(cuid())
-  name              String                    @unique
-  description       String?
-  globalRoleId      String?                   @unique @map("global_role_id")
-  activeVersionId   String?                   @unique @map("active_version_id")
-  draftVersionId    String?                   @unique @map("draft_version_id")
-  revision          Int                       @default(0)
-  status            String                    @default("enabled")
-  createdById       String                    @map("created_by_id")
-  createdAt         DateTime                  @default(now()) @map("created_at")
-  updatedAt         DateTime                  @updatedAt @map("updated_at")
-  globalRole        Role?                     @relation(fields: [globalRoleId], references: [id], onDelete: SetNull, onUpdate: NoAction)
-  activeVersion     PortfolioPolicyVersion?   @relation("PortfolioActiveVersion", fields: [activeVersionId], references: [id], onDelete: SetNull, onUpdate: NoAction)
-  draftVersion      PortfolioPolicyVersion?   @relation("PortfolioDraftVersion", fields: [draftVersionId], references: [id], onDelete: SetNull, onUpdate: NoAction)
-  versions          PortfolioPolicyVersion[]  @relation("PortfolioPolicyVersions")
-  assignments       PortfolioRoleAssignment[]
+  id              String                    @id @default(cuid())
+  name            String                    @unique
+  description     String?
+  globalRoleId    String?                   @unique @map("global_role_id")
+  activeVersionId String?                   @unique @map("active_version_id")
+  draftVersionId  String?                   @unique @map("draft_version_id")
+  revision        Int                       @default(0)
+  status          String                    @default("enabled")
+  createdById     String                    @map("created_by_id")
+  createdAt       DateTime                  @default(now()) @map("created_at")
+  updatedAt       DateTime                  @updatedAt @map("updated_at")
+  globalRole      Role?                     @relation(fields: [globalRoleId], references: [id], onDelete: SetNull, onUpdate: NoAction)
+  activeVersion   PortfolioPolicyVersion?   @relation("PortfolioActiveVersion", fields: [activeVersionId], references: [id], onDelete: SetNull, onUpdate: NoAction)
+  draftVersion    PortfolioPolicyVersion?   @relation("PortfolioDraftVersion", fields: [draftVersionId], references: [id], onDelete: SetNull, onUpdate: NoAction)
+  versions        PortfolioPolicyVersion[]  @relation("PortfolioPolicyVersions")
+  assignments     PortfolioRoleAssignment[]
+
   @@map("portfolio_access_roles")
 }
 
 model PortfolioPolicyVersion {
-  id                String              @id @default(cuid())
-  subjectId         String              @map("subject_id")
-  version           Int
-  catalogueVersion  String              @map("catalogue_version")
-  permissions       Json
-  state             String              @default("draft")
-  createdById       String              @map("created_by_id")
-  createdAt         DateTime            @default(now()) @map("created_at")
-  subject           PortfolioAccessRole @relation("PortfolioPolicyVersions", fields: [subjectId], references: [id], onDelete: NoAction, onUpdate: NoAction)
-  activeFor         PortfolioAccessRole? @relation("PortfolioActiveVersion")
-  draftFor          PortfolioAccessRole? @relation("PortfolioDraftVersion")
+  id               String               @id @default(cuid())
+  subjectId        String               @map("subject_id")
+  version          Int
+  catalogueVersion String               @map("catalogue_version")
+  permissions      Json
+  state            String               @default("draft")
+  createdById      String               @map("created_by_id")
+  createdAt        DateTime             @default(now()) @map("created_at")
+  subject          PortfolioAccessRole  @relation("PortfolioPolicyVersions", fields: [subjectId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  activeFor        PortfolioAccessRole? @relation("PortfolioActiveVersion")
+  draftFor         PortfolioAccessRole? @relation("PortfolioDraftVersion")
+
   @@unique([subjectId, version])
   @@index([subjectId, state])
   @@map("portfolio_policy_versions")
 }
 
 model PortfolioRoleAssignment {
-  id            String              @id @default(cuid())
-  userId        String              @unique @map("user_id")
-  subjectId     String              @map("subject_id")
-  previousRoleId   String?           @map("previous_role_id")
-  previousRoleCode String?           @map("previous_role_code") @db.VarChar(64)
-  revision      Int                 @default(0)
-  assignedById  String              @map("assigned_by_id")
-  createdAt     DateTime            @default(now()) @map("created_at")
-  updatedAt     DateTime            @updatedAt @map("updated_at")
-  user          User                @relation(fields: [userId], references: [id], onDelete: Cascade)
-  subject       PortfolioAccessRole @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+  id               String              @id @default(cuid())
+  userId           String              @unique @map("user_id")
+  subjectId        String              @map("subject_id")
+  previousRoleId   String?             @map("previous_role_id")
+  previousRoleCode String?             @map("previous_role_code") @db.VarChar(64)
+  revision         Int                 @default(0)
+  assignedById     String              @map("assigned_by_id")
+  createdAt        DateTime            @default(now()) @map("created_at")
+  updatedAt        DateTime            @updatedAt @map("updated_at")
+  user             User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  subject          PortfolioAccessRole @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+
   @@index([subjectId])
   @@map("portfolio_role_assignments")
 }
@@ -5887,19 +5892,33 @@ model PayrollInputRow {
 /// A population of employees paid on the same cycle. Runs had no concept of one, which is why the
 /// runs list reported a single hardcoded "Monthly Staff" group.
 model PayrollPayGroup {
-  id            String                  @id @default(cuid())
-  name          String                  @db.VarChar(128)
-  code          String                  @unique @db.VarChar(32)
+  id            String                    @id @default(cuid())
+  name          String                    @db.VarChar(128)
+  code          String                    @unique @db.VarChar(32)
   /// MONTHLY | FORTNIGHTLY | WEEKLY
-  frequency     String                  @default("MONTHLY") @db.VarChar(24)
-  payDayOfMonth Int?                    @map("pay_day_of_month")
-  currencyCode  String                  @default("USD") @map("currency_code") @db.VarChar(8)
-  isActive      Boolean                 @default(true) @map("is_active")
-  createdAt     DateTime                @default(now()) @map("created_at")
-  updatedAt     DateTime                @updatedAt @map("updated_at")
+  frequency     String                    @default("MONTHLY") @db.VarChar(24)
+  payDayOfMonth Int?                      @map("pay_day_of_month")
+  currencyCode  String                    @default("USD") @map("currency_code") @db.VarChar(8)
+  isActive      Boolean                   @default(true) @map("is_active")
+  createdAt     DateTime                  @default(now()) @map("created_at")
+  updatedAt     DateTime                  @updatedAt @map("updated_at")
   periods       PayrollCalendarPeriod[]
+  currencies    PayrollPayGroupCurrency[]
 
   @@map("payroll_pay_groups")
+}
+
+/// Currency legs enabled for salary components in a pay group.
+model PayrollPayGroupCurrency {
+  id           String          @id @default(cuid())
+  payGroupId   String          @map("pay_group_id")
+  currencyCode String          @map("currency_code") @db.VarChar(8)
+  createdAt    DateTime        @default(now()) @map("created_at")
+  payGroup     PayrollPayGroup @relation(fields: [payGroupId], references: [id], onDelete: Cascade)
+
+  @@unique([payGroupId, currencyCode])
+  @@index([currencyCode])
+  @@map("payroll_pay_group_currencies")
 }
 
 /// One dated period on a pay group's calendar: cut-off, pay date and where it has got to.
@@ -6024,6 +6043,79 @@ model PayrollRun {
   @@map("payroll_runs")
 }
 
+/// Immutable, permission-scoped snapshots generated by the Payroll Compliance Report Studio.
+model PayrollReportRun {
+  id            String   @id @default(cuid())
+  reportType    String   @map("report_type") @db.VarChar(48)
+  reportName    String   @map("report_name") @db.VarChar(191)
+  periodStart   DateTime @map("period_start") @db.Date
+  periodEnd     DateTime @map("period_end") @db.Date
+  currencyCode  String?  @map("currency_code") @db.VarChar(8)
+  filters       Json
+  columns       Json
+  rows          Json
+  generatedById String   @map("generated_by_id")
+  generatedAt   DateTime @default(now()) @map("generated_at")
+  generatedBy   User     @relation("PayrollReportGeneratedBy", fields: [generatedById], references: [id], onDelete: Restrict)
+
+  @@index([generatedById, generatedAt])
+  @@index([reportType, periodStart, periodEnd])
+  @@map("payroll_report_runs")
+}
+
+/// Payroll-only access policy. It overlays a user's global Role for payroll.*
+/// permissions without changing their access to any other module.
+model PayrollAccessRole {
+  id              String                        @id @default(cuid())
+  name            String                        @unique @db.VarChar(100)
+  description     String?                       @db.VarChar(500)
+  status          String                        @default("draft") @db.VarChar(24)
+  revision        Int                           @default(0)
+  activeVersionId String?                       @unique @map("active_version_id")
+  draftVersionId  String?                       @unique @map("draft_version_id")
+  createdById     String                        @map("created_by_id")
+  createdAt       DateTime                      @default(now()) @map("created_at")
+  updatedAt       DateTime                      @updatedAt @map("updated_at")
+  activeVersion   PayrollAccessRoleVersion?     @relation("PayrollAccessRoleActiveVersion", fields: [activeVersionId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  draftVersion    PayrollAccessRoleVersion?     @relation("PayrollAccessRoleDraftVersion", fields: [draftVersionId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  versions        PayrollAccessRoleVersion[]    @relation("PayrollAccessRoleVersions")
+  assignments     PayrollAccessRoleAssignment[]
+
+  @@map("payroll_access_roles")
+}
+
+model PayrollAccessRoleVersion {
+  id          String             @id @default(cuid())
+  roleId      String             @map("role_id")
+  version     Int
+  permissions Json
+  state       String             @default("draft") @db.VarChar(16)
+  createdById String             @map("created_by_id")
+  createdAt   DateTime           @default(now()) @map("created_at")
+  role        PayrollAccessRole  @relation("PayrollAccessRoleVersions", fields: [roleId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  activeFor   PayrollAccessRole? @relation("PayrollAccessRoleActiveVersion")
+  draftFor    PayrollAccessRole? @relation("PayrollAccessRoleDraftVersion")
+
+  @@unique([roleId, version])
+  @@index([roleId, state])
+  @@map("payroll_access_role_versions")
+}
+
+model PayrollAccessRoleAssignment {
+  id           String            @id @default(cuid())
+  userId       String            @unique @map("user_id")
+  roleId       String            @map("role_id")
+  assignedById String            @map("assigned_by_id")
+  revision     Int               @default(0)
+  createdAt    DateTime          @default(now()) @map("created_at")
+  updatedAt    DateTime          @updatedAt @map("updated_at")
+  user         User              @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  role         PayrollAccessRole @relation(fields: [roleId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([roleId])
+  @@map("payroll_access_role_assignments")
+}
+
 model EmployeePayroll {
   id              String               @id @default(cuid())
   payrollRunId    String
@@ -6068,18 +6160,21 @@ model TaxRules {
 }
 
 model AllowanceTypes {
-  id               String             @id @default(cuid())
-  name             String
-  code             String             @unique
-  description      String?
-  isTaxable        Boolean            @default(true)
-  isActive         Boolean            @default(true)
-  createdById      String
-  createdAt        DateTime           @default(now())
-  updatedAt        DateTime           @updatedAt
-  createdBy        User               @relation(fields: [createdById], references: [id])
-  allowances       PayrollAllowance[]
-  salaryStructures SalaryStructure[]
+  id                String             @id @default(cuid())
+  name              String
+  code              String             @unique
+  description       String?
+  glAccountId       String?            @map("gl_account_id")
+  calculationMethod String             @default("FIXED") @map("calculation_method") @db.VarChar(24)
+  calculationRate   Decimal?           @map("calculation_rate") @db.Decimal(8, 4)
+  isTaxable         Boolean            @default(true)
+  isActive          Boolean            @default(true)
+  createdById       String
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
+  createdBy         User               @relation(fields: [createdById], references: [id])
+  allowances        PayrollAllowance[]
+  salaryStructures  SalaryStructure[]
 
   @@map("allowance_types")
 }
@@ -6089,6 +6184,7 @@ model DeductionTypes {
   name               String
   code               String              @unique
   description        String?
+  glAccountId        String?             @map("gl_account_id")
   isStatutory        Boolean             @default(false)
   isActive           Boolean             @default(true)
   createdById        String

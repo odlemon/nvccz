@@ -57,6 +57,15 @@ export function userHasEffectivePermission(user: any, permissionName: string): b
   // identity as an effective grant so accounting navigation and its guarded
   // read endpoints stay consistent with the administrator role.
   if (isAdminViewer(user)) return true;
+  // Payroll policies are module-scoped overlays. When a user has an assigned
+  // Payroll role, its active grants are authoritative for payroll.* only; their
+  // platform Role remains untouched and continues governing other modules.
+  if (permissionName.startsWith("payroll.") && user?.payrollAccessRoleAssignment) {
+    const assigned = user.payrollAccessRoleAssignment.role;
+    if (!assigned || assigned.status !== "enabled" || !assigned.activeVersion) return false;
+    const grants = assigned.activeVersion.permissions;
+    return Boolean(grants && typeof grants === "object" && grants[permissionName] === true);
+  }
   if (roleHasPermissionInJson(user, permissionName)) return true;
   if (isCfoUser(user) && CFO_PERMISSION_NAMES.has(permissionName)) return true;
   return false;

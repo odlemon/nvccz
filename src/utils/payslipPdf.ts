@@ -130,11 +130,14 @@ export async function buildPayslipPdfBuffer(params: {
   netPay: number;
   basicSalary: number | null;
   allowances?: Array<{ name: string; amount: number }>;
-  deductions?: Array<{ name: string; amount: number }>;
+  deductions?: Array<{ name: string; amount: number; currencyCode?: string }>;
+  currencyLegs?: Array<{ currencyCode: string; grossPay: number; totalDeductions: number; netPay: number }>;
   letterhead?: CapitalCallAccountingLetterhead | null;
 }): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    const doc = new PDFDocument({ margin: 50, size: "A4" });
+    // Buffer pages so a level, consistently placed confidentiality/footer line
+    // can be added to every page after PDFKit has laid out all earnings rows.
+    const doc = new PDFDocument({ margin: { top: 50, right: 50, bottom: 70, left: 50 }, size: "A4", bufferPages: true });
     const chunks: Buffer[] = [];
     doc.on("data", (chunk: Buffer) => chunks.push(chunk));
     doc.on("end", () => resolve(Buffer.concat(chunks)));
@@ -166,6 +169,7 @@ export async function buildPayslipPdfBuffer(params: {
     doc.moveDown(0.6);
 
     const ccy = params.currencyCode;
+    const currencyLegs = (params.currencyLegs || []).filter((leg) => Number(leg.grossPay) !== 0 || Number(leg.totalDeductions) !== 0 || Number(leg.netPay) !== 0);
     const allowances = params.allowances || [];
     const deductions = params.deductions || [];
 
@@ -174,20 +178,40 @@ export async function buildPayslipPdfBuffer(params: {
       .map((a) => ({ label: a.name, amount: `${ccy} ${fmtMoney(Number(a.amount || 0))}` }));
 
     const earningsRows: Array<{ label: string; amount: string }> = [];
-    if (params.basicSalary !== null && params.basicSalary !== undefined) {
+    if (!currencyLegs.length && params.basicSalary !== null && params.basicSalary !== undefined) {
       earningsRows.push({ label: "Basic salary", amount: `${ccy} ${fmtMoney(Number(params.basicSalary))}` });
     }
     earningsRows.push(...allowanceRows);
-    earningsRows.push({ label: "Gross pay", amount: `${ccy} ${fmtMoney(params.grossPay)}` });
+    if (currencyLegs.length) {
+      earningsRows.push(...currencyLegs.map((leg) => ({
+        label: `Gross pay (${leg.currencyCode})`,
+        amount: `${leg.currencyCode} ${fmtMoney(Number(leg.grossPay) || 0)}`,
+      })));
+    } else {
+      earningsRows.push({ label: "Gross pay", amount: `${ccy} ${fmtMoney(params.grossPay)}` });
+    }
     drawTable(doc, { title: "Earnings", rows: earningsRows });
 
     const deductionRows = deductions
       .filter((d) => Number(d.amount || 0) !== 0)
-      .map((d) => ({ label: d.name, amount: `${ccy} ${fmtMoney(Number(d.amount || 0))}` }));
+      .map((d) => {
+        const deductionCurrency = String(d.currencyCode || ccy).toUpperCase();
+        return { label: d.name, amount: `${deductionCurrency} ${fmtMoney(Number(d.amount || 0))}` };
+      });
     if (deductionRows.length === 0) {
-      deductionRows.push({ label: "Total deductions", amount: `${ccy} ${fmtMoney(params.totalDeductions)}` });
+      if (currencyLegs.length) {
+        deductionRows.push(...currencyLegs.map((leg) => ({
+          label: `Total deductions (${leg.currencyCode})`,
+          amount: `${leg.currencyCode} ${fmtMoney(Number(leg.totalDeductions) || 0)}`,
+        })));
+      } else {
+        deductionRows.push({ label: "Total deductions", amount: `${ccy} ${fmtMoney(params.totalDeductions)}` });
+      }
     }
-    drawTable(doc, { title: "Deductions", rows: deductionRows, totalLabel: "Total deductions", totalAmount: `${ccy} ${fmtMoney(params.totalDeductions)}` });
+    const deductionTotal = currencyLegs.length
+      ? currencyLegs.map((leg) => `${leg.currencyCode} ${fmtMoney(Number(leg.totalDeductions) || 0)}`).join(" · ")
+      : `${ccy} ${fmtMoney(params.totalDeductions)}`;
+    drawTable(doc, { title: "Deductions", rows: deductionRows, totalLabel: currencyLegs.length ? "Totals by currency" : "Total deductions", totalAmount: deductionTotal });
 
     // Net pay band
     doc.save();
@@ -196,7 +220,10 @@ export async function buildPayslipPdfBuffer(params: {
     doc.restore();
     doc.font("Helvetica-Bold").fontSize(12).fillColor("#ffffff");
     doc.text("Net pay", margin + 10, bandY + 8, { width: contentW * 0.5 });
-    doc.text(`${ccy} ${fmtMoney(params.netPay)}`, margin + 10, bandY + 8, { width: contentW - 20, align: "right" });
+    const netPayLabel = currencyLegs.length
+      ? currencyLegs.map((leg) => `${leg.currencyCode} ${fmtMoney(Number(leg.netPay) || 0)}`).join(" · ")
+      : `${ccy} ${fmtMoney(params.netPay)}`;
+    doc.text(netPayLabel, margin + 10, bandY + 8, { width: contentW - 20, align: "right" });
     doc.moveDown(2.2);
 
     doc.font("Helvetica-Bold").fontSize(11).fillColor("#111111").text("Bank details");
@@ -219,6 +246,27 @@ export async function buildPayslipPdfBuffer(params: {
     doc.text(lh?.displayName || process.env.COMPANY_NAME_SHORT || "NVCCZ", {
       align: "right",
     });
+
+    const pageRange = doc.bufferedPageRange();
+    for (let pageIndex = pageRange.start; pageIndex < pageRange.start + pageRange.count; pageIndex += 1) {
+      doc.switchToPage(pageIndex);
+      const pageWidth = doc.page.width;
+      const pageHeight = doc.page.height;
+      const footerY = pageHeight - 46;
+      doc.save();
+      doc.strokeColor("#24376f").lineWidth(1.2).moveTo(margin, footerY).lineTo(pageWidth - margin, footerY).stroke();
+      doc.font("Helvetica").fontSize(7.5).fillColor("#56627c");
+      doc.text(`${lh?.displayName || process.env.COMPANY_NAME_SHORT || "NVCCZ"} · Payroll · Confidential`, margin, footerY + 8, {
+        width: pageWidth - margin * 2 - 65,
+        lineBreak: false,
+      });
+      doc.text(`Page ${pageIndex + 1} of ${pageRange.count}`, pageWidth - margin - 60, footerY + 8, {
+        width: 60,
+        align: "right",
+        lineBreak: false,
+      });
+      doc.restore();
+    }
 
     doc.end();
   });

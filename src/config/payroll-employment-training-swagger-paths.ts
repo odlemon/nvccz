@@ -54,6 +54,17 @@ function portalOp(storyRef: string, summary: string, extra: Record<string, unkno
 }
 
 export const payrollEmploymentTrainingSwaggerPaths: Record<string, unknown> = {
+  "/payroll/leave-balances": {
+    get: op("List payroll leave balances"),
+    post: op("Create or update an employee leave balance", {
+      description: "Requires payroll.leave.manage. The employee must be active and the balance must be non-negative.",
+    }),
+  },
+  "/payroll/leave-balances/employee-options": {
+    get: op("List active employees for leave balance entry", {
+      description: "Requires payroll.leave.manage. Returns only the employee fields needed to select a balance owner.",
+    }),
+  },
   "/payroll/employees/{id}/suspend": {
     post: op("Suspend employee", {
       parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
@@ -215,7 +226,10 @@ export const payrollEmploymentTrainingSwaggerPaths: Record<string, unknown> = {
   },
   "/payroll/compliance/assignments": {
     get: op("List course assignments"),
-    post: op("Assign course to role/department"),
+    post: op("Assign course to all employees, a department, role, or employee"),
+  },
+  "/payroll/compliance/assignments/audience-options": {
+    get: op("List departments, roles and active employees available for course assignments"),
   },
   "/payroll/compliance/certifications": {
     get: op("List employee certifications", {

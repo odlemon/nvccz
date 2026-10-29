@@ -6,7 +6,7 @@ import axios from "axios";
 import FormData from "form-data";
 import { logger } from "../utils/logger";
 
-/** POST target for the upload microservice (may stay HTTP on a private network). */
+/** POST target for the upload microservice; local Payroll uses its isolated 3170 media service. */
 const DEFAULT_REMOTE_UPLOAD_SERVICE_URL = "http://31.220.82.129:3050/upload";
 /** Where files actually live — server-side fetch + upload proxy use this (HTTP is fine). Override with REMOTE_MEDIA_INTERNAL_BASE. */
 const DEFAULT_REMOTE_MEDIA_INTERNAL_BASE = "http://31.220.82.129/uploads";
@@ -25,6 +25,11 @@ function usingDefaultRemoteMediaInternalBase(): boolean {
     !configured ||
     configured.replace(/\/+$/, "") === DEFAULT_REMOTE_MEDIA_INTERNAL_BASE.replace(/\/+$/, "")
   );
+}
+
+/** Never store production documents on the API host's ephemeral local fallback. */
+function isProductionEnvironment(): boolean {
+  return /^(prod|production)$/i.test(process.env.NODE_ENV?.trim() || "")
 }
 
 function resolveUploadServiceUrl(): string {
@@ -400,7 +405,7 @@ export class RemoteUploadService {
         : resolveUploadServiceUrl();
       // A guest video must never be reported as saved on the media server when
       // the remote service is down and only a local mock accepted it.
-      const canUseLocalFallback = !eventVideo && usingDefaultRemoteUploadUrl();
+      const canUseLocalFallback = !eventVideo && !isProductionEnvironment() && usingDefaultRemoteUploadUrl();
       let uploadData: { success: boolean; files?: any[]; message?: string; error?: string };
       let usedUploadUrl = primaryUploadUrl;
 
@@ -582,7 +587,7 @@ export class RemoteUploadService {
   async downloadFile(filePath: string): Promise<Buffer> {
     const candidates = buildDownloadPathCandidates(filePath);
     const bases = [resolveInternalMediaBaseUrl()];
-    if (usingDefaultRemoteMediaInternalBase()) {
+    if (!isProductionEnvironment() && usingDefaultRemoteMediaInternalBase()) {
       bases.push(LOCAL_FALLBACK_MEDIA_INTERNAL_BASE);
     }
 

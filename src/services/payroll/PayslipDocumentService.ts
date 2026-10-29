@@ -30,14 +30,16 @@ export class PayslipDocumentService {
       where: { payrollRunId, employeeId },
       include: {
         allowances: { include: { allowanceType: true } },
-        deductions: { include: { deductionType: true } },
+        deductions: { include: { deductionType: true, currency: true } },
         legs: true,
       },
     });
 
     const letterhead = await loadCapitalCallAccountingLetterhead().catch(() => null);
     const employeeName = `${payslip.employee.user.firstName} ${payslip.employee.user.lastName}`;
-    const ccy = String(payslip.currency?.code || payslip.currency?.symbol || "USD").toUpperCase();
+    const ccy = employeePayroll?.legs?.length
+      ? "USD"
+      : String(payslip.currency?.code || payslip.currency?.symbol || "USD").toUpperCase();
     const paymentDateLabel = new Date(payslip.payrollRun.endDate).toISOString().slice(0, 10);
 
     const allowances =
@@ -46,20 +48,26 @@ export class PayslipDocumentService {
         amount: Number(a.amount || 0),
       })) || [];
 
-    let deductions =
-      employeePayroll?.deductions?.map((d) => ({
+    const statutoryCodes = /^(PAYE|NSSA|AIDS(?:_LEVY)?|SDL)(?:\b|_)/i;
+    const deductions = (employeePayroll?.deductions || [])
+      .filter((d) => !statutoryCodes.test(String(d.deductionType?.code || d.deductionType?.name || "")))
+      .map((d) => ({
         name: d.deductionType?.name || "Deduction",
         amount: Number(d.amount || 0),
-      })) || [];
-
-    if (employeePayroll?.legs?.length) {
-      deductions = employeePayroll.legs.flatMap((leg) => [
-        { name: `PAYE (${leg.currencyCode})`, amount: Number(leg.payeAmount) },
-        { name: `AIDS Levy (${leg.currencyCode})`, amount: Number(leg.aidsLevyAmount) },
-        { name: `NSSA (${leg.currencyCode})`, amount: Number(leg.nssaAmount) },
-        { name: `SDL (${leg.currencyCode})`, amount: Number(leg.sdlAmount) },
-      ]);
-    }
+        currencyCode: String(d.currency?.code || ccy).toUpperCase(),
+      }));
+    const currencyLegs = (employeePayroll?.legs || []).map((leg) => ({
+      currencyCode: String(leg.currencyCode || "USD").toUpperCase(),
+      grossPay: Number(leg.grossPay || 0),
+      totalDeductions: Number(leg.totalDeductions || 0),
+      netPay: Number(leg.netPay || 0),
+    }));
+    deductions.push(...(employeePayroll?.legs || []).flatMap((leg) => [
+      { name: `PAYE (${leg.currencyCode})`, amount: Number(leg.payeAmount || 0), currencyCode: String(leg.currencyCode).toUpperCase() },
+      { name: `AIDS Levy (${leg.currencyCode})`, amount: Number(leg.aidsLevyAmount || 0), currencyCode: String(leg.currencyCode).toUpperCase() },
+      { name: `NSSA (${leg.currencyCode})`, amount: Number(leg.nssaAmount || 0), currencyCode: String(leg.currencyCode).toUpperCase() },
+      { name: `SDL (${leg.currencyCode})`, amount: Number(leg.sdlAmount || 0), currencyCode: String(leg.currencyCode).toUpperCase() },
+    ]));
 
     return buildPayslipPdfBuffer({
       payslipNumber: payslip.id,
@@ -78,6 +86,7 @@ export class PayslipDocumentService {
       basicSalary: payslip.employee.basicSalary ? Number(payslip.employee.basicSalary) : null,
       allowances,
       deductions,
+      currencyLegs,
       letterhead,
     });
   }

@@ -55,7 +55,10 @@ export async function authenticate(req: AuthRequest, res: Response, next: NextFu
     const user = await prisma.user.findUnique({
       where: { id: decoded.userId },
       include: {
-        role: true
+        role: true,
+        payrollAccessRoleAssignment: {
+          include: { role: { include: { activeVersion: true } } },
+        },
       }
     });
 

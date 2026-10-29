@@ -116,6 +116,28 @@ After each apply: `npx prisma generate`, re-run the same script (expect `[skip]`
 | Fund Performance Reporting | `db:migrate:fund-performance-reporting` | Applied previously |
 | Street Exchange Rate Display | `db:migrate:street-exchange-rate-display` | Applied previously |
 
+## Payroll V6 Configuration (migration files present; apply status unverified)
+
+These schema changes accompany the Pay Groups and Earnings & Deductions configuration work. The Prisma schema changes and an idempotent runner are present on the Payroll branch. This task did not run them against any environment. Treat their database status as **unverified** until the runner has checked dev (`nts`), prod (`client1_db`), and demo (`demo_env`).
+
+| Migration file | Schema change |
+|---------------|--------------|
+| `prisma/migrations/20261028143000_payroll_pay_group_currencies/migration.sql` | Adds `payroll_pay_group_currencies` for currencies enabled in each pay group and backfills each existing group's legacy `currency_code`. |
+| `prisma/migrations/20261028150000_payroll_component_gl_mapping/migration.sql` | Adds nullable `gl_account_id` mappings to `allowance_types` and `deduction_types`. |
+| `prisma/migrations/20261028160000_payroll_earning_calculation/migration.sql` | Adds `calculation_method` (default `FIXED`) and nullable `calculation_rate` to `allowance_types`. |
+
+**Runner:** `npm run db:migrate:payroll-configuration`; use `npm run db:migrate:payroll-configuration -- --check` to verify the tables and columns without changing the database. The runner uses `information_schema` guards, adds the pay-group currency foreign key with cascading updates/deletes as declared in Prisma, and backfills each existing pay group's legacy `currency_code` idempotently. It does not create a foreign key for `gl_account_id`; the Prisma fields are nullable scalar mappings without a declared relation.
+
+**Production migration checklist (not run):** deploy the matching API/schema code first; take the normal database backup; run the named idempotent migration commands against the approved production environment in this order: `npm run db:migrate:payroll-configuration`, `npm run db:migrate:payroll-reports`, and `npm run db:migrate:payroll-access-policies`; then run all three again with `-- --check` and confirm the Payroll page workflows. The runners verify required tables and foreign keys through `information_schema`. Do not use `prisma migrate` or `prisma db push` for these changes. Production apply status remains **not run / unverified**.
+
+## Payroll Training and Compliance
+
+**No schema migration required for the 2026-10-29 Training and Compliance work.** The existing `training_courses`, `training_assignments`, and `employee_certifications` tables were already available. Live API UAT created a uniquely marked temporary course and certification, verified the course on a subsequent list read and the renewed expiry on a subsequent certification detail read, then removed the temporary certification and course. No test records remain.
+
+## Payroll Roles and Access Control
+
+**Migration:** `scripts/run-payroll-access-policies-migration.ts` creates the Payroll-only role policy, immutable permission version, and assignment tables. Applied to the isolated local dev database on 2026-10-29 using `npm run db:migrate:payroll-access-policies`; verify with `npm run db:migrate:payroll-access-policies -- --check`. The idempotent runner checks required tables and foreign keys through `information_schema`. These policies overlay `payroll.*` permissions only; the platform `Role` and its grants remain unchanged. Production remains unapplied.
+
 ---
 
 ## Changelog
@@ -128,3 +150,6 @@ After each apply: `npx prisma generate`, re-run the same script (expect `[skip]`
 | 2026-06-17 | Quarterly Client Statements | Migration script added; **not run** yet |
 | 2026-07-03 | Deal Execution Pack | **Applied** on nts, client1_db, demo_env |
 | 2026-07-03 | Tax Return Pack | **Applied** on dev `nts` (local); VPS migrate pending code push |
+| 2026-10-29 | Payroll Training and Compliance | Live create/list and certification renewal persistence verified; no schema migration required; temporary UAT records removed |
+| 2026-10-29 | Payroll Roles and Access Control | Additive local dev migration applied with idempotent Payroll access policy runner; production remains unapplied |
+| 2026-10-29 | Payroll V6 Configuration | Three SQL migration files documented above; TypeScript runners and applied status still pending verification |

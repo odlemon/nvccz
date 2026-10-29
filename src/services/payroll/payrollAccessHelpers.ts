@@ -4,7 +4,7 @@
  */
 import type { Request, Response } from "express";
 import { prisma } from "../../utils/database";
-import { roleHasPermissionInJson } from "../../config/cfoModulePermissions";
+import { userHasEffectivePermission } from "../../config/cfoModulePermissions";
 import { PAYROLL_WRITE_PERMISSIONS, PAYROLL_PERMISSIONS } from "../../config/payrollPermissions";
 
 const HR_ROLE_NAMES = new Set([
@@ -42,12 +42,16 @@ export function isPayrollPrivilegedUser(user: {
   roleCode?: string | null;
 } | null | undefined): boolean {
   if (!user) return false;
-  // The permission catalogue is authoritative. This helper predates it and
-  // matched on a hardcoded role-name list, which meant a role holding
-  // payroll.runs.approve (e.g. CEO) was still refused by the controller after
-  // the route guard had already let it through. Check the grant first, and keep
-  // the name/code lists below as a fallback for routes without a guard.
-  if (PAYROLL_WRITE_PERMISSIONS.some((p) => roleHasPermissionInJson(user, p))) return true;
+  // The route guard checks the exact operation permission. This legacy
+  // controller helper is a second, broad "Payroll writer" check used by older
+  // handlers, so resolve it through the same effective policy as the route.
+  // Payroll-only assignments must override the global role here just as they
+  // do in requireAnyPermission().
+  const hasEffectivePayrollWrite = PAYROLL_WRITE_PERMISSIONS.some((p) =>
+    userHasEffectivePermission(user, p),
+  );
+  if (user.payrollAccessRoleAssignment) return hasEffectivePayrollWrite;
+  if (hasEffectivePayrollWrite) return true;
   const code = String(user.roleCode || "").toUpperCase();
   if (PRIVILEGED_ROLE_CODES.has(code)) return true;
   const name = normalizeRoleName(user.role?.name);
@@ -67,11 +71,12 @@ export function canBypassMakerCheckerSegregation(user: {
   // checker-only role (CEO) must never be allowed to approve its own
   // submission, so this stays narrower than isPayrollPrivilegedUser.
   if (
-    roleHasPermissionInJson(user, PAYROLL_PERMISSIONS.runsManage) &&
-    roleHasPermissionInJson(user, PAYROLL_PERMISSIONS.runsApprove)
+    userHasEffectivePermission(user, PAYROLL_PERMISSIONS.runsManage) &&
+    userHasEffectivePermission(user, PAYROLL_PERMISSIONS.runsApprove)
   ) {
     return true;
   }
+  if (user.payrollAccessRoleAssignment) return false;
   const code = String(user.roleCode || "").toUpperCase();
   if (code === "ADMIN" || code === "SYSADMIN" || code === "SUPER_ADMIN" || code === "FIN_MGR" || code === "CFO") return true;
   const name = normalizeRoleName(user.role?.name);
@@ -89,7 +94,12 @@ export function canBypassMakerCheckerSegregation(user: {
 export async function isPrivilegedCheckerUserId(userId: string): Promise<boolean> {
   const user = await prisma.user.findUnique({
     where: { id: userId },
-    include: { role: true },
+    include: {
+      role: true,
+      payrollAccessRoleAssignment: {
+        include: { role: { include: { activeVersion: true } } },
+      },
+    },
   });
   return canBypassMakerCheckerSegregation(user);
 }

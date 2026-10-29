@@ -20,6 +20,7 @@ import { randomBytes } from "crypto"
 import { prisma } from "../utils/database"
 import { PayrollAuditService } from "../services/payroll/PayrollAuditService"
 import { resolveEmployeePictureUrl } from "../services/payrollEmployeePictureUpload"
+import { UserService } from "../services/UserService"
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
@@ -41,6 +42,7 @@ export class PayrollEmployeeProvisionController {
         accountNumber,
         idNumber,
         zimraBpNumber,
+        position,
         salarySplitUsdPct,
         salarySplitZigPct,
         contractEffectiveDate,
@@ -137,8 +139,10 @@ export class PayrollEmployeeProvisionController {
             lastName: String(lastName).trim(),
             email: normalisedEmail,
             password: hashed,
+            mustChangePassword: true,
             roleId: role.id,
             roleCode: (role as any).roleCode ?? null,
+            jobTitle: position ? String(position).trim() : null,
           },
           select: { id: true, firstName: true, lastName: true, email: true },
         })
@@ -184,7 +188,26 @@ export class PayrollEmployeeProvisionController {
         entityLabel: created.employee.employeeNumber,
         detail: `Created ${created.user.firstName} ${created.user.lastName} (${created.user.email}) with role ${role.name}`,
         actor: (req as any).user,
+        request: req,
       })
+
+      // Send the one-time credential only after the account and employee are
+      // committed. Email outages are reported separately so an import does not
+      // falsely tell the operator that a created account failed to persist.
+      let credentialEmailSent = false
+      try {
+        credentialEmailSent = await UserService.sendCredentialsEmail(
+          normalisedEmail,
+          String(firstName).trim(),
+          String(lastName).trim(),
+          provisionalPassword,
+          String(departmentCode || "General"),
+          role.name,
+        )
+        credentialEmailSent = true
+      } catch (mailError) {
+        console.error("Payroll employee was created but credential email failed:", mailError)
+      }
 
       // the same optional Performance new-hire counter as POST /payroll/employees (this is the path the Add employee form
       // uses, so a hire made here was never counted)
@@ -199,8 +222,10 @@ export class PayrollEmployeeProvisionController {
 
       return res.status(201).json({
         success: true,
-        message: "Employee and user account created",
-        data: created.employee,
+        message: credentialEmailSent
+          ? "Employee and user account created; credentials sent"
+          : "Employee and user account created; credential email needs retry",
+        data: { ...created.employee, credentialEmailSent },
       })
     } catch (error) {
       console.error("Error provisioning payroll employee:", error)
