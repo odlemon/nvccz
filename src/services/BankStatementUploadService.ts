@@ -2,6 +2,7 @@
 import { PrismaClient } from '@prisma/client';
 import { Decimal } from 'decimal.js';
 import csv from 'csv-parser';
+import * as XLSX from 'xlsx';
 
 import { prisma } from '../utils/database';
 
@@ -41,10 +42,21 @@ interface UploadResult {
 }
 
 /** Parse date from DD-Mon-YYYY (e.g. 03-Apr-2020) or ISO */
-function parseStatementDate(s: string): Date | null {
+function parseStatementDate(s: string | number | Date): Date | null {
+  if (s instanceof Date) return Number.isNaN(s.getTime()) ? null : s;
+  if (typeof s === 'number' && Number.isFinite(s)) {
+    const parts = XLSX.SSF.parse_date_code(s);
+    return parts ? new Date(parts.y, parts.m - 1, parts.d) : null;
+  }
   if (!s || typeof s !== 'string') return null;
   const trimmed = s.trim();
   if (!trimmed) return null;
+  const dayFirst = trimmed.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{4})$/);
+  if (dayFirst) {
+    const [, d, m, y] = dayFirst;
+    const parsed = new Date(Number(y), Number(m) - 1, Number(d));
+    return parsed.getFullYear() === Number(y) && parsed.getMonth() === Number(m) - 1 && parsed.getDate() === Number(d) ? parsed : null;
+  }
   const d = new Date(trimmed);
   if (!isNaN(d.getTime())) return d;
   return null;
@@ -53,10 +65,12 @@ function parseStatementDate(s: string): Date | null {
 /** Parse number from string (strip commas, allow minus) */
 function parseNumber(s: string): number | null {
   if (s === undefined || s === null || s === '') return null;
-  const str = String(s).replace(/,/g, '').trim();
-  if (str === '') return null;
-  const n = parseFloat(str);
-  return Number.isNaN(n) ? null : n;
+  const raw = String(s).trim();
+  if (!raw) return null;
+  if (!/^[+-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?|\.\d+)$/.test(raw)) return null;
+  const str = raw.replace(/,/g, '');
+  const n = Number(str);
+  return Number.isFinite(n) ? n : null;
 }
 
 /**
@@ -68,16 +82,33 @@ function parseNumber(s: string): number | null {
 export function parseBankStatementCSV(fileBuffer: Buffer): ParsedBankStatement {
   const text = fileBuffer.toString('utf-8');
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.length > 0);
+  return parseBankStatementRows(lines.map(parseCSVLine));
+}
 
+/** Parse the same standard template from the first worksheet of an Excel workbook. */
+export function parseBankStatementExcel(fileBuffer: Buffer): ParsedBankStatement {
+  if (!fileBuffer?.length) throw new Error('The uploaded statement arrived empty; choose the file again.');
+  const workbook = XLSX.read(fileBuffer, { type: 'buffer', cellDates: true });
+  const sheetName = workbook.SheetNames.find((name) => XLSX.utils.sheet_to_json(workbook.Sheets[name], { header: 1, raw: true }).length);
+  if (!sheetName) throw new Error('The Excel statement has no worksheet data.');
+  const rows = XLSX.utils.sheet_to_json(workbook.Sheets[sheetName], { header: 1, raw: true, defval: '' }) as any[][];
+  return parseBankStatementRows(rows.map((row) => row.map((value) => value instanceof Date ? value.toISOString().slice(0, 10) : value == null ? '' : String(value))));
+}
+
+function parseBankStatementRows(rows: string[][]): ParsedBankStatement {
   const result: ParsedBankStatement = { items: [] };
   let headerIndex = -1;
-  const rows: string[][] = [];
-
-  for (const line of lines) {
-    const row = parseCSVLine(line);
-    if (row.length === 0) continue;
-    rows.push(row);
-  }
+  const normalizeHeader = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const headerAliases: Record<string, string[]> = {
+    transactionDate: ['transactiondate', 'date'],
+    valueDate: ['valuedate'],
+    reference: ['reference', 'referencenumber', 'ref'],
+    description: ['description', 'details', 'narration', 'transactiondescription'],
+    debit: ['debit', 'debits', 'withdrawal', 'withdrawals', 'moneyout'],
+    credit: ['credit', 'credits', 'deposit', 'deposits', 'moneyin'],
+    balance: ['balance', 'runningbalance'],
+  };
+  let columns: Record<string, number> = {};
 
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
@@ -98,33 +129,60 @@ export function parseBankStatementCSV(fileBuffer: Buffer): ParsedBankStatement {
       result.closingBalance = parseNumber(row[1]);
       continue;
     }
-    if (/^transaction\s*date$/i.test(first)) {
+    const normalized = row.map((cell) => normalizeHeader(cell || ''));
+    const mapped: Record<string, number> = {};
+    for (const [field, aliases] of Object.entries(headerAliases)) {
+      const index = normalized.findIndex((value) => aliases.includes(value));
+      if (index >= 0) mapped[field] = index;
+    }
+    if (mapped.transactionDate !== undefined || mapped.description !== undefined || mapped.debit !== undefined || mapped.credit !== undefined) {
       headerIndex = i;
+      columns = mapped;
       break;
     }
   }
 
   if (headerIndex < 0) {
-    headerIndex = 0;
+    throw new Error('This file is not a bank statement template: required columns Transaction Date, Description, Debit, and Credit were not found. Download the CSV or Excel template and fill it in.');
+  }
+  const requiredFields = ['transactionDate', 'description', 'debit', 'credit'];
+  const missing = requiredFields.filter((field) => columns[field] === undefined);
+  if (missing.length) {
+    const labels: Record<string, string> = { transactionDate: 'Transaction Date', description: 'Description', debit: 'Debit', credit: 'Credit' };
+    throw new Error(`This file is missing required bank statement columns: ${missing.map((field) => labels[field]).join(', ')}. Download the CSV or Excel template and use its column headings.`);
   }
   const dataStart = headerIndex + 1;
-  const col = (r: string[], i: number) => (r[i] !== undefined ? r[i].trim() : '');
+  const col = (r: string[], field: string) => {
+    const index = columns[field];
+    return index !== undefined && r[index] !== undefined ? r[index].trim() : '';
+  };
 
   for (let i = dataStart; i < rows.length; i++) {
     const r = rows[i];
-    const transactionDate = parseStatementDate(col(r, 0));
-    const valueDate = parseStatementDate(col(r, 1)) || transactionDate;
-    const reference = col(r, 2) || null;
-    const description = col(r, 3) || '';
-    const debit = parseNumber(col(r, 4));
-    const credit = parseNumber(col(r, 5));
-    const balance = parseNumber(col(r, 6));
+    if (!r.some((cell) => String(cell || '').trim())) continue;
+    const transactionDateText = col(r, 'transactionDate');
+    const transactionDate = parseStatementDate(transactionDateText);
+    const valueDateText = col(r, 'valueDate');
+    const valueDate = (valueDateText ? parseStatementDate(valueDateText) : null) || transactionDate;
+    const reference = col(r, 'reference') || null;
+    const description = col(r, 'description');
+    const debitText = col(r, 'debit');
+    const creditText = col(r, 'credit');
+    const debit = parseNumber(debitText);
+    const credit = parseNumber(creditText);
+    const balanceText = col(r, 'balance');
+    const balance = balanceText ? parseNumber(balanceText) : null;
 
-    if (!transactionDate || !description) continue;
+    if (!transactionDate) throw new Error(`Bank statement row ${i + 1} has an invalid or missing Transaction Date.`);
+    if (!description) throw new Error(`Bank statement row ${i + 1} has no Description.`);
+    if (debitText && debit === null) throw new Error(`Bank statement row ${i + 1} has an invalid Debit amount.`);
+    if (creditText && credit === null) throw new Error(`Bank statement row ${i + 1} has an invalid Credit amount.`);
+    if (balanceText && balance === null) throw new Error(`Bank statement row ${i + 1} has an invalid Balance amount.`);
 
     const debitAmount = debit != null && debit > 0 ? debit : 0;
     const creditAmount = credit != null && credit > 0 ? credit : 0;
-    if (debitAmount === 0 && creditAmount === 0) continue;
+    if (debitAmount === 0 && creditAmount === 0) throw new Error(`Bank statement row ${i + 1} must have a positive Debit or Credit amount.`);
+    if (debitAmount > 0 && creditAmount > 0) throw new Error(`Bank statement row ${i + 1} cannot have both Debit and Credit amounts.`);
 
     const amount = creditAmount > 0 ? creditAmount : -debitAmount;
 

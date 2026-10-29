@@ -591,6 +591,7 @@ router.post(
 );
 // the workbench: statement import, matching, booking bank-only lines, ticking, reopening (BankReconciliationWorkbenchService)
 const uploadStatement = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
+router.post("/reconciliation/banks/:bankId/statement/preview", uploadStatement.single("file"), RecW.previewBankStatement);
 router.get("/reconciliation/status", RecW.status);
 router.get("/position", CashbookPositionController.position);
 router.get("/reconciliation/sessions/:sessionId/workbench", RecW.workbench);

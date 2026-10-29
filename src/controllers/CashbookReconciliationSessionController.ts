@@ -185,6 +185,9 @@ export class CashbookReconciliationSessionController {
       console.error("CashbookReconciliationSessionController.finish:", error);
       const msg = error?.message || "Failed to finish reconciliation";
       if (Number.isInteger(error?.statusCode)) return ResponseHelper.error(res, msg, undefined, error.statusCode, { code: error?.code });
+      // A period lock is an expected business-rule refusal, not an internal server failure.
+      // 423 communicates that the operation is blocked by the current accounting-period state.
+      if (error?.code === "PERIOD_LOCK_REJECTED") return ResponseHelper.error(res, msg, undefined, 423, { code: error.code });
       if (
         msg.includes("Only draft") ||
         msg.includes("openingBalance") ||

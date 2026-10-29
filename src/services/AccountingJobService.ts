@@ -19,6 +19,7 @@ import { prisma } from "../utils/database";
 import { logger } from "../utils/logger";
 import { resolveStiFiscalIanaTimezone, ShortTermInvestmentService } from "./ShortTermInvestmentService";
 import { dispatchProcurementNotification } from "./ProcurementNotificationService";
+import AuditService from "./AuditService";
 
 type Schedule =
   | { kind: "daily"; at: string } // HH:MM tenant time, every day
@@ -92,7 +93,7 @@ const money = (n: any) => Number(n || 0).toLocaleString("en-US", { minimumFracti
 export const ACCOUNTING_JOBS: JobDef[] = [
   {
     key: "rates.daily", label: "Official exchange rate", postsToLedger: false,
-    description: "Records the day's official USD→ZiG rate. If the source cannot be reached, the last stored rate stays in use and finance is told.",
+    description: "Records the day's official USD→ZiG rate. If the source cannot be reached, an ask quote is not available and finance is told.",
     schedule: { kind: "daily", at: "09:00" },
     run: async (ctx) => {
       const { resolveUsdZwgWithSource } = await import("./UsdZwgRateResolver");
@@ -100,18 +101,23 @@ export const ACCOUNTING_JOBS: JobDef[] = [
       if (!usd || !zig) return { outcome: "skipped", reason: "USD or ZiG currency is not set up" };
       const day = new Date(`${ctx.local.date}T00:00:00.000Z`);
       const existing = await prisma.exchangeRate.findUnique({ where: { date_fromCurrencyId_toCurrencyId: { date: day, fromCurrencyId: usd.id, toCurrencyId: zig.id } } });
-      if (existing) return { outcome: "already_recorded", rate: Number(existing.rate) };
+      if (existing?.source === "ZIMRATE_ASK") return { outcome: "already_recorded", rate: Number(existing.rate), rateBasis: "ASK" };
       const resolved: any = await resolveUsdZwgWithSource(prisma).catch((e) => ({ error: e?.message }));
-      const rate = resolved && resolved.source === "zimrate" ? Number(resolved.row?.avg) : null;
+      const rate = resolved && resolved.source === "zimrate" ? Number(resolved.row?.ask) : null;
       if (!rate || !Number.isFinite(rate) || rate <= 0) {
         const last = await prisma.exchangeRate.findFirst({ where: { fromCurrencyId: usd.id, toCurrencyId: zig.id }, orderBy: { date: "desc" } });
         const sent = await notify(await holders(["manage_accounting", "accounting.access.manage"]), "Official exchange rate not updated",
-          `The official USD→ZiG rate for ${ctx.local.date} could not be fetched${resolved?.error ? ` (${resolved.error})` : ""}. ${last ? `The last stored rate (${Number(last.rate)} from ${last.date.toISOString().slice(0, 10)}) stays in use.` : "No rate is stored yet."} Record today's rate on Accounting → FX Revaluation if needed.`,
+          `The official USD→ZiG rate for ${ctx.local.date} could not be fetched${resolved?.error ? ` (${resolved.error})` : ""}. ${last ? `The last stored rate (${Number(last.rate)} from ${last.date.toISOString().slice(0, 10)}) is not verified as an ask quote.` : "No rate is stored yet."} Record today's rate on Accounting → FX Revaluation if needed.`,
           "/accounting/fx-revaluation", { jobKey: "rates.daily" });
-        throw Object.assign(new Error("The official rate source could not be reached; the last stored rate stays in use."), { summary: { notified: sent, lastStored: last ? Number(last.rate) : null } });
+        throw Object.assign(new Error("The official rate source could not be reached; the last stored rate is not verified as an ask quote."), { summary: { notified: sent, lastStored: last ? Number(last.rate) : null } });
       }
-      const row = await prisma.exchangeRate.create({ data: { date: day, fromCurrencyId: usd.id, toCurrencyId: zig.id, rate, source: "URL", createdById: ctx.actorId } });
-      return { outcome: "recorded", date: ctx.local.date, rate: Number(row.rate) };
+      if (existing) {
+        const updated = await prisma.exchangeRate.update({ where: { id: existing.id }, data: { rate, source: "ZIMRATE_ASK", createdById: ctx.actorId } });
+        await AuditService.log({ userId: ctx.actorId, action: "UPDATE", entityType: "ExchangeRate", entityId: updated.id, oldValues: { rate: Number(existing.rate), source: existing.source }, newValues: { pair: "USD/ZiG", date: ctx.local.date, rate, source: "ZIMRATE_ASK", reason: "Replaced the unclassified daily quote with the provider ask quote." } }).catch(() => null);
+        return { outcome: "corrected_to_ask", date: ctx.local.date, rate: Number(updated.rate), previousSource: existing.source, rateBasis: "ASK" };
+      }
+      const row = await prisma.exchangeRate.create({ data: { date: day, fromCurrencyId: usd.id, toCurrencyId: zig.id, rate, source: "ZIMRATE_ASK", createdById: ctx.actorId } });
+      return { outcome: "recorded", date: ctx.local.date, rate: Number(row.rate), rateBasis: "ASK" };
     },
   },
   {

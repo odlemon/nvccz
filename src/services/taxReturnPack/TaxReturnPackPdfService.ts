@@ -10,6 +10,10 @@ function fmtAmount(n: number | null | undefined, ccy: string) {
   return `${sym}${n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
+function entityDisplayName(entity: any) {
+  return (entity?.isDefault && entity?.companyProfile?.legalName) || entity?.name || "Entity";
+}
+
 export class TaxReturnPackPdfService {
   static sha256(buffer: Buffer): string {
     return createHash("sha256").update(buffer).digest("hex");
@@ -46,7 +50,7 @@ export class TaxReturnPackPdfService {
       doc
         .font("Helvetica")
         .fontSize(11)
-        .text(`${pack.forecastEntity?.name || "Entity"} — ${pack.taxPeriod} ${pack.taxYear}`, { align: "center" });
+        .text(`${entityDisplayName(pack.forecastEntity)} — ${pack.taxPeriod} ${pack.taxYear}`, { align: "center" });
       doc.moveDown(1);
 
       const periodLabel = `${pack.periodStart?.toISOString?.().slice(0, 10) ?? pack.periodStart} — ${pack.periodEnd?.toISOString?.().slice(0, 10) ?? pack.periodEnd}`;
@@ -119,7 +123,7 @@ export class TaxReturnPackPdfService {
   static async generateAndStage(pack: any) {
     const pdfBuffer = await TaxReturnPackPdfService.buildPackPdfBuffer(pack);
     const sha256 = TaxReturnPackPdfService.sha256(pdfBuffer);
-    const filename = `Tax-Return-Pack-${pack.forecastEntity?.name?.replace(/\s+/g, "-") || pack.id.slice(0, 8)}-${pack.taxYear}.pdf`;
+    const filename = `Tax-Return-Pack-${entityDisplayName(pack.forecastEntity).replace(/\s+/g, "-")}-${pack.taxYear}.pdf`;
 
     const upload = await remoteUploadService.uploadFiles(
       { buffer: pdfBuffer, originalname: filename, mimetype: "application/pdf" },

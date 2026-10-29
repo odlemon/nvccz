@@ -22,9 +22,9 @@ export class VATReportController {
       }
 
       const start = parseDate(startDate as string);
-      start.setHours(0, 0, 0, 0);
+      start.setUTCHours(0, 0, 0, 0);
       const end = parseDate(endDate as string);
-      end.setHours(23, 59, 59, 999);
+      end.setUTCHours(23, 59, 59, 999);
 
       if (isNaN(start.getTime()) || isNaN(end.getTime())) {
         return ResponseHelper.badRequest(res, "Invalid date format. Use YYYY-MM-DD");
@@ -77,9 +77,9 @@ export class VATReportController {
       }
 
       const start = parseDate(startDate as string);
-      start.setHours(0, 0, 0, 0);
+      start.setUTCHours(0, 0, 0, 0);
       const end = parseDate(endDate as string);
-      end.setHours(23, 59, 59, 999);
+      end.setUTCHours(23, 59, 59, 999);
 
       if (isNaN(start.getTime()) || isNaN(end.getTime())) {
         return ResponseHelper.badRequest(res, "Invalid date format. Use YYYY-MM-DD");

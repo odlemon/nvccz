@@ -123,6 +123,26 @@ router.get("/queue", async (req: any, res: any) => {
         });
       }
     }
+    // Employee claims are part of this person's approval queue, with the same
+    // role and department checks used by the Claims module. The queue item opens
+    // the Claims workflow so manager, reviewer, approver and reimbursement steps
+    // keep their existing segregation-of-duties controls.
+    const { ExpenseClaimService } = await import("../services/ExpenseClaimService");
+    const claims = await ExpenseClaimService.list(user, "waiting");
+    const claimSteps: Record<string, string> = {
+      SUBMITTED: "Line manager approval",
+      MANAGER_APPROVED: "Finance review",
+      REVIEWED: "Finance approval",
+      APPROVED: "Reimbursement",
+    };
+    for (const c of claims) {
+      items.push({
+        kind: "claim", id: `claim:${c.id}`, claimId: c.id, label: "Employee Claims", title: c.title || c.reference,
+        reference: c.reference, step: claimSteps[c.status] || "Claim review", amount: Number(c.total),
+        currency: c.currency || null, requestedAt: c.submittedAt || c.createdAt,
+        requestedBy: c.claimant || "Employee", where: "claims",
+      });
+    }
     res.json({ success: true, data: items });
   } catch (e: any) {
     res.status(500).json({ success: false, message: e?.message || "Failed to build the queue" });

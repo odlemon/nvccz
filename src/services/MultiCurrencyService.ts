@@ -1139,8 +1139,8 @@ export class MultiCurrencyService {
       let effectiveDate: Date;
       let createdAtIso: string;
 
-      if (usdRow && typeof usdRow.avg === 'number' && !Number.isNaN(usdRow.avg) && usdRow.avg > 0) {
-        usdZwg = usdRow.avg;
+      if (usdRow && typeof usdRow.ask === 'number' && Number.isFinite(usdRow.ask) && usdRow.ask > 0) {
+        usdZwg = usdRow.ask;
         const labelDate = parseZimrateDateLabel(usdRow.date_label);
         effectiveDate =
           labelDate ??
@@ -1149,15 +1149,7 @@ export class MultiCurrencyService {
           ? new Date(zimrateFull.meta.timestamp).toISOString()
           : new Date().toISOString();
       } else {
-        const stored = await getLastStoredUsdZwgFromDb(prisma);
-        if (!stored) {
-          throw new Error(
-            'USD/ZWG rate unavailable: Zimrate is down and no prior transaction snapshot exists in the database'
-          );
-        }
-        usdZwg = stored.rate;
-        effectiveDate = stored.usedAt;
-        createdAtIso = stored.usedAt.toISOString();
+        throw new Error('USD/ZWG ask rate unavailable. A single-point quote or unclassified historical rate cannot be presented as the ask rate.');
       }
 
       const currencies = await prisma.currency.findMany({

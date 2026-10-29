@@ -130,6 +130,12 @@ These schema changes accompany the Pay Groups and Earnings & Deductions configur
 
 **Production migration checklist (not run):** deploy the matching API/schema code first; take the normal database backup; run the named idempotent migration commands against the approved production environment in this order: `npm run db:migrate:payroll-configuration`, `npm run db:migrate:payroll-reports`, and `npm run db:migrate:payroll-access-policies`; then run all three again with `-- --check` and confirm the Payroll page workflows. The runners verify required tables and foreign keys through `information_schema`. Do not use `prisma migrate` or `prisma db push` for these changes. Production apply status remains **not run / unverified**.
 
+## Accounting expense document links
+
+**Migration:** `scripts/run-accounting-expense-attachments-migration.ts`, run with `npm run db:migrate:accounting-expense-attachments`. It adds nullable `accounting_documents.expense_id`, its lookup index, and a cascading foreign key to `expenses.id`. The runner checks the prerequisite `accounting_documents` and `expenses` tables and is idempotent. Use `npm run db:migrate:accounting-expense-attachments -- --check` for a read-only schema check. Apply `npm run db:migrate:accounting-documents` first only if the document table is absent; do not run blanket migrations or seeds. Production apply status is **not run / unverified**.
+
+The Accounting consolidation workflow, bulk expense/inventory import, bank reconciliation, and the Payroll employment/training API changes in this integration add no further Prisma schema migrations. Verify this against `prisma/schema.prisma` in the merged release before deployment.
+
 ## Payroll Training and Compliance
 
 **No schema migration required for the 2026-10-29 Training and Compliance work.** The existing `training_courses`, `training_assignments`, and `employee_certifications` tables were already available. Live API UAT created a uniquely marked temporary course and certification, verified the course on a subsequent list read and the renewed expiry on a subsequent certification detail read, then removed the temporary certification and course. No test records remain.
@@ -152,4 +158,5 @@ These schema changes accompany the Pay Groups and Earnings & Deductions configur
 | 2026-07-03 | Tax Return Pack | **Applied** on dev `nts` (local); VPS migrate pending code push |
 | 2026-10-29 | Payroll Training and Compliance | Live create/list and certification renewal persistence verified; no schema migration required; temporary UAT records removed |
 | 2026-10-29 | Payroll Roles and Access Control | Additive local dev migration applied with idempotent Payroll access policy runner; production remains unapplied |
-| 2026-10-29 | Payroll V6 Configuration | Three SQL migration files documented above; TypeScript runners and applied status still pending verification |
+| 2026-10-29 | Payroll V6 Configuration | Three schema changes documented above with idempotent TypeScript runner and check mode; production remains unapplied |
+| 2026-10-29 | Accounting expense document links | Idempotent runner and check mode added; production remains unapplied |

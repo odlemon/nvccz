@@ -27,10 +27,13 @@ export async function baseContext(): Promise<BaseContext> {
   if (!base) throw new Error("No base currency is set.");
   const codes = new Map(cur.map((c) => [c.id, c.code]));
   // units of base per 1 unit of the currency, by date: from rates stored either way round
-  const rows = await prisma.exchangeRate.findMany({ where: { isActive: true, OR: [{ fromCurrencyId: base.id }, { toCurrencyId: base.id }] }, select: { date: true, rate: true, fromCurrencyId: true, toCurrencyId: true }, orderBy: { date: "asc" } }).catch(() => []);
+  const rows = await prisma.exchangeRate.findMany({ where: { isActive: true, OR: [{ fromCurrencyId: base.id }, { toCurrencyId: base.id }] }, select: { date: true, rate: true, source: true, fromCurrencyId: true, toCurrencyId: true }, orderBy: { date: "asc" } }).catch(() => []);
   const rates = new Map();
   for (const r of rows) {
     const other = r.fromCurrencyId === base.id ? r.toCurrencyId : r.fromCurrencyId;
+    const pair = [codes.get(r.fromCurrencyId), codes.get(r.toCurrencyId)].map((v) => String(v || "").toUpperCase());
+    const isUsdZigPair = pair.includes("USD") && pair.some((c) => ["ZIG", "ZWG", "ZWL"].includes(c));
+    if (isUsdZigPair && !["ZIMRATE_ASK", "MANUAL_ASK"].includes(String(r.source || "").toUpperCase())) continue;
     const v = Number(r.rate);
     if (!(v > 0)) continue;
     const perUnit = r.fromCurrencyId === base.id ? 1 / v : v;

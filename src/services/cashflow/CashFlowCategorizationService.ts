@@ -103,16 +103,11 @@ export class CashFlowCategorizationService {
       "drawing", "withdrawal", "contribution"
     ];
 
-    const in1100 = accountType === "Current Asset" && accountNo >= CASH_EQUIV_MIN && accountNo <= CASH_EQUIV_MAX;
     const isCashAccount =
       accountName.includes("cash") ||
       accountName.includes("petty") ||
       accountName.includes("money market") ||
-      accountName.includes("call deposit") ||
-      (in1100 &&
-        (accountName.includes("cash") ||
-          accountName.includes("petty") ||
-          accountName.includes("money market")));
+      accountName.includes("call deposit");
 
     if (isCashAccount) {
       return false; // Cash accounts should not be in financing activities

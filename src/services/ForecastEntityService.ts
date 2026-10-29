@@ -23,6 +23,7 @@ export class ForecastEntityService {
       registration_number: e.registrationNumber,
       is_active: e.isActive,
       is_default: e.isDefault,
+      portfolio_company_id: e.portfolioCompanyId,
       account_count: e._count.accounts,
       created_at: e.createdAt,
     }));
@@ -104,6 +105,12 @@ export class ForecastEntityService {
       if (!pc) {
         const err: any = new Error(`portfolio_company_id not found: ${input.portfolio_company_id}`);
         err.statusCode = 400;
+        throw err;
+      }
+      const linked = await prisma.forecastEntity.findFirst({ where: { portfolioCompanyId: input.portfolio_company_id, isActive: true }, select: { id: true } });
+      if (linked) {
+        const err: any = new Error("This portfolio company is already configured as a consolidation entity.");
+        err.statusCode = 409;
         throw err;
       }
     }

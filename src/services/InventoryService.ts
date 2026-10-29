@@ -2,7 +2,7 @@
 import { PrismaClient, InventoryItem, StockMovement, SalesInvoiceItem } from '@prisma/client';
 import { Decimal } from '@prisma/client/runtime/library';
 import { prisma } from '../utils/database';
-import { createJournalEntryWithAuditSequence } from './AuditTrailSequenceService';
+import { assignNextAuditIdAndCreateJournal, createJournalEntryWithAuditSequence } from './AuditTrailSequenceService';
 import { JournalEntryService } from './JournalEntryService';
 import AuditService from './AuditService';
 import {
@@ -116,6 +116,9 @@ export class InventoryService {
       const inv = await prisma.inventoryItem.findUnique({ where: { id: itemId } });
       if (!inv) {
         throw new Error(`Inventory item ${itemId} not found`);
+      }
+      if (inv.isActive === false) {
+        throw Object.assign(new Error(`${inv.itemName} is switched off and cannot be sold from Inventory.`), { statusCode: 409 });
       }
       const onHand = Number(inv.quantityOnHand);
       if (totalRequested > onHand) {
@@ -317,6 +320,12 @@ export class InventoryService {
     options?: { acknowledgeNegativeStock?: boolean }
   ): Promise<{ negativeStockApplied: boolean; shortages: StockShortageDetail[] }> {
     try {
+      if (!Array.isArray(items) || !items.length) throw new Error('At least one stock item is required.');
+      for (const [index, line] of items.entries()) {
+        if (!line.itemId || !(Number(line.quantity) > 0) || !Number.isFinite(Number(line.quantity)) || !(Number(line.unitPrice) >= 0) || !Number.isFinite(Number(line.unitPrice))) {
+          throw new Error(`Invoice stock line ${index + 1} is invalid.`);
+        }
+      }
       const settings = await this.getInventorySettings();
       const shortages = await this.computeStockShortagesForDemand(items);
 
@@ -328,7 +337,7 @@ export class InventoryService {
                 `${s.itemName} (SKU ${s.skuNumber}): on hand ${s.quantityOnHand}, requested ${s.quantityRequested}, shortfall ${s.shortfall}`
             )
             .join('; ');
-          throw new Error(`Insufficient stock for perpetual inventory. ${detail}`);
+          throw Object.assign(new Error(`Insufficient stock for perpetual inventory. ${detail}`), { statusCode: 409 });
         }
         if (!options?.acknowledgeNegativeStock) {
           throw new NegativeStockConfirmationRequiredError(shortages);
@@ -337,41 +346,55 @@ export class InventoryService {
 
       const negativeStockApplied = shortages.length > 0 && settings.allowNegativeStock;
 
-      for (const item of items) {
-        const inventoryItem = await prisma.inventoryItem.findUnique({
-          where: { id: item.itemId },
-        });
-
-        if (!inventoryItem) {
-          throw new Error(`Inventory item ${item.itemId} not found`);
+      const { InventoryLedgerService } = await import('./InventoryLedgerService');
+      const invoice = await prisma.invoice.findUnique({ where: { id: invoiceId }, select: { transactionDate: true } });
+      if (!invoice) throw new Error('Sales invoice not found.');
+      const [currencyId, cogsAccount] = await Promise.all([
+        InventoryLedgerService.baseCurrencyId(),
+        prisma.chartOfAccounts.findFirst({
+          where: { OR: [{ accountName: { contains: 'Cost of Sales' } }, { accountName: { contains: 'Cost of Goods Sold' } }], accountType: 'Expense', isActive: true },
+          orderBy: { accountNo: 'asc' }, select: { id: true },
+        }),
+      ]);
+      if (!cogsAccount) throw new Error('Cost of Sales account not found.');
+      const committed = await prisma.$transaction(async (tx) => {
+        const changes: Array<{ movementId: string; itemId: string; quantity: number; unitCost: number; value: number; sku: string }> = [];
+        for (const line of items) {
+          const inventoryItem = await tx.inventoryItem.findUnique({ where: { id: line.itemId } });
+          if (!inventoryItem) throw Object.assign(new Error(`Inventory item ${line.itemId} not found.`), { statusCode: 404 });
+          if (!inventoryItem.isActive) throw Object.assign(new Error(`${inventoryItem.itemName} is switched off.`), { statusCode: 409 });
+          const onHand = Number(inventoryItem.quantityOnHand);
+          const quantity = Number(line.quantity);
+          const after = onHand - quantity;
+          if (after < 0 && !settings.allowNegativeStock) throw Object.assign(new Error(`Not enough ${inventoryItem.itemName} (SKU ${inventoryItem.skuNumber}): ${onHand} on hand, ${quantity} requested.`), { statusCode: 409 });
+          if (after < 0 && !options?.acknowledgeNegativeStock) throw new NegativeStockConfirmationRequiredError([{ itemId: inventoryItem.id, itemName: inventoryItem.itemName, skuNumber: inventoryItem.skuNumber, quantityOnHand: onHand, quantityRequested: quantity, shortfall: Math.abs(after), projectedQuantityAfterSale: after }]);
+          const unitCost = Number(inventoryItem.costOfPurchase);
+          const value = Math.round(quantity * unitCost * 100) / 100;
+          const saleLine = await tx.salesInvoiceItem.create({ data: {
+            invoiceId, itemId: line.itemId, quantity: new Decimal(quantity), unitPrice: new Decimal(line.unitPrice),
+            totalPrice: new Decimal(quantity * Number(line.unitPrice)), unitCost: new Decimal(unitCost), totalCost: new Decimal(value),
+          } });
+          const movement = await tx.stockMovement.create({ data: {
+            itemId: inventoryItem.id, movementType: 'OUT', quantity: new Decimal(quantity), unitCost: new Decimal(unitCost),
+            totalCost: new Decimal(-value), reference: invoiceId, description: `Sales invoice ${invoiceId}`,
+            createdById,
+          } });
+          await tx.inventoryItem.update({ where: { id: inventoryItem.id }, data: { quantityOnHand: new Decimal(after) } });
+          if (value > 0) {
+            const journal = await assignNextAuditIdAndCreateJournal(tx, {
+              transactionDate: invoice.transactionDate, referenceNumber: `COGS-${saleLine.id}`, description: `COGS for ${inventoryItem.itemName}`,
+              totalAmount: new Decimal(value), currencyId, status: 'POSTED', createdById,
+            }, { source: 'API' });
+            await tx.journalEntryLine.createMany({ data: [
+              { journalEntryId: journal.id, chartOfAccountId: cogsAccount.id, debitAmount: new Decimal(value), creditAmount: new Decimal(0), description: `COGS: ${inventoryItem.itemName}`, vatAmount: new Decimal(0) },
+              { journalEntryId: journal.id, chartOfAccountId: inventoryItem.inventoryAssetAccountId, debitAmount: new Decimal(0), creditAmount: new Decimal(value), description: `Inventory reduction: ${inventoryItem.itemName}`, vatAmount: new Decimal(0) },
+            ] });
+          }
+          changes.push({ movementId: movement.id, itemId: inventoryItem.id, quantity, unitCost, value, sku: inventoryItem.skuNumber });
         }
-
-        const salesInvoiceItem = await prisma.salesInvoiceItem.create({
-          data: {
-            invoiceId,
-            itemId: item.itemId,
-            quantity: new Decimal(item.quantity),
-            unitPrice: new Decimal(item.unitPrice),
-            totalPrice: new Decimal(item.quantity * item.unitPrice),
-            unitCost: inventoryItem.costOfPurchase,
-            totalCost: new Decimal(item.quantity * Number(inventoryItem.costOfPurchase)),
-          },
-        });
-
-        await this.recordStockMovement({
-          itemId: item.itemId,
-          movementType: 'OUT',
-          quantity: item.quantity,
-          unitCost: Number(inventoryItem.costOfPurchase),
-          reference: invoiceId,
-          description: `Sales invoice ${invoiceId}`,
-          createdById,
-          acknowledgeNegativeStock: negativeStockApplied,
-          skipJournal: true,
-        });
-
-        await this.createCOGSJournalEntry(salesInvoiceItem, createdById);
-      }
+        return changes;
+      }, { maxWait: 10_000, timeout: 30_000, isolationLevel: 'Serializable' });
+      await Promise.all(committed.map((x) => AuditService.log({ userId: createdById, action: 'CREATE', entityType: 'StockMovement', entityId: x.movementId, newValues: { itemId: x.itemId, invoiceId, movementType: 'OUT', quantity: x.quantity, unitCost: x.unitCost, value: x.value, sku: x.sku } }).catch(() => null)));
 
       return {
         negativeStockApplied,
@@ -380,6 +403,42 @@ export class InventoryService {
     } catch (error) {
       console.error('Error processing sales invoice:', error);
       throw error;
+    }
+  }
+
+  /** Restore stock and reverse COGS when an unpaid stock invoice is voided. */
+  static async reverseSalesInvoice(invoiceId: string, createdById: string): Promise<void> {
+    const sold = await prisma.salesInvoiceItem.findMany({ where: { invoiceId } });
+    if (!sold.length) return;
+    const cogsAccount = await prisma.chartOfAccounts.findFirst({
+      where: {
+        OR: [{ accountName: { contains: 'Cost of Sales' } }, { accountName: { contains: 'Cost of Goods Sold' } }],
+        accountType: 'Expense', isActive: true,
+      },
+      orderBy: { accountNo: 'asc' },
+      select: { id: true },
+    });
+    if (!cogsAccount) throw new Error('Cost of Sales account not found; cannot reverse this stock sale.');
+    const byItem = new Map<string, { quantity: number; totalCost: number }>();
+    for (const line of sold) {
+      const row = byItem.get(line.itemId) || { quantity: 0, totalCost: 0 };
+      row.quantity += Number(line.quantity);
+      row.totalCost += Number(line.totalCost);
+      byItem.set(line.itemId, row);
+    }
+    for (const [itemId, row] of byItem) {
+      const alreadyRestored = await prisma.stockMovement.findFirst({ where: { itemId, movementType: 'IN', reference: `VOID-${invoiceId}` } });
+      if (alreadyRestored) continue;
+      await this.recordStockMovement({
+        itemId,
+        movementType: 'IN',
+        quantity: row.quantity,
+        unitCost: row.totalCost / row.quantity,
+        contraAccountId: cogsAccount.id,
+        reference: `VOID-${invoiceId}`,
+        description: `Reverse stock sale for voided invoice ${invoiceId}`,
+        createdById,
+      });
     }
   }
 

@@ -285,7 +285,7 @@ export class InvoiceController {
       ResponseHelper.success(res, "Invoice sent successfully", invoice);
     } catch (error: any) {
       logger.error("Error sending invoice", { error: error.message });
-      ResponseHelper.error(res, `Failed to send invoice: ${error.message}`, undefined, 500);
+      ResponseHelper.error(res, `Failed to send invoice: ${error.message}`, undefined, error?.statusCode || 500);
     }
   }
 

@@ -20,6 +20,7 @@ const run = (fn) => async (req: AuthRequest, res: Response) => {
 
 export const BankReconciliationWorkbenchController = {
   workbench: run((req) => W.workbench(req.params.sessionId)),
+  previewBankStatement: run((req) => W.previewStatementUpload(req.params.bankId, req.file?.buffer, req.file?.originalname)),
   importStatement: run((req) =>
     W.importStatement({
       sessionId: req.params.sessionId,

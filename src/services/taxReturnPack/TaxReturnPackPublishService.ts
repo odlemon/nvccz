@@ -24,7 +24,7 @@ export class TaxReturnPackPublishService {
     const clientId = await TaxReturnPackPublishService.resolvePortalClientId(args.pack.fundId);
     if (!clientId) return null;
 
-    const title = `${args.pack.forecastEntity?.name || "Entity"} — Tax Return ${args.pack.taxPeriod} ${args.pack.taxYear}`;
+    const title = `${((args.pack.forecastEntity as any)?.isDefault && (args.pack.forecastEntity as any)?.companyProfile?.legalName) || args.pack.forecastEntity?.name || "Entity"} — Tax Return ${args.pack.taxPeriod} ${args.pack.taxYear}`;
     const doc = await LpPortalVaultService.publishDocument({
       clientId,
       fundId: args.pack.fundId,

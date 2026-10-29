@@ -823,7 +823,7 @@ export class ConsolidatedReportService {
     periodEnd: Date,
     consolidationCurrencyId: string
   ) {
-    const [bs, is] = await Promise.all([
+    const [bs, is, postedJournalCount, pendingJournalCount] = await Promise.all([
       this.generateConsolidatedBalanceSheet({
         asOfDate,
         consolidationCurrencyId,
@@ -838,12 +838,16 @@ export class ConsolidatedReportService {
         forecastEntityId: entity.id,
         isEliminationEntry: false,
       }),
+      prisma.journalEntry.count({ where: { forecastEntityId: entity.id, status: "POSTED", isEliminationEntry: false } }),
+      prisma.journalEntry.count({ where: { forecastEntityId: entity.id, status: "PENDING", isEliminationEntry: false } }),
     ]);
 
     return {
       forecastEntityId: entity.id,
       entityName: entity.name,
       entityType: entity.type,
+      postedJournalCount,
+      pendingJournalCount,
       balanceSheet: {
         totalAssets: bs.assets.totalAssets,
         totalLiabilities: bs.liabilities.totalLiabilities,
@@ -862,7 +866,7 @@ export class ConsolidatedReportService {
    * Group Consolidation summary. Two modes:
    *  - `forecastEntityId` given: returns that one entity's own GL summary.
    *  - omitted: returns EVERY active ForecastEntity's own summary, plus an `eliminations` line
-   *    (the sum of all `isEliminationEntry: true` journals, ledger-wide) and a `consolidated`
+   *    (the sum of approved `isEliminationEntry: true` journals, ledger-wide) and a `consolidated`
    *    total = combined (sum of all entities) MINUS eliminations — netted out as its own visible
    *    layer rather than silently folded into the combined figure.
    */
@@ -901,8 +905,7 @@ export class ConsolidatedReportService {
       entities.map((e) => this.buildEntityGlSummary(e, asOfDate, periodStart, periodEnd, consolidationCurrencyId))
     );
 
-    // Eliminations: every isEliminationEntry=true journal, ledger-wide (not scoped to one entity —
-    // a human posts these at the group layer to net out inter-entity balances/activity).
+    // Eliminations: every posted isEliminationEntry=true journal, ledger-wide (not scoped to one entity).
     const [elimBs, elimIs] = await Promise.all([
       this.generateConsolidatedBalanceSheet({
         asOfDate,

@@ -26,7 +26,7 @@ export class TaxReturnPackAccessService {
     const pack = await prisma.taxReturnPack.findUnique({
       where: { id: packId },
       include: {
-        forecastEntity: { select: { id: true, name: true, type: true, baseCurrency: true } },
+        forecastEntity: { select: { id: true, name: true, type: true, baseCurrency: true, isDefault: true, companyProfile: { select: { legalName: true } } } },
         fund: { select: { id: true, name: true } },
       },
     });

@@ -16,11 +16,26 @@ const isoDate = (s: string) => {
 export async function parseCBZStatementPdf(buffer: Buffer) {
   type Cell = { x: number; y: number; text: string };
   let cells: Cell[] = [];
-  const pdf = await pdfParse(buffer, { pagerender: async (page: any) => {
-    const content = await page.getTextContent({ normalizeWhitespace: false, disableCombineTextItems: true });
-    cells = content.items.map((item: any) => ({ x: item.transform[4], y: item.transform[5], text: String(item.str || '').trim() })).filter((item: Cell) => item.text);
-    return content.items.map((item: any) => item.str).join('\n');
-  } });
+  // An uploaded file reaches this function as multer's Buffer, which for a small statement is
+  // a view into Node's shared 8KB allocation pool. pdf-parse 1.1.4 passes that object straight
+  // to pdfjs-dist 1.10.100 without normalising it, and reading the live view intermittently
+  // ends in "Invalid PDF structure" for a document the same endpoint read a second earlier
+  // (proved by the bank reconciliation UAT audit: one upload of 2.7 KB answered 200 for its
+  // preview and 400 for its import). Copying the bytes into their own ArrayBuffer costs a few
+  // KB, and naming the byte count on failure makes any remaining refusal mean "these bytes are
+  // not a readable PDF" instead of leaving the transport and the parser indistinguishable.
+  const data = Buffer.alloc(buffer.byteLength);
+  buffer.copy(data);
+  let pdf: any;
+  try {
+    pdf = await pdfParse(data, { pagerender: async (page: any) => {
+      const content = await page.getTextContent({ normalizeWhitespace: false, disableCombineTextItems: true });
+      cells = content.items.map((item: any) => ({ x: item.transform[4], y: item.transform[5], text: String(item.str || '').trim() })).filter((item: Cell) => item.text);
+      return content.items.map((item: any) => item.str).join('\n');
+    } });
+  } catch (e: any) {
+    throw new Error('The statement PDF could not be read (' + buffer.byteLength + ' bytes received, starts ' + JSON.stringify(Buffer.from(data.subarray(0, 8)).toString('latin1')) + '): ' + ((e && e.message) || e));
+  }
   if (pdf.numpages !== 1) throw new Error('This CBZ statement must contain one text page.');
   const summaryHeading = cells.find(x => /^Summary Of Statement$/i.test(x.text));
   const postingHeading = cells.find(x => /^Posting$/i.test(x.text));

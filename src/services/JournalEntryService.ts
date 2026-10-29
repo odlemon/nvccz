@@ -59,7 +59,9 @@ export interface CreateManualJournalEntryParams {
     currencyId?: string;
   }>;
   createdById: string;
-  /** Marks this journal as a Group Consolidation elimination entry (see ConsolidatedReportService.getConsolidationSummary). Manual tagging only — no automated matching engine exists. */
+  /** Group Consolidation import: post source balances into a specific legal entity. */
+  forecastEntityId?: string;
+  /** Marks this journal as a Group Consolidation elimination entry. Set by the governed consolidation workflow only. */
   isEliminationEntry?: boolean;
   /** Optional: for system audit log (user and IP) */
   ipAddress?: string | null;
@@ -394,6 +396,7 @@ export class JournalEntryService {
         currencyId,
         journalEntryLines,
         createdById,
+        forecastEntityId,
         isEliminationEntry,
         ipAddress,
         userAgent,
@@ -420,6 +423,7 @@ export class JournalEntryService {
           currencyId,
           status: "PENDING",
           createdById,
+          ...(forecastEntityId ? { forecastEntityId } : {}),
           ...(isEliminationEntry ? { isEliminationEntry: true } : {}),
         });
 
@@ -1008,7 +1012,9 @@ export class JournalEntryService {
       "Operations": "5090",                 // Account 5090: Other Operating Expenses
       "Branding and Marketing": "5060",     // Account 5060: Marketing Expense
       "Marketing": "5060",                  // Account 5060: Marketing Expense (alias)
-      "Office Equipment": "1100"            // Account 1100: Office Equipment (Fixed Asset)
+      // Small office equipment recorded as an expense must use an Expense account. Capital assets are
+      // created through Asset Management, whose acquisition flow debits a fixed-asset account.
+      "Office Equipment": "5010"            // Account 5010: Office Supplies Expense
     };
 
     // Get the account number for this category

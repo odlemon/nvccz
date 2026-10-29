@@ -70,6 +70,10 @@ async function findExchangeRateRow(
   toCurrencyId: string,
   date: Date
 ): Promise<ExchangeRate | null> {
+  const pairCurrencies = await prisma.currency.findMany({ where: { id: { in: [fromCurrencyId, toCurrencyId] } }, select: { id: true, code: true } });
+  const pairCodes = pairCurrencies.map((c) => c.code.toUpperCase());
+  const usdZigPair = pairCodes.includes("USD") && pairCodes.some((c) => ["ZIG", "ZWG", "ZWL"].includes(c));
+  const allowedBasis = usdZigPair ? { source: { in: ["ZIMRATE_ASK", "MANUAL_ASK"] } } : {};
   const normalizedDate = new Date(date);
   normalizedDate.setHours(0, 0, 0, 0);
   let row = await prisma.exchangeRate.findUnique({
@@ -81,13 +85,14 @@ async function findExchangeRateRow(
       },
     },
   });
-  if (row) return row;
+  if (row && (!usdZigPair || ["ZIMRATE_ASK", "MANUAL_ASK"].includes(String(row.source || "").toUpperCase()))) return row;
   row = await prisma.exchangeRate.findFirst({
     where: {
       fromCurrencyId,
       toCurrencyId,
       date: { lte: normalizedDate },
       isActive: true,
+      ...allowedBasis,
     },
     orderBy: { date: 'desc' },
   });

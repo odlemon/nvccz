@@ -46,6 +46,10 @@ export class JournalEntryController {
         isEliminationEntry,
       } = req.body;
 
+      if (isEliminationEntry) {
+        return ResponseHelper.badRequest(res, "Elimination journals must be prepared through Group Consolidation so the review and approval chain is recorded.");
+      }
+
       const userId = (req as any).user?.id;
 
       if (!transactionDate || !referenceNumber || !description || !currencyId || !journalEntryLines) {
@@ -431,4 +435,4 @@ export class JournalEntryController {
   }
 }
 
-export default JournalEntryController; 
+export default JournalEntryController;

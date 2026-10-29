@@ -2,8 +2,10 @@
 import express from "express";
 import { authenticate } from "../middleware/authenticate";
 import { expenseController } from "../controllers/ExpenseController";
+import multer from "multer";
 
 const router = express.Router();
+const expenseUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
 
 /**
  * @swagger
@@ -161,6 +163,8 @@ const router = express.Router();
  *         description: Internal server error
  */
 router.post("/", authenticate, expenseController.createExpense);
+router.post("/bulk-import/preview", authenticate, expenseUpload.single("file"), expenseController.previewBulkImport);
+router.post("/bulk-import", authenticate, expenseUpload.single("file"), expenseController.bulkImport);
 
 /**
  * @swagger
@@ -475,4 +479,4 @@ router.delete("/:id", authenticate, expenseController.deleteExpense);
  */
 router.post("/calculate-vat", authenticate, expenseController.calculateVAT);
 
-export default router; 
+export default router;

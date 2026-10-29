@@ -848,6 +848,38 @@ export class InvoiceService {
         throw new Error(`Cannot send invoice with status: ${invoice.status}. Only DRAFT invoices can be sent.`);
       }
 
+      // Validate linked stock lines before posting. Perpetual inventory uses the average
+      // cost at the time the sale is posted; service/non-stock lines are unchanged.
+      const stockLines = (Array.isArray(invoice.items) ? invoice.items : [])
+        .filter((line: any) => typeof line?.itemId === "string" && line.itemId.trim())
+        .map((line: any) => ({
+          itemId: String(line.itemId),
+          quantity: Number(line.quantity),
+          unitPrice: Number(line.unitPrice),
+        }));
+      if (stockLines.length) {
+        const { InventoryService } = await import("./InventoryService");
+        const settings = await InventoryService.getInventorySettings();
+        const shortages = await InventoryService.computeStockShortagesForDemand(stockLines);
+        const [cogsAccount, baseCurrencyId] = await Promise.all([
+          prisma.chartOfAccounts.findFirst({
+            where: { OR: [{ accountName: { contains: "Cost of Sales" } }, { accountName: { contains: "Cost of Goods Sold" } }], accountType: "Expense", isActive: true },
+            select: { id: true },
+          }),
+          (await import("./InventoryLedgerService")).InventoryLedgerService.baseCurrencyId(),
+        ]);
+        if (!cogsAccount || !baseCurrencyId) {
+          throw Object.assign(new Error("Configure an active Cost of Sales account and base currency before sending an invoice with stock items."), { statusCode: 409 });
+        }
+        if (shortages.length && !settings.allowNegativeStock) {
+          const detail = shortages.map((s) => `${s.itemName} (SKU ${s.skuNumber}): ${s.quantityOnHand} on hand, ${s.quantityRequested} requested`).join("; ");
+          throw Object.assign(new Error(`Insufficient inventory to send this invoice. ${detail}`), { statusCode: 409 });
+        }
+        if (shortages.length && settings.allowNegativeStock) {
+          throw Object.assign(new Error("This sale would create negative inventory. Confirm it through the Inventory sales workflow first."), { statusCode: 409 });
+        }
+      }
+
       const before = invoice;
       const preSend = options?.usdZwgSnapshotForSend;
       const rateAtSend =
@@ -905,6 +937,30 @@ export class InvoiceService {
               `Failed to post invoice to the ledger (Debtors Control must match customer balance): ${postErr?.message || postErr}`
             );
           }
+        }
+      }
+
+      // Move stock only after the invoice journal has passed its posting checks. The
+      // stock service writes the movement and the matching Dr COGS / Cr Inventory entry.
+      if (stockLines.length) {
+        const { InventoryService } = await import("./InventoryService");
+        try {
+          await InventoryService.processSalesInvoice(id, stockLines, options?.performedById || updatedInvoice.createdById);
+        } catch (stockError: any) {
+          // The stock operation is atomic. If it fails after the AR/income journal posted,
+          // reverse that posting and close the invoice so the customer ledger cannot claim
+          // a sale whose stock/COGS side was not recorded.
+          if (updatedInvoice.journalEntryId) {
+            await JournalEntryService.voidJournalEntry(updatedInvoice.journalEntryId, options?.performedById || updatedInvoice.createdById, {
+              reason: `Stock posting failed for invoice ${updatedInvoice.invoiceNumber || id}: ${stockError?.message || stockError}`,
+            });
+          }
+          const failedInvoice = await prisma.invoice.update({
+            where: { id },
+            data: { status: "VOID", outstandingAmount: new Decimal(0) },
+          });
+          await AuditService.log({ userId: options?.performedById || failedInvoice.createdById, action: "VOID", entityType: "Invoice", entityId: id, oldValues: updatedInvoice, newValues: failedInvoice });
+          throw Object.assign(new Error(`Inventory could not be posted. The invoice was voided and its ledger posting reversed. ${stockError?.message || stockError}`), { statusCode: 409 });
         }
       }
 
@@ -993,7 +1049,9 @@ export class InvoiceService {
 
       return (await this.attachEquivalent(afterSend ?? updatedInvoice)) as InvoiceWithRelations;
     } catch (error: any) {
-      throw new Error(`Failed to send invoice: ${error.message}`);
+      throw Object.assign(new Error(`Failed to send invoice: ${error.message}`), {
+        statusCode: error?.statusCode || 500,
+      });
     }
   }
 
@@ -1453,6 +1511,11 @@ export class InvoiceService {
       }
       if (invoice.status === "PAID" || invoice.status === "PARTIALLY_PAID" || Number(invoice.paidAmount || 0) > 0.005) {
         throw new Error("Receipts are allocated to this invoice; undo those allocations (or issue a credit note) before voiding it.");
+      }
+      const saleLines = await prisma.salesInvoiceItem.count({ where: { invoiceId: id } });
+      if (saleLines > 0) {
+        const { InventoryService } = await import("./InventoryService");
+        await InventoryService.reverseSalesInvoice(id, actorId || invoice.createdById);
       }
       // its own journal is what gets undone: a draft's (never posted) is withdrawn, a sent one's is reversed — dated in
       // an open period (JournalEntryService.voidJournalEntry checks the lock)
