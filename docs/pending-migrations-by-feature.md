@@ -116,9 +116,9 @@ After each apply: `npx prisma generate`, re-run the same script (expect `[skip]`
 | Fund Performance Reporting | `db:migrate:fund-performance-reporting` | Applied previously |
 | Street Exchange Rate Display | `db:migrate:street-exchange-rate-display` | Applied previously |
 
-## Payroll V6 Configuration (migration files present; apply status unverified)
+## Payroll V6 Configuration (production applied)
 
-These schema changes accompany the Pay Groups and Earnings & Deductions configuration work. The Prisma schema changes and an idempotent runner are present on the Payroll branch. This task did not run them against any environment. Treat their database status as **unverified** until the runner has checked dev (`nts`), prod (`client1_db`), and demo (`demo_env`).
+These schema changes accompany the Pay Groups and Earnings & Deductions configuration work. The Prisma schema changes and an idempotent runner are present on the Payroll branch. Production was migrated on 2026-10-29; the runner's read-only check passed. Dev (`nts`) and demo (`demo_env`) remain unverified by this production release.
 
 | Migration file | Schema change |
 |---------------|--------------|
@@ -128,11 +128,11 @@ These schema changes accompany the Pay Groups and Earnings & Deductions configur
 
 **Runner:** `npm run db:migrate:payroll-configuration`; use `npm run db:migrate:payroll-configuration -- --check` to verify the tables and columns without changing the database. The runner uses `information_schema` guards, adds the pay-group currency foreign key with cascading updates/deletes as declared in Prisma, and backfills each existing pay group's legacy `currency_code` idempotently. It does not create a foreign key for `gl_account_id`; the Prisma fields are nullable scalar mappings without a declared relation.
 
-**Production migration checklist (not run):** deploy the matching API/schema code first; take the normal database backup; run the named idempotent migration commands against the approved production environment in this order: `npm run db:migrate:payroll-configuration`, `npm run db:migrate:payroll-reports`, and `npm run db:migrate:payroll-access-policies`; then run all three again with `-- --check` and confirm the Payroll page workflows. The runners verify required tables and foreign keys through `information_schema`. Do not use `prisma migrate` or `prisma db push` for these changes. Production apply status remains **not run / unverified**.
+**Production migration record (2026-10-29):** after building the matching API image and before service cutover, the release ran `npm run db:migrate:payroll-configuration`, `npm run db:migrate:payroll-reports`, and `npm run db:migrate:payroll-access-policies` against production. Read-only `-- --check` verification passed for all three. The runners verify required tables and foreign keys through `information_schema`. No seed or Prisma schema-push command was run.
 
 ## Accounting expense document links
 
-**Migration:** `scripts/run-accounting-expense-attachments-migration.ts`, run with `npm run db:migrate:accounting-expense-attachments`. It adds nullable `accounting_documents.expense_id`, its lookup index, and a cascading foreign key to `expenses.id`. The runner checks the prerequisite `accounting_documents` and `expenses` tables and is idempotent. Use `npm run db:migrate:accounting-expense-attachments -- --check` for a read-only schema check. Apply `npm run db:migrate:accounting-documents` first only if the document table is absent; do not run blanket migrations or seeds. Production apply status is **not run / unverified**.
+**Migration:** `scripts/run-accounting-expense-attachments-migration.ts`, run with `npm run db:migrate:accounting-expense-attachments`. It adds nullable `accounting_documents.expense_id`, its lookup index, and a cascading foreign key to `expenses.id`. The runner checks the prerequisite `accounting_documents` and `expenses` tables and is idempotent. Use `npm run db:migrate:accounting-expense-attachments -- --check` for a read-only schema check. Production release ran both `db:migrate:accounting-documents` (the table already existed) and `db:migrate:accounting-expense-attachments` (all three schema items already existed); the expense-attachment `--check` passed. No blanket migration or seed ran.
 
 The Accounting consolidation workflow, bulk expense/inventory import, bank reconciliation, and the Payroll employment/training API changes in this integration add no further Prisma schema migrations. Verify this against `prisma/schema.prisma` in the merged release before deployment.
 
@@ -157,6 +157,7 @@ The Accounting consolidation workflow, bulk expense/inventory import, bank recon
 | 2026-07-03 | Deal Execution Pack | **Applied** on nts, client1_db, demo_env |
 | 2026-07-03 | Tax Return Pack | **Applied** on dev `nts` (local); VPS migrate pending code push |
 | 2026-10-29 | Payroll Training and Compliance | Live create/list and certification renewal persistence verified; no schema migration required; temporary UAT records removed |
-| 2026-10-29 | Payroll Roles and Access Control | Additive local dev migration applied with idempotent Payroll access policy runner; production remains unapplied |
-| 2026-10-29 | Payroll V6 Configuration | Three schema changes documented above with idempotent TypeScript runner and check mode; production remains unapplied |
-| 2026-10-29 | Accounting expense document links | Idempotent runner and check mode added; production remains unapplied |
+| 2026-10-29 | Payroll Roles and Access Control | Additive local dev migration applied; production applied and table/FK check passed |
+| 2026-10-29 | Payroll V6 Configuration | Three schema changes applied in production; table/column/FK/backfill check passed |
+| 2026-10-29 | Payroll Reports | Report-run table created in production; table/FK check passed |
+| 2026-10-29 | Accounting expense document links | Production runner confirmed document table and expense-link schema already present; check passed |
