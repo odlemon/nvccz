@@ -29,9 +29,11 @@ async function applySignatories(out: any, body: any) {
   const id = out?.contract?.id || out?.performanceContract?.id || out?.id;
   const reviewerUserId = body?.reviewerUserId ? String(body.reviewerUserId) : null;
   const approverUserId = body?.approverUserId ? String(body.approverUserId) : null;
-  if (!id || (!reviewerUserId && !approverUserId)) return;
-  if (reviewerUserId && reviewerUserId === approverUserId) throw new Error("The reviewer and the approver must be different people.");
-  await prisma.performanceContract.update({ where: { id }, data: { ...(reviewerUserId ? { reviewerUserId } : {}), ...(approverUserId ? { approverUserId } : {}) } });
+  const suppliedMetadata = body?.metadata && typeof body.metadata === "object" && !Array.isArray(body.metadata) ? body.metadata : null;
+  if (!id || (!reviewerUserId && !approverUserId && !suppliedMetadata)) return;
+  const existing = suppliedMetadata ? await prisma.performanceContract.findUnique({ where: { id }, select: { metadata: true } }) : null;
+  const existingMetadata = existing?.metadata && typeof existing.metadata === "object" && !Array.isArray(existing.metadata) ? existing.metadata : {};
+  await prisma.performanceContract.update({ where: { id }, data: { ...(reviewerUserId ? { reviewerUserId } : {}), ...(approverUserId ? { approverUserId } : {}), ...(suppliedMetadata ? { metadata: { ...existingMetadata, ...suppliedMetadata } } : {}) } });
 }
 
 export class PerformanceContractController {
@@ -273,6 +275,8 @@ export class PerformanceContractController {
           periodLabel: req.body.periodLabel,
           periodStart: req.body.periodStart,
           periodEnd: req.body.periodEnd,
+          title: req.body.title,
+          metadata: req.body.metadata && typeof req.body.metadata === "object" ? req.body.metadata : undefined,
           rejectIfDuplicate: true
         });
       });

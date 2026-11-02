@@ -2,6 +2,7 @@
 import express from "express";
 import multer from "multer";
 import { TaskController } from "../controllers/TaskController";
+import { TaskLifecycleController } from "../controllers/TaskLifecycleController";
 import { authenticate } from "../middleware/authenticate";
 
 const router = express.Router();
@@ -553,6 +554,19 @@ router.post("/:id/attachments/base64", authenticate, TaskController.uploadTaskAt
  *         description: Unauthorized
  */
 router.get("/statistics", authenticate, TaskController.getTaskStatistics);
+router.get("/filter-options/priorities", authenticate, TaskController.getTaskPriorities);
+
+// Task checklist and dependency lifecycle is persisted in the existing task_metadata JSON.
+router.get("/:id/subtasks", authenticate, TaskLifecycleController.subtasks);
+router.post("/:id/subtasks", authenticate, TaskLifecycleController.addSubtask);
+router.put("/:id/subtasks/:subtaskId", authenticate, TaskLifecycleController.updateSubtask);
+router.delete("/:id/subtasks/:subtaskId", authenticate, TaskLifecycleController.deleteSubtask);
+router.get("/:id/dependencies", authenticate, TaskLifecycleController.dependencies);
+router.post("/:id/dependencies", authenticate, TaskLifecycleController.addDependency);
+router.delete("/:id/dependencies/:dependencyId", authenticate, TaskLifecycleController.removeDependency);
+router.put("/:id/share", authenticate, TaskLifecycleController.share);
+router.post("/:id/duplicate", authenticate, TaskLifecycleController.duplicate);
+router.post("/:id/archive", authenticate, TaskLifecycleController.archive);
 
 /**
  * @swagger

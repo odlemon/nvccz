@@ -238,6 +238,11 @@ export function computeAchievementPercent(goal: {
   const op = (goal.targetOperator || ">=").trim();
   const reverse = resolveReverseScoring(goal);
 
+  // A zero on a reverse KPI is indistinguishable from “no actual recorded yet”.
+  // Treat it as missing performance until there is a positive reported amount, matching
+  // computeGoalProgress and the contract scorecard (which must not award 100% before tracking).
+  if (reverse && current <= 0) return 0;
+
   if (target <= 0 || Number.isNaN(target)) {
     const pp =
       goal.progressPercentage != null && goal.progressPercentage !== ""

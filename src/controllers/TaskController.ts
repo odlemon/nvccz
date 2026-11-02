@@ -1,6 +1,7 @@
 // @ts-nocheck
 import { Request, Response } from "express";
 import { TaskService } from "../services/TaskService";
+import { TaskLifecycleService } from "../services/TaskLifecycleService";
 import { TaskCollaborationService } from "../services/TaskCollaborationService";
 import { parseDate } from "../utils/dateHelper";
 
@@ -88,10 +89,12 @@ export class TaskController {
         search,
         applicationId,
         fromDueDiligence,
-        category
+        category,
+        includeArchived
       } = req.query;
 
       const filters: any = {};
+      if (String(req.query.includeArchived || "").toLowerCase() === "true") filters.includeArchived = true;
       if (stage) filters.stage = stage as string;
       if (priority) filters.priority = priority as string;
       if (department) filters.department = department as string;
@@ -103,6 +106,7 @@ export class TaskController {
       if (applicationId) filters.applicationId = String(applicationId).trim();
       if (fromDueDiligence !== undefined) filters.fromDueDiligence = fromDueDiligence === 'true';
       if (category) filters.category = String(category).trim();
+      if (includeArchived === "true") filters.includeArchived = true;
 
       const tasks = await TaskService.getAllTasks(filters);
 
@@ -117,6 +121,11 @@ export class TaskController {
         message: error.message
       });
     }
+  }
+
+  static async getTaskPriorities(_req: Request, res: Response) {
+    try { return res.status(200).json({ success: true, data: await TaskLifecycleService.priorities() }); }
+    catch (error: unknown) { return res.status(400).json({ success: false, message: error instanceof Error ? error.message : "Unable to load priorities" }); }
   }
 
   // Get current user's tasks
@@ -178,6 +187,8 @@ export class TaskController {
   static async getTaskById(req: Request, res: Response) {
     try {
       const { id } = req.params;
+
+      await TaskLifecycleService.assertCanAccess(id, req.user?.id);
 
       const task = await TaskService.getTaskById(id);
 

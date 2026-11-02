@@ -105,6 +105,14 @@ export class IndividualGoalToTaskService {
         throw new Error("Individual goal must be assigned to a user");
       }
 
+      const existingTask = await prisma.task.findFirst({
+        where: { goalId: individualGoal.id, isTrashed: false },
+        select: { id: true }
+      });
+      if (existingTask) {
+        return;
+      }
+
       const createdBy = await this.resolveTaskCreatorUserId([
         taskCreatorUserId,
         individualGoal.createdById,

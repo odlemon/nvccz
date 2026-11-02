@@ -5,7 +5,6 @@ import { authenticate } from "../middleware/authenticate";
 import { methodGuard } from "../middleware/methodGuard"
 import { requireAnyPermission } from "../middleware/permissionAuth"
 import { PerformanceReviewService } from "../services/PerformanceReviewService"
-import { prisma } from "../utils/database"
 import { prisma } from "../utils/database";
 import { scoped, orgOnly, personInScope, departmentInScope } from "../services/PerformanceScope";
 
@@ -247,8 +246,12 @@ const reviewPlacement = scoped(async (req, a) => {
 });
 // feedback belongs to a review: whoever may see the review may add to it; only its author (or the organisation scope) changes it
 const feedbackOnReview = scoped(async (req, a) => {
-  const r = req.body?.reviewId ? await prisma.performanceReview.findUnique({ where: { id: String(req.body.reviewId) }, select: { revieweeId: true, reviewerId: true } }) : null;
+  const r = req.body?.reviewId ? await prisma.performanceReview.findUnique({ where: { id: String(req.body.reviewId) }, select: { id: true, revieweeId: true, reviewerId: true, stage: true } }) : null;
   if (!r) return null;
+  if (String(req.body?.feedbackProviderType || "").toUpperCase() === "PEER" && String(r.stage).toUpperCase() === "PEER_REVIEW") {
+    const peer: any[] = await prisma.$queryRawUnsafe("SELECT id FROM performance_review_nominations WHERE reviewId=? AND nomineeUserId=? AND status='APPROVED' LIMIT 1", r.id, a.id);
+    if (peer.length) return null;
+  }
   if (a.org || r.revieweeId === a.id || r.reviewerId === a.id || (await personInScope(a, r.revieweeId))) return null;
   return "This review is outside what your role can see.";
 });
@@ -1119,6 +1122,10 @@ router.post("/:id/submit-self-assessment", authenticate, selfGuard, selfRun(asyn
   if (r.revieweeId !== req.user.id) throw new Error("Only the person being reviewed submits the self-assessment.");
   return PerformanceReviewService.completeCurrentPerformanceReviewStage(req.params.id, req.user);
 }));
+router.post("/:id/peer-nominations", authenticate, selfGuard, selfRun((req) => PerformanceReviewService.nominateReviewPeers(req.params.id, req.body?.nomineeUserIds || [], req.user)));
+router.post("/peer-nominations/:nominationId/decision", authenticate, guard, selfRun((req) => PerformanceReviewService.decideReviewPeerNomination(req.params.nominationId, req.body?.decision, req.user)));
+router.post("/:id/meeting", authenticate, guard, selfRun((req) => PerformanceReviewService.recordReviewMeeting(req.params.id, req.body?.meetingAt, req.user)));
+router.post("/:id/signoff", authenticate, selfGuard, selfRun((req) => PerformanceReviewService.signOffPerformanceReview(req.params.id, req.user)));
 
 /**
  * @swagger-disabled-legacy

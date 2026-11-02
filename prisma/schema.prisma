@@ -120,6 +120,9 @@ model User {
   performanceReviewsAsReviewer          PerformanceReview[]             @relation("PerformanceReviewReviewer")
   performanceReviewCyclesCreated        PerformanceReviewCycle[]        @relation("PerformanceReviewCycleCreatedBy")
   performanceReviewFeedback             PerformanceReviewFeedback[]     @relation("PerformanceReviewFeedbackProvider")
+  performanceReviewNominationsMade       PerformanceReviewNomination[]   @relation("PerformanceReviewNominationNominator")
+  performanceReviewNominationsReceived   PerformanceReviewNomination[]   @relation("PerformanceReviewNominationNominee")
+  performanceReviewNominationsDecided    PerformanceReviewNomination[]   @relation("PerformanceReviewNominationDecider")
   reportTemplatesCreated                ReportTemplate[]                @relation("ReportTemplateCreator")
   clientPortalProfile                   Client?                         @relation("ClientPortalUser")
   lpUserRelations                       LpUserRelation[]                @relation("LpUserRelationUser")
@@ -270,6 +273,7 @@ model User {
   projectsCreated                       Project[]
   timesheets                            Timesheet[]                     @relation("TimesheetUser")
   timesheetsApproved                    Timesheet[]                     @relation("TimesheetApprover")
+  timesheetAuditEvents                  TimesheetAuditEvent[]            @relation("TimesheetAuditActor")
   payrollAccessRoleAssignment           PayrollAccessRoleAssignment?
 
   @@index([status], map: "users_status_idx")
@@ -3088,6 +3092,9 @@ model KPI {
   amberThreshold        Decimal?          @map("amber_threshold") @db.Decimal(9, 4)
   redThreshold          Decimal?          @map("red_threshold") @db.Decimal(9, 4)
   evidenceRule          String?           @map("evidence_rule") @db.VarChar(255)
+  /// Governed KPI definition fields that do not have dedicated columns yet (formula, scope,
+  /// aggregation, precision, data steward, benchmark, tags, source field, and review settings).
+  performanceMetadata   Json?             @map("performance_metadata")
   approvalStatus        String            @default("approved") @map("approval_status") @db.VarChar(24)
   approvedById          String?           @map("approved_by_id")
   approvedAt            DateTime?         @map("approved_at")
@@ -4607,6 +4614,9 @@ model PerformanceReview {
   lockedAt             DateTime?
   finalizedAt          DateTime?
   finalizedById        String?
+  reviewMeetingAt      DateTime?
+  employeeSignedOffAt  DateTime?
+  managerSignedOffAt   DateTime?
   createdAt            DateTime                    @default(now())
   updatedAt            DateTime                    @updatedAt
   cycleId              String?
@@ -4615,6 +4625,7 @@ model PerformanceReview {
   reviewer             User                        @relation("PerformanceReviewReviewer", fields: [reviewerId], references: [id])
   stakeholder          Stakeholder?                @relation(fields: [stakeholderId], references: [id])
   reviewFeedback       PerformanceReviewFeedback[]
+  peerNominations      PerformanceReviewNomination[]
 
   @@map("performance_reviews")
 }
@@ -4687,6 +4698,26 @@ model PerformanceReviewFeedback {
   feedbackProvider     User              @relation("PerformanceReviewFeedbackProvider", fields: [feedbackProviderId], references: [id])
 
   @@map("performance_review_feedback")
+}
+
+model PerformanceReviewNomination {
+  id                 String            @id @default(cuid())
+  reviewId           String
+  nominatedById      String
+  nomineeUserId      String
+  status             String            @default("PENDING_APPROVAL")
+  decisionById       String?
+  decisionAt         DateTime?
+  createdAt          DateTime          @default(now())
+  updatedAt          DateTime          @updatedAt
+  review             PerformanceReview @relation(fields: [reviewId], references: [id], onDelete: Cascade)
+  nominator          User              @relation("PerformanceReviewNominationNominator", fields: [nominatedById], references: [id], onDelete: Cascade)
+  nominee            User              @relation("PerformanceReviewNominationNominee", fields: [nomineeUserId], references: [id], onDelete: Cascade)
+  decisionMaker      User?             @relation("PerformanceReviewNominationDecider", fields: [decisionById], references: [id], onDelete: SetNull)
+
+  @@unique([reviewId, nomineeUserId])
+  @@index([nomineeUserId, status])
+  @@map("performance_review_nominations")
 }
 
 model ReportTemplate {
@@ -12917,6 +12948,7 @@ model Timesheet {
   user       User             @relation("TimesheetUser", fields: [userId], references: [id], onDelete: Cascade)
   approvedBy User?            @relation("TimesheetApprover", fields: [approvedById], references: [id], onDelete: SetNull)
   entries    TimesheetEntry[]
+  auditEvents TimesheetAuditEvent[]
 
   @@unique([userId, weekEnding])
   @@map("timesheets")
@@ -12933,12 +12965,32 @@ model TimesheetEntry {
   billable    Boolean  @default(false)
   notes       String?  @db.VarChar(500)
   taskId      String?  @map("task_id")
+  entrySource String   @default("MANUAL") @map("entry_source") @db.VarChar(16)
   createdAt   DateTime @default(now()) @map("created_at")
 
   timesheet Timesheet @relation(fields: [timesheetId], references: [id], onDelete: Cascade)
   project   Project   @relation(fields: [projectId], references: [id])
 
   @@map("timesheet_entries")
+}
+
+/// Append-only history for timesheet edits, submission, approval, returns and messages.
+model TimesheetAuditEvent {
+  id          String   @id @default(cuid()) @db.VarChar(191)
+  timesheetId String   @map("timesheet_id") @db.VarChar(191)
+  actorId     String?  @map("actor_id") @db.VarChar(191)
+  actorName   String   @map("actor_name") @db.VarChar(191)
+  action      String   @db.VarChar(32)
+  description String   @db.VarChar(500)
+  details     Json?
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  timesheet Timesheet @relation(fields: [timesheetId], references: [id], onDelete: Cascade)
+  actor     User?     @relation("TimesheetAuditActor", fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([timesheetId, createdAt], map: "timesheet_audit_events_sheet_created_idx")
+  @@index([actorId, createdAt], map: "timesheet_audit_events_actor_created_idx")
+  @@map("timesheet_audit_events")
 }
 
 /// Performance module corrective-action register (ID / Action / Trigger / Owner / Severity / Progress / Target).

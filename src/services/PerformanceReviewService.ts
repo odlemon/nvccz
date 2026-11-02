@@ -79,7 +79,8 @@ const PERFORMANCE_REVIEW_REVIEWEE_SELECT = {
   firstName: true,
   lastName: true,
   email: true,
-  userDepartment: true
+  userDepartment: true,
+  employee: { select: { lineManagerUserId: true } }
 } as const;
 
 export interface CreatePerformanceReviewRequest {
@@ -94,6 +95,7 @@ export interface CreatePerformanceReviewRequest {
   reviewStartDate?: string;
   reviewEndDate?: string;
   dueDate?: string;
+  cycleId?: string;
   criteria?: any[];
   scores?: any[];
   strengths?: string;
@@ -161,6 +163,112 @@ export interface UpdatePerformanceReviewFeedbackRequest {
 }
 
 export class PerformanceReviewService {
+  private static async getReviewWorkflowSnapshot(reviewId: string) {
+    const rows: any[] = await prisma.$queryRawUnsafe(
+      "SELECT `reviewMeetingAt`, `employeeSignedOffAt`, `managerSignedOffAt` FROM `performance_reviews` WHERE `id` = ? LIMIT 1",
+      reviewId
+    );
+    const nominations: any[] = await prisma.$queryRawUnsafe(
+      "SELECT n.`id`, n.`nomineeUserId`, n.`status`, n.`decisionById`, n.`decisionAt`, n.`createdAt`, u.`firstName`, u.`lastName`, u.`email` FROM `performance_review_nominations` n JOIN `users` u ON u.`id`=n.`nomineeUserId` WHERE n.`reviewId`=? ORDER BY n.`createdAt` ASC",
+      reviewId
+    );
+    const row = rows[0] || {};
+    return {
+      reviewMeetingAt: row.reviewMeetingAt ?? null,
+      employeeSignedOffAt: row.employeeSignedOffAt ?? null,
+      managerSignedOffAt: row.managerSignedOffAt ?? null,
+      peerNominations: nominations.map((n) => ({
+        id: n.id, nomineeUserId: n.nomineeUserId,
+        nominee: { id: n.nomineeUserId, name: `${n.firstName || ""} ${n.lastName || ""}`.trim(), email: n.email },
+        status: n.status, decisionById: n.decisionById, decisionAt: n.decisionAt, createdAt: n.createdAt,
+      })),
+    };
+  }
+
+  private static async withReviewWorkflow<T extends any>(review: T): Promise<T> {
+    if (!review) return review;
+    return Object.assign(review, await this.getReviewWorkflowSnapshot(String((review as any).id)));
+  }
+
+  private static async isApprovedPeer(reviewId: string, userId: string): Promise<boolean> {
+    const rows: any[] = await prisma.$queryRawUnsafe(
+      "SELECT `id` FROM `performance_review_nominations` WHERE `reviewId`=? AND `nomineeUserId`=? AND `status`='APPROVED' LIMIT 1",
+      reviewId, userId
+    );
+    return rows.length > 0;
+  }
+
+  static async nominateReviewPeers(reviewId: string, nomineeUserIds: string[], actor: { id: string }) {
+    const review = await prisma.performanceReview.findUnique({ where: { id: reviewId } });
+    if (!review) throw new Error("Performance review not found.");
+    if (review.revieweeId !== actor.id) throw new Error("Only the employee under review may nominate peers.");
+    if (review.isLocked || !["SELF_REVIEW", "SELF_ASSESSMENT"].includes(String(review.stage).toUpperCase())) throw new Error("Peer nominations are closed for this review.");
+    const ids = [...new Set((nomineeUserIds || []).map((id) => String(id).trim()).filter(Boolean))];
+    if (ids.length < 3 || ids.length > 5) throw new Error("Nominate between 3 and 5 peers.");
+    if (ids.includes(review.revieweeId)) throw new Error("You cannot nominate yourself as a peer reviewer.");
+    const found = await prisma.user.findMany({ where: { id: { in: ids } }, select: { id: true } });
+    if (found.length !== ids.length) throw new Error("One or more selected peer accounts no longer exist.");
+    const current: any[] = await prisma.$queryRawUnsafe("SELECT `nomineeUserId` FROM `performance_review_nominations` WHERE `reviewId`=?", reviewId);
+    if (current.length) throw new Error("Peer nominations have already been submitted for this review.");
+    for (const nomineeId of ids) {
+      const id = require("node:crypto").randomUUID().replace(/-/g, "");
+      await prisma.$executeRawUnsafe("INSERT INTO `performance_review_nominations` (`id`,`reviewId`,`nominatedById`,`nomineeUserId`,`status`,`createdAt`,`updatedAt`) VALUES (?,?,?,?, 'PENDING_APPROVAL', NOW(3), NOW(3))", id, reviewId, actor.id, nomineeId);
+    }
+    await prisma.notification.create({ data: { userId: review.reviewerId, title: "Peer nominations need review", message: "An employee submitted peer reviewer nominations for approval.", type: "PERFORMANCE_REVIEW", relatedEntity: "PerformanceReview", relatedEntityId: reviewId, data: { reviewId } } });
+    return this.getReviewWorkflowSnapshot(reviewId);
+  }
+
+  static async decideReviewPeerNomination(nominationId: string, decision: "APPROVED" | "REJECTED", actor: { id: string }) {
+    const rows: any[] = await prisma.$queryRawUnsafe(
+      "SELECT n.`id`, n.`reviewId`, n.`nomineeUserId`, n.`status`, r.`revieweeId`, r.`reviewerId`, r.`stage`, r.`isLocked` FROM `performance_review_nominations` n JOIN `performance_reviews` r ON r.`id`=n.`reviewId` WHERE n.`id`=? LIMIT 1",
+      nominationId
+    );
+    const n = rows[0];
+    if (!n) throw new Error("Peer nomination not found.");
+    if (n.isLocked || String(n.stage).toUpperCase() !== "PEER_REVIEW") throw new Error("Peer nominations can only be decided during the peer review stage.");
+    const actorUser = await this.loadActorForRules(actor);
+    const lineManager = await prisma.employee.findFirst({ where: { userId: n.revieweeId }, select: { lineManagerUserId: true } });
+    const isManager = actor.id === n.reviewerId || actor.id === lineManager?.lineManagerUserId;
+    if (!isManager && !canBypassPerformanceDepartmentGate(actorUser)) throw new Error("Only the assigned manager or HR leadership may approve peer nominations.");
+    if (n.status !== "PENDING_APPROVAL") throw new Error("This peer nomination has already been decided.");
+    await prisma.$executeRawUnsafe("UPDATE `performance_review_nominations` SET `status`=?, `decisionById`=?, `decisionAt`=NOW(3), `updatedAt`=NOW(3) WHERE `id`=? AND `status`='PENDING_APPROVAL'", decision, actor.id, nominationId);
+    await prisma.notification.create({ data: { userId: n.nomineeUserId, title: decision === "APPROVED" ? "Peer review assigned" : "Peer nomination declined", message: decision === "APPROVED" ? "You have been approved to provide feedback on a performance review." : "Your peer review nomination was not approved.", type: "PERFORMANCE_REVIEW", relatedEntity: "PerformanceReview", relatedEntityId: n.reviewId, data: { reviewId: n.reviewId } } });
+    await prisma.notification.create({ data: { userId: n.revieweeId, title: decision === "APPROVED" ? "Peer reviewer approved" : "Choose another peer reviewer", message: decision === "APPROVED" ? "A nominated peer reviewer was approved." : "A nominated peer reviewer was declined. Contact your manager about the next step.", type: "PERFORMANCE_REVIEW", relatedEntity: "PerformanceReview", relatedEntityId: n.reviewId, data: { reviewId: n.reviewId } } });
+    return this.getReviewWorkflowSnapshot(n.reviewId);
+  }
+
+  static async recordReviewMeeting(reviewId: string, meetingAt: string, actor: { id: string }) {
+    const review: any = await this.getReviewWithAccessContext(reviewId);
+    if (!review) throw new Error("Performance review not found.");
+    await this.assertPerformanceReviewAccess(review, actor);
+    if (review.isLocked || String(review.stage).toUpperCase() !== "FINAL_REVIEW") throw new Error("Record the review meeting after the manager review is complete and before finalization.");
+    const actorUser = await this.loadActorForRules(actor);
+    const lineManagerId = review.reviewee?.employee?.lineManagerUserId;
+    if (!canBypassPerformanceDepartmentGate(actorUser) && actor.id !== review.reviewerId && actor.id !== lineManagerId) throw new Error("Only the assigned manager or HR leadership may record the review meeting.");
+    const date = new Date(meetingAt);
+    if (!meetingAt || Number.isNaN(date.getTime())) throw new Error("Choose a valid review meeting date and time.");
+    await prisma.$executeRawUnsafe("UPDATE `performance_reviews` SET `reviewMeetingAt`=?, `updatedAt`=NOW(3) WHERE `id`=?", date, reviewId);
+    return this.withReviewWorkflow(await prisma.performanceReview.findUnique({ where: { id: reviewId } }));
+  }
+
+  static async signOffPerformanceReview(reviewId: string, actor: { id: string }) {
+    const review: any = await this.getReviewWithAccessContext(reviewId);
+    if (!review) throw new Error("Performance review not found.");
+    await this.assertPerformanceReviewAccess(review, actor);
+    if (review.isLocked || String(review.stage).toUpperCase() !== "FINAL_REVIEW") throw new Error("Sign-off is available after the review meeting and before finalization.");
+    const workflow = await this.getReviewWorkflowSnapshot(reviewId);
+    if (!workflow.reviewMeetingAt) throw new Error("Record the review meeting before either sign-off.");
+    const actorUser = await this.loadActorForRules(actor);
+    const lineManagerId = review.reviewee?.employee?.lineManagerUserId;
+    const isEmployee = actor.id === review.revieweeId;
+    const isManager = actor.id === review.reviewerId || actor.id === lineManagerId;
+    if (!isEmployee && !isManager) throw new Error("Only the employee or assigned line manager may sign off this review.");
+    const column = isEmployee ? "employeeSignedOffAt" : "managerSignedOffAt";
+    const columnSql = isEmployee ? "employeeSignedOffAt" : "managerSignedOffAt";
+    await prisma.$executeRawUnsafe(`UPDATE performance_reviews SET ${columnSql}=COALESCE(${columnSql},NOW(3)), updatedAt=NOW(3) WHERE id=?`, reviewId);
+    return this.withReviewWorkflow(await prisma.performanceReview.findUnique({ where: { id: reviewId } }));
+  }
+
   // ===== PERFORMANCE REVIEW CRUD OPERATIONS =====
 
   private static async getReviewWithAccessContext(reviewId: string) {
@@ -211,6 +319,8 @@ export class PerformanceReviewService {
       return;
     }
 
+    if (await this.isApprovedPeer(review.id, actor.id)) return;
+
     const isDirectManager = review.reviewee?.employee?.lineManagerUserId === actor.id;
 
     if (isDirectManager) {
@@ -257,8 +367,22 @@ export class PerformanceReviewService {
       if (!has(review.selfFeedback)) throw new Error("The self-assessment is empty. The reviewee must write it before it goes to the manager.");
     } else if (stage === "MANAGER_REVIEW") {
       if (actor.id === review.revieweeId && !bypass) throw new Error("You cannot complete the manager review of your own performance review.");
+      const lineManagerId = review.reviewee?.employee?.lineManagerUserId;
+      if (!bypass && actor.id !== review.reviewerId && actor.id !== lineManagerId) throw new Error("Only the assigned reviewer, line manager or HR leadership may complete the manager review.");
       if (!has(review.managerFeedback)) throw new Error("Write the manager feedback before completing the manager review.");
+      if (String(review.managerFeedback).trim().length < 50) throw new Error("Manager feedback must contain at least 50 characters before submission.");
       if (!rated) throw new Error("Give the review a rating before completing the manager review.");
+      const rating = Number(review.ratingValue ?? review.overallScore);
+      if (!Number.isInteger(rating) || rating < 1 || rating > 5) throw new Error("Review ratings must be whole numbers from 1 to 5.");
+    } else if (stage === "PEER_REVIEW") {
+      const lineManager = await prisma.employee.findFirst({ where: { userId: review.revieweeId }, select: { lineManagerUserId: true } });
+      if (!bypass && actor.id !== review.reviewerId && actor.id !== lineManager?.lineManagerUserId) throw new Error("Only the assigned manager or HR leadership may move a peer review forward.");
+      const nominations: any[] = await prisma.$queryRawUnsafe("SELECT `nomineeUserId`,`status` FROM `performance_review_nominations` WHERE `reviewId`=?", review.id);
+      const approved = nominations.filter((n) => n.status === "APPROVED");
+      if (approved.length < 3 || approved.length > 5 || nominations.some((n) => n.status === "PENDING_APPROVAL")) throw new Error("Approve 3 to 5 peer nominations and decide every nomination before moving to HR moderation.");
+      const providerIds = approved.map((n) => n.nomineeUserId);
+      const submitted = providerIds.length ? await prisma.performanceReviewFeedback.findMany({ where: { reviewId: review.id, feedbackProviderId: { in: providerIds }, feedbackProviderType: "PEER", status: "SUBMITTED" }, select: { feedbackProviderId: true } }) : [];
+      if (new Set(submitted.map((x: any) => x.feedbackProviderId)).size !== approved.length) throw new Error("Wait for every approved peer to submit feedback before moving the review forward.");
     }
   }
 
@@ -271,6 +395,9 @@ export class PerformanceReviewService {
     if (!has(review.selfFeedback)) throw new Error("The review has no self-assessment. It cannot be finalized without one.");
     if (!has(review.managerFeedback)) throw new Error("The review has no manager feedback. It cannot be finalized without it.");
     if (review.ratingValue == null && review.overallScore == null) throw new Error("The review has no rating. It cannot be finalized without one.");
+    const workflow = await this.getReviewWorkflowSnapshot(String(review.id));
+    if (!workflow.reviewMeetingAt) throw new Error("Record the review meeting before finalizing.");
+    if (!workflow.employeeSignedOffAt || !workflow.managerSignedOffAt) throw new Error("Both the employee and manager must sign off before finalizing.");
   }
 
   /** The reviewee writes their own self-assessment while the review sits at the self-review stage. */
@@ -283,7 +410,11 @@ export class PerformanceReviewService {
     if (stage !== "SELF_REVIEW" && stage !== "SELF_ASSESSMENT") throw new Error("The self-assessment is closed. The review has moved on to the manager.");
     const data: any = {};
     for (const k of ["selfFeedback", "achievements", "strengths", "areasForImprovement", "developmentPlan"]) {
-      if (body && body[k] !== undefined) data[k] = String(body[k] ?? "").trim() || null;
+      if (body && body[k] !== undefined) {
+        const value = String(body[k] ?? "").trim();
+        if (value && value.length < 50) throw new Error(`${k} must contain at least 50 characters when provided.`);
+        data[k] = value || null;
+      }
     }
     if (!Object.keys(data).length) throw new Error("Nothing to save.");
     return prisma.performanceReview.update({ where: { id }, data });
@@ -369,6 +500,13 @@ export class PerformanceReviewService {
         }
       }
 
+      if (request.cycleId) {
+        const cycle = await prisma.performanceReviewCycle.findUnique({ where: { id: request.cycleId } });
+        if (!cycle || !cycle.isActive) throw new Error("Choose an active review cycle.");
+        const availableTypes = Array.isArray(cycle.availableReviewTypes) ? cycle.availableReviewTypes.map((v: any) => String(v).toLowerCase()) : [];
+        if (availableTypes.length && !availableTypes.some((v: string) => v.includes(String(request.reviewType).toLowerCase()))) throw new Error("This review type is not enabled for the selected cycle.");
+      }
+
       const performanceReview = await prisma.performanceReview.create({
         data: {
           reviewType: request.reviewType,
@@ -381,6 +519,7 @@ export class PerformanceReviewService {
           reviewStartDate: request.reviewStartDate ? new Date(request.reviewStartDate) : null,
           reviewEndDate: request.reviewEndDate ? new Date(request.reviewEndDate) : null,
           dueDate: request.dueDate ? new Date(request.dueDate) : null,
+          cycleId: request.cycleId || null,
           criteria: request.criteria || [],
           scores: request.scores ?? [],
           strengths: request.strengths,
@@ -482,11 +621,13 @@ export class PerformanceReviewService {
           include: { role: true, department: true, employee: true }
         });
         if (gateUser && !canBypassPerformanceDepartmentGate(gateUser)) {
+          const nominated: any[] = await prisma.$queryRawUnsafe("SELECT `reviewId` FROM `performance_review_nominations` WHERE `nomineeUserId`=? AND `status`='APPROVED'", actor.id);
           const accessClause = {
             OR: [
               { revieweeId: actor.id },
               { reviewerId: actor.id },
-              { reviewee: { employee: { lineManagerUserId: actor.id } } }
+              { reviewee: { employee: { lineManagerUserId: actor.id } } },
+              ...(nominated.length ? [{ id: { in: nominated.map((n) => String(n.reviewId)) } }] : [])
             ]
           };
           const previous = { ...where };
@@ -540,7 +681,7 @@ export class PerformanceReviewService {
       ]);
 
       return {
-        reviews,
+        reviews: await Promise.all(reviews.map((review) => this.withReviewWorkflow(review))),
         pagination: {
           page,
           limit,
@@ -598,7 +739,7 @@ export class PerformanceReviewService {
         throw new Error(`Performance review with ID ${id} not found`);
       }
 
-      return review;
+      return this.withReviewWorkflow(review);
     } catch (error) {
       throw new Error(`Failed to get performance review: ${error.message}`);
     }
@@ -631,10 +772,20 @@ export class PerformanceReviewService {
         const sent = (k: string) => (request as any)[k] !== undefined;
         const selfStage = ["SELF_REVIEW", "SELF_ASSESSMENT"].includes(String(existingReview.stage || "").toUpperCase());
         if (sent("stage") || sent("status")) throw new Error("A review's stage and status change only through the workflow (submit the self-assessment, complete the manager review, finalize).");
-        if (["selfFeedback", "achievements", "strengths", "areasForImprovement"].some(sent) && !bypass) throw new Error("The self-assessment is written by the person being reviewed, from their own review.");
-        if (["managerFeedback", "ratingValue", "overallScore", "rating"].some(sent)) {
+        if (["selfFeedback", "achievements", "areasForImprovement"].some(sent)) throw new Error("The self-assessment is written through the reviewee-only self-assessment workflow.");
+        if (["managerFeedback", "ratingValue", "overallScore", "rating", "strengths", "developmentPlan"].some(sent)) {
           if (editor.id === existingReview.revieweeId && !bypass) throw new Error("You cannot write the manager feedback or rating on your own review.");
           if (selfStage) throw new Error("The manager review has not started. The self-assessment is still open.");
+          const detailed = await prisma.performanceReview.findUnique({ where: { id }, include: { reviewee: { include: { employee: true } } } });
+          const lineManagerId = detailed?.reviewee?.employee?.lineManagerUserId;
+          if (!bypass && editor.id !== existingReview.reviewerId && editor.id !== lineManagerId) throw new Error("Only the assigned reviewer, line manager or HR leadership may write manager feedback and ratings.");
+          if (!bypass && String(existingReview.stage || "").toUpperCase() !== "MANAGER_REVIEW") throw new Error("Manager feedback and ratings may only be changed during the manager review stage.");
+          if (sent("managerFeedback") && String(request.managerFeedback ?? "").trim() && String(request.managerFeedback).trim().length < 50) throw new Error("Manager feedback must contain at least 50 characters.");
+          const ratingValue = request.ratingValue ?? request.overallScore;
+          if (ratingValue !== undefined && ratingValue !== null) {
+            const numericRating = Number(ratingValue);
+            if (!Number.isInteger(numericRating) || numericRating < 1 || numericRating > 5) throw new Error("Review ratings must be whole numbers from 1 to 5.");
+          }
         }
       }
 
@@ -873,11 +1024,23 @@ export class PerformanceReviewService {
         throw new Error(`User with ID ${request.feedbackProviderId} not found`);
       }
 
+      if (String(request.content || "").trim().length < 50) throw new Error("Review feedback must contain at least 50 characters.");
+      if (request.rating != null && (!Number.isInteger(Number(request.rating)) || Number(request.rating) < 1 || Number(request.rating) > 5)) throw new Error("Review ratings must be whole numbers from 1 to 5.");
+
       if (String(request.feedbackProviderType || "").toUpperCase() === "MANAGER") {
+        if (request.feedbackProviderId !== review.reviewerId) throw new Error("Only the assigned reviewer may submit manager feedback.");
+        if (String(review.stage).toUpperCase() !== "MANAGER_REVIEW") throw new Error("Manager feedback is only available during the manager review stage.");
         const r = validateManagerScaleInteger(request.rating);
         if (!r.valid) {
           throw new Error(r.message);
         }
+      }
+      if (String(request.feedbackProviderType || "").toUpperCase() === "SELF") {
+        if (request.feedbackProviderId !== review.revieweeId) throw new Error("Only the person being reviewed may submit self feedback.");
+        if (!["SELF_REVIEW", "SELF_ASSESSMENT"].includes(String(review.stage).toUpperCase())) throw new Error("Self feedback is only available during the self-review stage.");
+      }
+      if (String(request.feedbackProviderType || "").toUpperCase() === "PEER") {
+        if (String(review.stage).toUpperCase() !== "PEER_REVIEW" || !(await this.isApprovedPeer(review.id, request.feedbackProviderId))) throw new Error("Only an approved peer may submit feedback during the peer review stage.");
       }
 
       const feedback = await prisma.performanceReviewFeedback.create({

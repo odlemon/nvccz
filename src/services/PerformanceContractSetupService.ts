@@ -166,6 +166,8 @@ export async function createEmployeePerformanceContractInTransaction(
     periodLabel?: string;
     periodStart?: string | Date;
     periodEnd?: string | Date;
+    title?: string;
+    metadata?: Record<string, unknown>;
     /** Default false — backfill skips without error. Set true for REST duplicate = 409. */
     rejectIfDuplicate?: boolean;
   }
@@ -211,7 +213,7 @@ export async function createEmployeePerformanceContractInTransaction(
   const contract = await db.performanceContract.create({
     data: {
       contractType: "EMPLOYEE",
-      title: `Individual performance contract — ${name} (${periodLabel})`,
+      title: params.title?.trim() || `Individual performance contract — ${name} (${periodLabel})`,
       status: "ACTIVE",
       periodLabel,
       periodStart,
@@ -219,7 +221,7 @@ export async function createEmployeePerformanceContractInTransaction(
       subjectUserId: params.subjectUserId,
       departmentName: params.departmentName,
       createdById: params.createdById,
-      metadata: { source: "manager_or_hr_period_setup" }
+      metadata: { source: "manager_or_hr_period_setup", ...(params.metadata || {}) }
     }
   });
   return { contract, created: true };

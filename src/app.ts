@@ -287,6 +287,8 @@ app.use(cors({
       // Vendor (supplier) and events portals, the standalone builds run by scripts/run-portal-dev.mjs
       "http://localhost:3140",
       "http://localhost:3150",
+      // Dedicated Performance worktree UI.
+      "http://localhost:3162",
       "http://127.0.0.1:3000",
       "http://127.0.0.1:3001",
       "http://127.0.0.1:3002",
@@ -297,6 +299,7 @@ app.use(cors({
       "http://127.0.0.1:3130",
       "http://127.0.0.1:3140",
       "http://127.0.0.1:3150",
+      "http://127.0.0.1:3162",
       "http://k8cgsgsckswkkkgo0k4sko84.31.220.82.129.sslip.io",
       "http://yoogo0gw888okwwsgk0s88og.31.220.82.129.sslip.io",
       "http://rk0kkk0wok0c4c8s48wc04k0.31.220.82.129.sslip.io",

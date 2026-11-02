@@ -5,6 +5,7 @@ import { attachChartOfAccountsNaturalBalanceMiddleware } from './chartOfAccounts
 import { attachAuditImmutabilityMiddleware } from './auditImmutability';
 import { attachStatusGuardMiddleware } from './statusGuard';
 import { attachReconciledPeriodGuard } from './reconciledPeriodGuard';
+import { withLegacyPrismaMiddleware } from './prismaLegacyMiddleware';
 
 // Prevent hot reloading from creating new instances in development
 const globalForPrisma = globalThis as unknown as { prisma: PrismaClient };
@@ -29,24 +30,25 @@ function createPrismaClient(): PrismaClient {
     },
     log: ['error', 'warn'] // Enable logging for debugging
   });
-  // A connection the database refused to open (P1001 "Can't reach database server": seen under bursts of new
-  // connections on a local MySQL) means the query never ran, so it is tried again once, briefly later. First, so it
-  // wraps every other middleware.
-  client.$use(async (params, next) => {
-    try {
-      return await next(params);
-    } catch (e: any) {
-      if (e?.code !== 'P1001' && !/Can't reach database server/.test(String(e?.message || ''))) throw e;
-      await new Promise((r) => setTimeout(r, 400));
-      return next(params);
-    }
+  return withLegacyPrismaMiddleware(client, (middlewareClient) => {
+    // A connection the database refused to open (P1001 "Can't reach database server": seen under bursts of new
+    // connections on a local MySQL) means the query never ran, so it is tried again once, briefly later. First, so it
+    // wraps every other middleware.
+    middlewareClient.$use(async (params, next) => {
+      try {
+        return await next(params);
+      } catch (e: any) {
+        if (e?.code !== 'P1001' && !/Can't reach database server/.test(String(e?.message || ''))) throw e;
+        await new Promise((r) => setTimeout(r, 400));
+        return next(params);
+      }
+    });
+    attachChartOfAccountsNaturalBalanceMiddleware(middlewareClient);
+    attachAccountingSnapshotMiddleware(middlewareClient);
+    attachAuditImmutabilityMiddleware(middlewareClient);
+    attachStatusGuardMiddleware(middlewareClient);
+    attachReconciledPeriodGuard(middlewareClient);
   });
-  attachChartOfAccountsNaturalBalanceMiddleware(client);
-  attachAccountingSnapshotMiddleware(client);
-  attachAuditImmutabilityMiddleware(client);
-  attachStatusGuardMiddleware(client);
-  attachReconciledPeriodGuard(client);
-  return client;
 }
 
 export const prisma = globalForPrisma.prisma || createPrismaClient();
