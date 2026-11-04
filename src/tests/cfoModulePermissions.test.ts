@@ -38,6 +38,70 @@ describe("cfoModulePermissions", () => {
     expect(userHasEffectivePermission(regularUser, "manage_accounting")).toBe(false);
   });
 
+  test("Payroll administration is limited to designated roles and platform admins", () => {
+    const payrollManager = {
+      roleCode: "PAYROLL_MGR",
+      role: {
+        name: "Payroll Manager",
+        permissions: [
+          { name: "payroll.runs.manage", value: true },
+          { name: "payroll.runs.approve", value: true },
+        ],
+      },
+    };
+    const hrManager = {
+      roleCode: "HR_MGR",
+      role: {
+        name: "HR Manager",
+        permissions: [
+          { name: "payroll.reports.view", value: true },
+          { name: "payroll.runs.manage", value: true },
+        ],
+      },
+    };
+    const financeManager = {
+      roleCode: "FIN_MGR",
+      role: {
+        name: "Finance Manager",
+        permissions: [{ name: "payroll.runs.approve", value: true }],
+      },
+    };
+    const employee = {
+      roleCode: "OPS_MEM",
+      role: {
+        name: "Operations Member",
+        permissions: [{ name: "payroll.employees.view", value: true }],
+      },
+    };
+
+    expect(userHasEffectivePermission(payrollManager, "payroll.runs.manage")).toBe(true);
+    expect(userHasEffectivePermission(payrollManager, "payroll.runs.approve")).toBe(false);
+    expect(userHasEffectivePermission(payrollManager, "payroll.runs.release")).toBe(false);
+    expect(userHasEffectivePermission(payrollManager, "payroll.components.manage")).toBe(true);
+    expect(userHasEffectivePermission(payrollManager, "payroll.employees.manage")).toBe(false);
+    expect(userHasEffectivePermission(hrManager, "payroll.reports.view")).toBe(true);
+    expect(userHasEffectivePermission(hrManager, "payroll.reports.manage")).toBe(true);
+    expect(userHasEffectivePermission(hrManager, "payroll.employees.manage")).toBe(false);
+    expect(userHasEffectivePermission(hrManager, "payroll.runs.view")).toBe(false);
+    const payrollAdmin = {
+      roleCode: "PAYROLL_ADMIN",
+      role: {
+        name: "Payroll Administrator",
+        permissions: [
+          { name: "payroll.employees.manage", value: true },
+          { name: "payroll.runs.release", value: true },
+          { name: "payroll.runs.approve", value: true },
+        ],
+      },
+    };
+    expect(userHasEffectivePermission(payrollAdmin, "payroll.employees.manage")).toBe(true);
+    expect(userHasEffectivePermission(payrollAdmin, "payroll.runs.release")).toBe(true);
+    expect(userHasEffectivePermission(payrollAdmin, "payroll.runs.approve")).toBe(false);
+    expect(userHasEffectivePermission(financeManager, "payroll.runs.approve")).toBe(false);
+    expect(userHasEffectivePermission(employee, "payroll.employees.view")).toBe(false);
+    expect(userHasEffectivePermission({ roleCode: "SUPER_ADMIN", role: { name: "Super Admin" } }, "payroll.settings.manage")).toBe(true);
+  });
+
   test("isModulePrivilegedUser includes CFO but not regular finance user", () => {
     expect(isModulePrivilegedUser(cfoUser)).toBe(true);
     expect(isModulePrivilegedUser({ roleCode: "ADMIN", role: { name: "Admin" } })).toBe(true);

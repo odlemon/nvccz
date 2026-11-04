@@ -1,6 +1,7 @@
 // @ts-nocheck
 import { hasAnySignal, isAdminViewer } from "../services/performanceScorecardSupport";
 import { procurementScopeAllows } from "./userMasterAccess";
+import { PAYROLL_ROLE_GRANTS } from "./payrollPermissions";
 
 export type PermissionEntry = { name: string; value: boolean };
 
@@ -49,14 +50,31 @@ export function roleHasPermissionInJson(
   return perms.some((p: any) => p?.name === permissionName && p?.value === true);
 }
 
+/** Payroll Administrator is a business role, not a platform administrator. */
+function isPayrollPlatformAdministrator(user: any): boolean {
+  const code = String(user?.roleCode || user?.role?.code || "").trim().toUpperCase();
+  if (["ADMIN", "SYSADMIN", "SUPER_ADMIN"].includes(code)) return true;
+  const name = String(user?.role?.name || "").trim().toLowerCase();
+  return [
+    "admin",
+    "administrator",
+    "system administrator",
+    "super admin",
+    "super administrator",
+  ].includes(name);
+}
+
 export function userHasEffectivePermission(user: any, permissionName: string): boolean {
   // User Master: a person's procurement function / access profile can only narrow what their role grants.
   if (!procurementScopeAllows(user, permissionName)) return false;
   // Platform administrators are intentionally not required to carry every
   // module-specific permission row. Treat the explicit admin/super-admin
   // identity as an effective grant so accounting navigation and its guarded
-  // read endpoints stay consistent with the administrator role.
-  if (isAdminViewer(user)) return true;
+  // read endpoints stay consistent with the administrator role. The generic
+  // helper uses substring matching, which would also classify "Payroll
+  // Administrator" as a platform admin; Payroll needs exact role identity.
+  const isPayrollPermission = permissionName.startsWith("payroll.");
+  if (isPayrollPermission ? isPayrollPlatformAdministrator(user) : isAdminViewer(user)) return true;
   // Payroll policies are module-scoped overlays. When a user has an assigned
   // Payroll role, its active grants are authoritative for payroll.* only; their
   // platform Role remains untouched and continues governing other modules.
@@ -65,6 +83,29 @@ export function userHasEffectivePermission(user: any, permissionName: string): b
     if (!assigned || assigned.status !== "enabled" || !assigned.activeVersion) return false;
     const grants = assigned.activeVersion.permissions;
     return Boolean(grants && typeof grants === "object" && grants[permissionName] === true);
+  }
+  // Payroll administration is limited to the three designated business roles.
+  // Other staff, including Finance managers and executives, retain employee
+  // self-service through the separately authenticated and self-scoped My Pay API.
+  // Explicit platform administrators were granted above.
+  if (permissionName.startsWith("payroll.")) {
+    const roleName = String(user?.role?.name || "").trim().toLowerCase();
+    const roleCode = String(user?.roleCode || user?.role?.code || "").trim().toUpperCase();
+    const roleNameByCode: Record<string, string> = {
+      PAYROLL_ADMIN: "Payroll Administrator",
+      PAYROLL_MGR: "Payroll Manager",
+      HR_MGR: "HR Manager",
+    };
+    const configuredRoleName = Object.keys(PAYROLL_ROLE_GRANTS).find(
+      (name) => name.toLowerCase() === roleName,
+    ) || roleNameByCode[roleCode];
+    const allowedGrants = configuredRoleName
+      ? PAYROLL_ROLE_GRANTS[configuredRoleName]
+      : undefined;
+    // Treat the code policy as an upper bound as well as the stored grant. This
+    // keeps stale or overbroad Role.permissions entries from adding Payroll
+    // capabilities beyond the approved Payroll/HR persona responsibilities.
+    if (!allowedGrants?.includes(permissionName)) return false;
   }
   if (roleHasPermissionInJson(user, permissionName)) return true;
   if (isCfoUser(user) && CFO_PERMISSION_NAMES.has(permissionName)) return true;
