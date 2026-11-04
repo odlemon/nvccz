@@ -107,7 +107,7 @@ export const emailTransport = nodemailer.createTransport({
     pass: emailConfig.smtp.auth.pass,
   },
   tls: {
-    rejectUnauthorized: true,
+    rejectUnauthorized: String(process.env.ZEPTO_SMTP_TLS_REJECT_UNAUTHORIZED || "true").toLowerCase() !== "false",
     minVersion: "TLSv1.2",
   },
 });

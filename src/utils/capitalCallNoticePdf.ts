@@ -39,8 +39,9 @@ export function buildCapitalCallNoticePdfBuffer(params: {
       const pageW = doc.page.width;
       const margin = 50;
       const contentW = pageW - margin * 2;
-      /** Letterhead logo: circle diameter ≈ 2×R, flush to the right margin. */
-      const LOGO_RADIUS_PT = 40;
+      /** Preserve the NVCCZ wordmark's wide aspect ratio in the letterhead. */
+      const LOGO_MAX_WIDTH_PT = 230;
+      const LOGO_MAX_HEIGHT_PT = 58;
       const yStart = doc.y;
 
       if (lh.logoBuffer) {
@@ -48,26 +49,12 @@ export function buildCapitalCallNoticePdfBuffer(params: {
           const pdfImg = doc.openImage(lh.logoBuffer);
           const iw = pdfImg.width;
           const ih = pdfImg.height;
-          const cx = pageW - margin - LOGO_RADIUS_PT;
-          const cy = yStart + LOGO_RADIUS_PT;
-          const box = 2 * LOGO_RADIUS_PT;
-          const scale = Math.max(box / iw, box / ih);
+          const scale = Math.min(LOGO_MAX_WIDTH_PT / iw, LOGO_MAX_HEIGHT_PT / ih);
           const drawW = iw * scale;
           const drawH = ih * scale;
-          const drawX = cx - drawW / 2;
-          const drawY = cy - drawH / 2;
-
-          doc.save();
-          doc.circle(cx, cy, LOGO_RADIUS_PT).clip();
-          doc.image(lh.logoBuffer, drawX, drawY, { width: drawW, height: drawH });
-          doc.restore();
-
-          doc.save();
-          doc.lineWidth(0.75).strokeColor("#dddddd");
-          doc.circle(cx, cy, LOGO_RADIUS_PT).stroke();
-          doc.restore();
-
-          doc.y = yStart + box + 8;
+          const drawX = pageW - margin - drawW;
+          doc.image(lh.logoBuffer, drawX, yStart, { width: drawW, height: drawH });
+          doc.y = yStart + drawH + 8;
           doc.x = margin;
         } catch {
           doc.y = yStart;

@@ -17,7 +17,52 @@ import {
 } from "../utils/reportingEmail";
 import { PortfolioCompanyLetterheadService } from "../services/PortfolioCompanyLetterheadService";
 import { RemoteUploadService } from "../services/RemoteUploadService";
+import { PortfolioCompanyDocumentService } from "../services/PortfolioCompanyDocumentService";
 export class PortfolioCompanyController {
+  static async listCompanyDocuments(req: Request, res: Response, next: NextFunction) {
+    try {
+      const data = await PortfolioCompanyDocumentService.list(req.params.id, String(req.query.folder || "").trim() || undefined);
+      return res.status(200).json({ success: true, data });
+    } catch (error: any) { if (error?.message === "Portfolio company not found") return res.status(404).json({ success: false, message: error.message }); next(error); }
+  }
+
+  static async uploadCompanyDocument(req: Request, res: Response, next: NextFunction) {
+    try {
+      const user = (req as any).user;
+      const userId = user?.id || user?.userId;
+      if (!userId) return res.status(401).json({ success: false, message: "Unauthorized" });
+      const document = await PortfolioCompanyDocumentService.upload(req.params.id, userId, req.file, String(req.body.folder || ""));
+      return res.status(201).json({ success: true, data: document });
+    } catch (error: any) { if (error?.message === "Portfolio company not found") return res.status(404).json({ success: false, message: error.message }); if (/required|invalid/i.test(error?.message || "")) return res.status(400).json({ success: false, message: error.message }); next(error); }
+  }
+
+  static async requestCompanyDocument(req: Request, res: Response, next: NextFunction) {
+    try {
+      const user = (req as any).user;
+      const userId = user?.id || user?.userId;
+      if (!userId) return res.status(401).json({ success: false, message: "Unauthorized" });
+      const request = await PortfolioCompanyDocumentService.request(req.params.id, userId, req.body || {});
+      return res.status(201).json({ success: true, data: request });
+    } catch (error: any) { if (error?.message === "Portfolio company not found") return res.status(404).json({ success: false, message: error.message }); if (/required|invalid/i.test(error?.message || "")) return res.status(400).json({ success: false, message: error.message }); next(error); }
+  }
+
+  static async downloadCompanyDocument(req: Request, res: Response, next: NextFunction) {
+    try {
+      const { document, buffer } = await PortfolioCompanyDocumentService.getFile(req.params.id, req.params.documentId);
+      const inline = String(req.query.inline || "") === "1";
+      const safeName = String(document.originalName || document.name).replace(/[\r\n\"]+/g, "_");
+      res.setHeader("Content-Type", document.mimeType || "application/octet-stream");
+      res.setHeader("Content-Length", buffer.length);
+      res.setHeader("Content-Disposition", `${inline ? "inline" : "attachment"}; filename="${safeName}"`);
+      return res.status(200).send(buffer);
+    } catch (error: any) { if (error?.message === "Portfolio company document not found") return res.status(404).json({ success: false, message: error.message }); next(error); }
+  }
+
+  static async getCompanyActivity(req: Request, res: Response, next: NextFunction) {
+    try { const data = await PortfolioCompanyDocumentService.activity(req.params.id); return res.status(200).json({ success: true, data }); }
+    catch (error: any) { if (error?.message === "Portfolio company not found") return res.status(404).json({ success: false, message: error.message }); next(error); }
+  }
+
   // Create portfolio company with user
   static async createPortfolioCompany(req: Request, res: Response, next: NextFunction) {
     try {
@@ -215,6 +260,9 @@ export class PortfolioCompanyController {
       };
 
       const portfolioCompany = await PortfolioCompanyService.updatePortfolioCompany(id, request);
+      const actorId = (req as any).user?.id || (req as any).user?.userId;
+      const updatedFields = Object.keys(req.body || {}).filter((field) => field !== "password");
+      if (actorId && updatedFields.length) await PortfolioCompanyDocumentService.logEdit(id, actorId, updatedFields);
 
       res.status(200).json({
         success: true,
@@ -286,11 +334,31 @@ export class PortfolioCompanyController {
   // Get all portfolio companies with investment amounts
   static async getAllPortfolioCompaniesWithInvestments(req: Request, res: Response, next: NextFunction) {
     try {
+      const page = Math.max(1, Number(req.query.page) || 1);
+      const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 25));
       const portfolioCompanies = await PortfolioCompanyService.getAllPortfolioCompaniesWithInvestments();
+      const search = String(req.query.search || "").trim().toLocaleLowerCase();
+      const industry = String(req.query.industry || "").trim().toLocaleLowerCase();
+      const fundId = String(req.query.fundId || "").trim();
+      const status = String(req.query.status || "").trim().toLocaleUpperCase();
+      const filtered = portfolioCompanies.filter((company: any) =>
+        (!search || [company.name, company.industry, company.fund?.name, company.registrationNumber].some((value) => String(value || "").toLocaleLowerCase().includes(search))) &&
+        (!industry || String(company.industry || "").toLocaleLowerCase() === industry) &&
+        (!fundId || company.fund?.id === fundId) &&
+        (!status || String(company.status || "").toLocaleUpperCase() === status)
+      );
+      const total = filtered.length;
+      const hasPagingOrFilter = ["page", "limit", "search", "industry", "fundId", "status"].some((key) => req.query[key] !== undefined);
+      const data = hasPagingOrFilter ? filtered.slice((page - 1) * limit, page * limit) : filtered;
 
       res.status(200).json({
         success: true,
-        data: portfolioCompanies
+        data,
+        pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
+        filterOptions: {
+          industries: [...new Set(portfolioCompanies.map((company: any) => company.industry).filter(Boolean))].sort(),
+          funds: [...new Map(portfolioCompanies.filter((company: any) => company.fund?.id).map((company: any) => [company.fund.id, { id: company.fund.id, name: company.fund.name }])).values()]
+        }
       });
     } catch (error: any) {
       next(error);

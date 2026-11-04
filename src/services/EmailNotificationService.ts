@@ -7313,26 +7313,31 @@ export class EmailNotificationService {
     subjectDateLabel: string;
     html: string;
     pdfAttachment?: { filename: string; content: Buffer };
+    inlineAttachments?: Array<{ filename: string; content: Buffer; cid: string }>;
   }): Promise<void> {
     const subject = capitalCallNoticeEmailSubject(data.fundName, data.subjectDateLabel);
     const from = getFromAddress("investment");
+    const fromAddress = process.env.CAPITAL_CALL_EMAIL_FROM_ADDRESS?.trim() || from.address;
     const email = String(data.lpEmail ?? "").trim();
     if (!email) {
       throw new Error("No recipients defined (LP email empty)");
     }
     const result = await emailTransport.sendMail({
-      from: `"${from.name}" <${from.address}>`,
+      from: `"NVCCZ" <${fromAddress}>`,
       to: [{ name: data.lpDisplayName, address: email }],
       subject,
       html: data.html,
-      attachments: data.pdfAttachment
-        ? [
-            {
-              filename: data.pdfAttachment.filename,
-              content: data.pdfAttachment.content,
-            },
-          ]
-        : undefined,
+      attachments: [
+        ...(data.inlineAttachments || []).map((attachment) => ({
+          filename: attachment.filename,
+          content: attachment.content,
+          cid: attachment.cid,
+          contentDisposition: "inline" as const,
+        })),
+        ...(data.pdfAttachment
+          ? [{ filename: data.pdfAttachment.filename, content: data.pdfAttachment.content }]
+          : []),
+      ],
     });
     // Helpful ops log for tracing delivery attempts (does not guarantee inbox delivery).
     console.log("sendCapitalCallNoticeEmail: queued", {

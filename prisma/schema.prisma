@@ -271,6 +271,8 @@ model User {
   timesheets                            Timesheet[]                     @relation("TimesheetUser")
   timesheetsApproved                    Timesheet[]                     @relation("TimesheetApprover")
   payrollAccessRoleAssignment           PayrollAccessRoleAssignment?
+  portfolioCompanyDocumentsUploaded     PortfolioCompanyDocument[] @relation("PortfolioCompanyDocumentUploader")
+  portfolioCompanyDocumentRequests      PortfolioCompanyDocumentRequest[] @relation("PortfolioCompanyDocumentRequester")
 
   @@index([status], map: "users_status_idx")
   @@map("users")
@@ -1603,8 +1605,48 @@ model PortfolioCompany {
   forecastEntities               ForecastEntity[]                @relation("EntityPortfolioCompany")
   capTableRegistry               CapTableRegistry?
   dealExecutionPacks             DealExecutionPack[]
+  documents                      PortfolioCompanyDocument[]
+  documentRequests               PortfolioCompanyDocumentRequest[]
 
   @@map("portfolio_companies")
+}
+
+model PortfolioCompanyDocument {
+  id                 String           @id @default(cuid())
+  portfolioCompanyId String           @map("portfolio_company_id") @db.VarChar(191)
+  folder             String           @db.VarChar(191)
+  name               String           @db.VarChar(512)
+  originalName       String           @map("original_name") @db.VarChar(512)
+  mimeType           String           @map("mime_type") @db.VarChar(191)
+  size               Int
+  storagePath        String           @map("storage_path") @db.VarChar(1024)
+  url                String           @db.VarChar(2048)
+  uploadedById       String           @map("uploaded_by_id") @db.VarChar(191)
+  createdAt          DateTime         @default(now()) @map("created_at")
+  portfolioCompany   PortfolioCompany @relation(fields: [portfolioCompanyId], references: [id], onDelete: Cascade, onUpdate: Cascade, map: "portfolio_company_documents_company_fk")
+  uploadedBy         User             @relation("PortfolioCompanyDocumentUploader", fields: [uploadedById], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "portfolio_company_documents_uploader_fk")
+
+  @@index([portfolioCompanyId, folder, createdAt], map: "portfolio_company_documents_company_folder_created_idx")
+  @@index([uploadedById], map: "portfolio_company_documents_uploaded_by_idx")
+  @@map("portfolio_company_documents")
+}
+
+model PortfolioCompanyDocumentRequest {
+  id                 String           @id @default(cuid())
+  portfolioCompanyId String           @map("portfolio_company_id") @db.VarChar(191)
+  title              String           @db.VarChar(512)
+  folder             String           @db.VarChar(191)
+  dueDate            DateTime?        @map("due_date")
+  status             String           @default("OPEN") @db.VarChar(32)
+  requestedById      String           @map("requested_by_id") @db.VarChar(191)
+  createdAt          DateTime         @default(now()) @map("created_at")
+  completedAt        DateTime?        @map("completed_at")
+  portfolioCompany   PortfolioCompany @relation(fields: [portfolioCompanyId], references: [id], onDelete: Cascade, onUpdate: Cascade, map: "portfolio_company_document_requests_company_fk")
+  requestedBy        User             @relation("PortfolioCompanyDocumentRequester", fields: [requestedById], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "portfolio_company_document_requests_requester_fk")
+
+  @@index([portfolioCompanyId, status, createdAt], map: "portfolio_company_document_requests_company_status_created_idx")
+  @@index([requestedById], map: "portfolio_company_document_requests_requested_by_idx")
+  @@map("portfolio_company_document_requests")
 }
 
 /// Investee letterhead (name, address, logo) for printed/PDF identity — scoped to one portfolio company; not tied to a specific report.
@@ -1831,11 +1873,19 @@ model CapitalCall {
   fundId           String    @map("fund_id")
   currencyId       String    @map("currency_id")
   callPercent      Decimal   @map("call_percent") @db.Decimal(12, 6)
+  purpose          String?   @db.VarChar(512)
   paymentDueDate   DateTime  @map("payment_due_date") @db.Date
   bankInstructions String    @map("bank_instructions") @db.Text
   transactionDate  DateTime  @map("transaction_date") @db.Date
   journalEntryId   String?   @unique @map("journal_entry_id")
-  status           String    @default("INITIATED") @db.VarChar(32)
+  status           String    @default("DRAFT") @db.VarChar(32)
+  submittedAt      DateTime? @map("submitted_at")
+  submittedById    String?   @map("submitted_by_id")
+  approvedAt       DateTime? @map("approved_at")
+  approvedById     String?   @map("approved_by_id")
+  rejectedAt       DateTime? @map("rejected_at")
+  rejectedById     String?   @map("rejected_by_id")
+  rejectionReason  String?   @map("rejection_reason") @db.Text
   noticesSentAt    DateTime? @map("notices_sent_at")
   createdById      String    @map("created_by_id")
   createdAt        DateTime  @default(now()) @map("created_at")
