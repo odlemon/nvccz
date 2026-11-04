@@ -33,7 +33,8 @@ SET r.`permissions` = JSON_MERGE_PRESERVE(
     JSON_OBJECT('name', 'payroll.reports.manage', 'value', TRUE)
   )
 )
-WHERE UPPER(COALESCE(r.`code`, '')) = 'PAYROLL_ADMIN';
+WHERE UPPER(COALESCE(r.`code`, '')) = 'PAYROLL_ADMIN'
+   OR LOWER(TRIM(COALESCE(r.`name`, ''))) IN ('payroll administrator', 'payroll admin');
 
 UPDATE `roles` AS r
 SET r.`permissions` = JSON_MERGE_PRESERVE(
@@ -58,7 +59,8 @@ SET r.`permissions` = JSON_MERGE_PRESERVE(
     JSON_OBJECT('name', 'payroll.calendar.view', 'value', TRUE)
   )
 )
-WHERE UPPER(COALESCE(r.`code`, '')) = 'PAYROLL_MGR';
+WHERE UPPER(COALESCE(r.`code`, '')) = 'PAYROLL_MGR'
+   OR LOWER(TRIM(COALESCE(r.`name`, ''))) = 'payroll manager';
 
 UPDATE `roles` AS r
 SET r.`permissions` = JSON_MERGE_PRESERVE(
@@ -79,7 +81,8 @@ SET r.`permissions` = JSON_MERGE_PRESERVE(
     JSON_OBJECT('name', 'payroll.reports.manage', 'value', TRUE)
   )
 )
-WHERE UPPER(COALESCE(r.`code`, '')) = 'HR_MGR';
+WHERE UPPER(COALESCE(r.`code`, '')) = 'HR_MGR'
+   OR LOWER(TRIM(COALESCE(r.`name`, ''))) IN ('hr manager', 'human resources manager');
 
 -- Verify effective stored Payroll grants for the three business roles.
 SELECT r.`name`, r.`code`, p.`permission_name`, p.`permission_value`
@@ -92,6 +95,7 @@ JOIN JSON_TABLE(
   )
 ) AS p ON p.`permission_name` LIKE 'payroll.%'
 WHERE UPPER(COALESCE(r.`code`, '')) IN ('PAYROLL_ADMIN', 'PAYROLL_MGR', 'HR_MGR')
+   OR LOWER(TRIM(COALESCE(r.`name`, ''))) IN ('payroll administrator', 'payroll admin', 'payroll manager', 'hr manager', 'human resources manager')
 ORDER BY r.`code`, p.`permission_name`;
 
 COMMIT;

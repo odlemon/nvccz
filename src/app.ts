@@ -10,6 +10,8 @@ import expenseClaimRoutes from "./routes/expenseClaimRoutes"
 import receivablesRoutes from "./routes/receivablesRoutes";
 import { startAccountingJobScheduler } from "./services/AccountingJobService";
 import { accountingAccessGuard } from "./middleware/accountingAccessGuard";
+import { authenticate } from "./middleware/authenticate";
+import { denyMarketingOfficerFromPerformance } from "./middleware/performanceModuleAccessGuard";
 import "./utils/multerContext"; // must load before any route file builds an upload middleware
 import express from "express"
 import { VendorComplianceJobService } from "./services/VendorComplianceJobService";
@@ -805,6 +807,9 @@ app.use("/api/audit-logs", auditRoutes)
 app.use("/api/system-audit-log", systemAuditLogRoutes)
 
 // Performance Management routes
+// Shared task/KPI activity APIs also back Performance; close these paths before
+// the routers so every endpoint is protected, including direct API requests.
+app.use(["/api/performance", "/api/performance-reviews", "/api/tasks", "/api/activities", "/api/kpis", "/api/activity-logs"], authenticate, denyMarketingOfficerFromPerformance)
 app.use("/api/performance/goals", performanceGoalRoutes)
 app.use("/api/performance/fpa-integration", performanceFpaIntegrationRoutes)
 app.use("/api/performance/etl", performanceETLRoutes)

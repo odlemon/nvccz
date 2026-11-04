@@ -15,19 +15,27 @@ const isKnown = (name: string) => name === "rbac.manage" || STAFF_RBAC_CATALOG.s
 const isSupportedLegacyGrant = (name: string) =>
   /^(portfolio|performance|procurement|accounting|payroll|home)\.[a-z0-9_]+\.(view|create|edit|approve|export|manage|delete)$/.test(name) ||
   /^(view|create|edit|delete)_events$/.test(name);
+const roleIdentity = (user: any) => ({
+  code: String(user?.roleCode || user?.role?.code || "").trim().toUpperCase(),
+  name: String(user?.role?.name || "").trim().toUpperCase().replace(/\s+/g, "_"),
+});
+const isCeo = (user: any) => { const { code, name } = roleIdentity(user); return code === "CEO" || name === "CEO"; };
+const isPlatformAdmin = (user: any) => {
+  const { code, name } = roleIdentity(user);
+  const admins = ["ADMIN", "ADMINISTRATOR", "SYSADMIN", "SYSTEM_ADMIN", "SYSTEM_ADMINISTRATOR", "SUPER_ADMIN", "SUPERADMIN"];
+  return admins.includes(code) || admins.includes(name);
+};
 const isRbacAdmin = (user: any) => {
-  const code = String(user?.roleCode || "").trim().toUpperCase();
-  const name = String(user?.role?.name || "").trim().toUpperCase().replace(/\s+/g, "_");
-  return ["CEO", "ADMIN", "ADMINISTRATOR", "SYSADMIN", "SYSTEM_ADMIN", "SYSTEM_ADMINISTRATOR"].includes(code) || ["CEO", "ADMIN", "ADMINISTRATOR", "SYSADMIN", "SYSTEM_ADMIN", "SYSTEM_ADMINISTRATOR"].includes(name);
+  return isCeo(user) || isPlatformAdmin(user);
 };
 
 export class RbacService {
-  static isAdministrator(user: any) { return isRbacAdmin(user); }
+  static isAdministrator(user: any) { return isPlatformAdmin(user); }
   static isPortfolioPolicyAdmin(user: any) {
     const code = String(user?.roleCode || "").trim().toUpperCase();
     const name = String(user?.role?.name || "").trim().toUpperCase().replace(/\s+/g, "_");
-    return ["ADMIN", "ADMINISTRATOR", "SYSADMIN", "SYSTEM_ADMIN", "SYSTEM_ADMINISTRATOR"].includes(code) ||
-      ["ADMIN", "ADMINISTRATOR", "SYSADMIN", "SYSTEM_ADMIN", "SYSTEM_ADMINISTRATOR"].includes(name);
+    return isPlatformAdmin(user) || ["ADMIN", "ADMINISTRATOR", "SYSADMIN", "SYSTEM_ADMIN", "SYSTEM_ADMINISTRATOR", "SUPER_ADMIN", "SUPERADMIN"].includes(code) ||
+      ["ADMIN", "ADMINISTRATOR", "SYSADMIN", "SYSTEM_ADMIN", "SYSTEM_ADMINISTRATOR", "SUPER_ADMIN", "SUPERADMIN"].includes(name);
   }
 
   static async effectivePortfolio(user: any) {
@@ -226,6 +234,9 @@ export class RbacService {
   static modulesFor(raw: unknown) {
     const grants = this.permissionNames(raw);
     const modules = new Set<string>(["home"]);
+    // Accounting still has stable legacy permission keys. Treat them as the module
+    // access contract alongside the newer dotted catalogue grants.
+    if (["view_accounting", "manage_accounting", "view_ledger", "manage_ledger", "view_financial_reports", "manage_financial_reports", "bank_reconciliation", "accounting.access.manage", "accounting.timesheets.view", "accounting.timesheets.manage", "accounting.treasury.manage", "accounting.treasury.approve", "accounting.period_lock.view", "accounting.period_lock.manage", "accounting.period_lock.audit_view", "accounting.period_lock.override"].some((key) => grants.has(key))) modules.add("accounting");
     if (["view_events", "create_events", "edit_events", "delete_events"].some((grant) => grants.has(grant))) {
       modules.add("events");
     }
@@ -238,15 +249,26 @@ export class RbacService {
 
   static async effective(user: any) {
     const permissions = this.permissionNames(user?.role?.permissions);
-    const administrator = isRbacAdmin(user);
+    const administrator = isPlatformAdmin(user);
+    const ceo = isCeo(user);
+    const identity = roleIdentity(user);
+    const marketingOfficer = ["MKT_OFF", "MARKETING_OFFICER"].includes(identity.code) || ["MKT_OFF", "MARKETING_OFFICER"].includes(identity.name);
+    if (ceo) {
+      for (const key of ["view_accounting", "manage_accounting", "view_ledger", "manage_ledger", "view_financial_reports", "manage_financial_reports", "bank_reconciliation", "accounting.period_lock.view", "accounting.period_lock.manage", "accounting.period_lock.override", "accounting.period_lock.audit_view", "accounting.treasury.manage", "accounting.treasury.approve", "accounting.timesheets.view", "accounting.timesheets.manage", "accounting.access.manage"]) permissions.add(key);
+    }
     // Administrators retain access to the entire staff suite even when a
     // legacy role record has not yet been populated with every new catalogue
     // grant. This keeps the app switcher and effective-access response in
     // agreement while roles are migrated incrementally.
     const modules = administrator
-      ? [...new Set([...STAFF_RBAC_CATALOG.map((resource) => resource.module), "events"])]
-      : this.modulesFor(user?.role?.permissions);
-    return { permissions: [...permissions], modules, isAdministrator: administrator };
+      ? [...new Set([...STAFF_RBAC_CATALOG.map((resource) => resource.module), "events", "admin-management"])]
+      : this.modulesFor([...permissions].map((name) => ({ name, value: true })));
+    if (ceo && !administrator) modules.push("accounting", "admin-management");
+    if (marketingOfficer) {
+      for (const key of [...permissions]) if (key.startsWith("performance.")) permissions.delete(key);
+    }
+    const visibleModules = marketingOfficer ? modules.filter((module) => !["performance", "performance-management"].includes(module)) : modules;
+    return { permissions: [...permissions].sort(), modules: [...new Set(visibleModules)], isAdministrator: administrator };
   }
 
   static async catalogue() { return { modules: STAFF_RBAC_CATALOG, aliases: STAFF_MODULE_ALIASES }; }

@@ -140,6 +140,12 @@ router.get("/statistics", authenticate, requirePortfolioPermission("funds", "vie
  * Capital calls (LP drawdowns) — see Swagger tag **Capital Calls (LP drawdowns)** for schemas.
  */
 router.post("/:fundId/capital-calls", authenticate, requirePortfolioPermission("capital_calls", "create"), CapitalCallController.initiate);
+router.post("/:fundId/capital-calls/preview", authenticate, requirePortfolioPermission("capital_calls", "create"), CapitalCallController.preview);
+router.put("/:fundId/capital-calls/:capitalCallId", authenticate, requirePortfolioPermission("capital_calls", "edit"), CapitalCallController.updateDraft);
+router.post("/:fundId/capital-calls/:capitalCallId/submit-for-approval", authenticate, requirePortfolioPermission("capital_calls", "create"), CapitalCallController.submitForApproval);
+router.post("/:fundId/capital-calls/:capitalCallId/approve", authenticate, requirePortfolioPermission("capital_calls", "approve"), CapitalCallController.approve);
+router.post("/:fundId/capital-calls/:capitalCallId/reject", authenticate, requirePortfolioPermission("capital_calls", "approve"), CapitalCallController.reject);
+router.post("/:fundId/capital-calls/:capitalCallId/activity", authenticate, requirePortfolioPermission("capital_calls", "edit"), CapitalCallController.addActivityNote);
 router.get("/:fundId/capital-calls", authenticate, requirePortfolioPermission("capital_calls", "view"), CapitalCallController.list);
 router.get("/:fundId/capital-calls/lp-summary", authenticate, requirePortfolioPermission("capital_calls", "view"), CapitalCallController.lpSummary);
 router.get(

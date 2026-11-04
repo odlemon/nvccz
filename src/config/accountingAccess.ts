@@ -32,7 +32,7 @@ export const ACC = {
 } as const;
 
 const READ_ANY = [ACC.VIEW, ACC.MANAGE, ACC.LEDGER_VIEW, ACC.LEDGER_POST, ACC.REPORTS];
-const REPORTS_READ = [ACC.REPORTS, ACC.VIEW, ACC.LEDGER_VIEW, ACC.MANAGE];
+const REPORTS_READ = [ACC.REPORTS];
 
 export type AccessRule = { read?: string[]; write?: string[]; any?: string[] };
 /**
@@ -49,12 +49,23 @@ export const ACCOUNTING_EXEMPT: RegExp[] = [
   /^\/api\/accounting\/vendors(\/|$)/, // supplier master: procurement.vendors.* on the router (and public self-registration)
   /^\/api\/accounting\/timesheets(\/|$)/, // accounting.timesheets.* on the router
   /^\/api\/accounting\/projects(\/|$)/, // accounting.timesheets.* on the router
-  /^\/api\/accounting\/claims(\/|$)/, // employee expense claims: every staff member's own; each approval step checked in ExpenseClaimService
-  /^\/api\/accounting\/v1(\/|$)/, // portfolio / PE integration: role list on the router
   /^\/api\/accounting\/assets\/depreciation\/cron\//, // scheduled run: shared secret
 ];
 
 export const ACCOUNTING_RULES: Array<[RegExp, AccessRule]> = [
+  // Access Control is an administrator/CEO-only review, including direct API calls.
+  [/^\/api\/accounting\/access(\/|$)/, { any: [ACC.ACCESS] }],
+  // Period audit and close-task data are not general accounting records; keep
+  // the API policy aligned with the corresponding restricted pages.
+  [/^\/api\/accounting\/audit(\/|$)/, { read: [ACC.PERIOD_AUDIT, ACC.ACCESS] }],
+  [/^\/api\/accounting\/close-tasks(\/|$)/, { read: [ACC.PERIOD_VIEW, ACC.PERIOD_MANAGE, ACC.PERIOD_AUDIT], write: [ACC.PERIOD_MANAGE] }],
+  // Portfolio/PE feeds expose financial reporting data and require the same
+  // report permission as Accounting statements, regardless of their legacy
+  // role-name allowlist in the router.
+  [/^\/api\/accounting\/v1(\/|$)/, { read: [ACC.REPORTS], write: [ACC.REPORTS] }],
+  // This compatibility endpoint creates a manual journal; preparing journals
+  // is not permission to post them.
+  [/^\/accounting\/api\/post_journal_entry\/?$/, { any: [ACC.LEDGER_POST] }],
   // ledger postings: approvers only (maker-checker is enforced again in the service: never one's own entry)
   [/^\/api\/accounting\/journal-entries\/[^/]+\/(post|void|reverse|reversal|approve|reject)(\/|$)/, { any: [ACC.LEDGER_POST] }],
   [/^\/api\/accounting\/journal-entries\/(bulk-post|post-all|approve)/, { any: [ACC.LEDGER_POST] }],
@@ -67,11 +78,11 @@ export const ACCOUNTING_RULES: Array<[RegExp, AccessRule]> = [
   [/^\/api\/accounting\/credit-notes\/[^/]+\/(send|approve|post)(\/|$)/, { any: [ACC.LEDGER_POST] }],
   // periods and locks (the date check every posting makes stays open to preparers)
   [/^\/api\/cashbook\/periods\/validate-date\/?$/, { any: [...READ_ANY, ACC.MANAGE] }],
-  [/^\/api\/cashbook\/periods(\/|$)/, { read: [ACC.PERIOD_VIEW, ACC.PERIOD_MANAGE, ACC.VIEW], write: [ACC.PERIOD_MANAGE] }],
-  [/^\/api\/accounting\/fiscal-calendar(\/|$)/, { read: [ACC.PERIOD_VIEW, ACC.PERIOD_MANAGE, ACC.VIEW, ACC.REPORTS], write: [ACC.PERIOD_MANAGE] }],
+  [/^\/api\/cashbook\/periods(\/|$)/, { read: [ACC.PERIOD_VIEW, ACC.PERIOD_MANAGE, ACC.PERIOD_AUDIT], write: [ACC.PERIOD_MANAGE] }],
+  [/^\/api\/accounting\/fiscal-calendar(\/|$)/, { read: [ACC.PERIOD_VIEW, ACC.PERIOD_MANAGE], write: [ACC.PERIOD_MANAGE] }],
   // bank reconciliation
-  [/^\/api\/accounting\/bank-reconciliation(\/|$)/, { read: READ_ANY, write: [ACC.BANK_REC] }],
-  [/^\/api\/cashbook\/reconciliation(\/|$)/, { read: READ_ANY, write: [ACC.BANK_REC] }],
+  [/^\/api\/accounting\/bank-reconciliation(\/|$)/, { read: [ACC.BANK_REC], write: [ACC.BANK_REC] }],
+  [/^\/api\/cashbook\/reconciliation(\/|$)/, { read: [ACC.BANK_REC], write: [ACC.BANK_REC] }],
   // allocating a customer receipt to invoices is receivables work (preparers), not bank reconciliation
   [/^\/api\/cashbook\/open-items(\/|$)/, { read: READ_ANY, write: [ACC.MANAGE] }],
   // payment runs: approving and settling one pays suppliers, so approvers only (preparers create, submit, cancel)
@@ -83,9 +94,9 @@ export const ACCOUNTING_RULES: Array<[RegExp, AccessRule]> = [
   [/^\/api\/cashbook\/banks\/?$/, { read: [...READ_ANY, "procurement.invoices.view", "procurement.invoices.manage"], write: [ACC.LEDGER_POST] }],
   [/^\/api\/cashbook\/banks(\/|$)/, { read: READ_ANY, write: [ACC.LEDGER_POST] }],
   // short-term investments (treasury)
-  [/^\/api\/accounting\/short-term-investments\/(settings|config|posting-mode|accruals\/[^/]+\/approve|accruals\/approve-all|instruments\/[^/]+\/accruals\/approve|instruments\/[^/]+\/void)/, { read: READ_ANY, write: [ACC.TREASURY_APPROVE] }],
-  [/^\/api\/accounting\/short-term-investments\/instruments\/[^/]+\/?$/, { read: READ_ANY, write: [ACC.TREASURY] }],
-  [/^\/api\/accounting\/short-term-investments(\/|$)/, { read: READ_ANY, write: [ACC.TREASURY] }],
+  [/^\/api\/accounting\/short-term-investments\/(settings|config|posting-mode|accruals\/[^/]+\/approve|accruals\/approve-all|instruments\/[^/]+\/accruals\/approve|instruments\/[^/]+\/void)/, { read: [ACC.TREASURY, ACC.TREASURY_APPROVE], write: [ACC.TREASURY_APPROVE] }],
+  [/^\/api\/accounting\/short-term-investments\/instruments\/[^/]+\/?$/, { read: [ACC.TREASURY, ACC.TREASURY_APPROVE], write: [ACC.TREASURY] }],
+  [/^\/api\/accounting\/short-term-investments(\/|$)/, { read: [ACC.TREASURY, ACC.TREASURY_APPROVE], write: [ACC.TREASURY] }],
   // postings made by a run: depreciation, FX revaluation
   [/^\/api\/accounting\/assets\/depreciation(\/|$)/, { read: READ_ANY, write: [ACC.LEDGER_POST] }],
   [/^\/api\/accounting\/assets\/[^/]+\/(depreciation|depreciate|backfill|dispose|disposal|impair|revalue)/, { read: READ_ANY, write: [ACC.LEDGER_POST] }],
@@ -95,7 +106,9 @@ export const ACCOUNTING_RULES: Array<[RegExp, AccessRule]> = [
   // scheduled jobs: readers see them; running one now or switching it is for people who may post to the ledger
   [/^\/api\/accounting\/jobs(\/|$)/, { read: READ_ANY, write: [ACC.LEDGER_POST] }],
   // statements and reports
-  [/^\/api\/accounting\/(income-statement|cash-flow|balance-sheet|statement-of-equity|trial-balance|gl-ledger-detail|consolidation|dashboard|statements)(\/|$)/, { any: REPORTS_READ }], // "generate" is a POST that only reads
+  [/^\/api\/accounting\/dashboard(\/|$)/, { any: [ACC.VIEW, ACC.MANAGE, ACC.LEDGER_VIEW, ACC.LEDGER_POST, ACC.REPORTS] }],
+  [/^\/api\/accounting\/gl-ledger-detail(\/|$)/, { any: [ACC.LEDGER_VIEW, ACC.LEDGER_POST] }],
+  [/^\/api\/accounting\/(income-statement|cash-flow|balance-sheet|statement-of-equity|trial-balance|consolidation|statements)(\/|$)/, { any: REPORTS_READ }], // "generate" is a POST that only reads
   [/^\/api\/vat(\/|$)/, { read: REPORTS_READ, write: [ACC.MANAGE] }],
 ];
-export const ACCOUNTING_DEFAULT: AccessRule = { read: READ_ANY, write: [ACC.MANAGE] };
+export const ACCOUNTING_DEFAULT: AccessRule = { read: [ACC.VIEW, ACC.MANAGE, ACC.LEDGER_VIEW, ACC.LEDGER_POST, ACC.REPORTS], write: [ACC.MANAGE] };

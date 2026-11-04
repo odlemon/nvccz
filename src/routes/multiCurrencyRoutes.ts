@@ -390,7 +390,7 @@ router.get('/reconcile-invoice/:invoiceId', MultiCurrencyController.reconcileMul
  *                 description: Date of revaluation (defaults to today)
  *               baseCurrencyId:
  *                 type: string
- *                 description: Base currency ID (ZIG/ZWL)
+ *                 description: Base currency ID (ZIG)
  *     responses:
  *       200:
  *         description: Foreign currency bank revalued successfully

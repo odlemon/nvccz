@@ -8,6 +8,13 @@ import { authorize } from "../middleware/permissionAuth";
 
 const router = express.Router();
 const letterheadUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
+const companyDocumentUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 15 * 1024 * 1024 } });
+
+router.get("/:id/company-documents", authenticate, PortfolioCompanyController.listCompanyDocuments);
+router.post("/:id/company-documents", authenticate, companyDocumentUpload.single("file"), PortfolioCompanyController.uploadCompanyDocument);
+router.post("/:id/company-document-requests", authenticate, PortfolioCompanyController.requestCompanyDocument);
+router.get("/:id/company-documents/:documentId/file", authenticate, PortfolioCompanyController.downloadCompanyDocument);
+router.get("/:id/activity", authenticate, PortfolioCompanyController.getCompanyActivity);
 
 /**
  * @swagger

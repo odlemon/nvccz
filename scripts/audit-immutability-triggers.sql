@@ -15,7 +15,8 @@ CREATE TRIGGER audit_logs_no_update BEFORE UPDATE ON audit_logs FOR EACH ROW
       IF COALESCE(@audit_maintenance, 0) <> 1 AND (
            NOT (NEW.action <=> OLD.action) OR NOT (NEW.entityType <=> OLD.entityType) OR NOT (NEW.entityId <=> OLD.entityId)
         OR NOT (NEW.ipAddress <=> OLD.ipAddress) OR NOT (NEW.userAgent <=> OLD.userAgent) OR NOT (NEW.createdAt <=> OLD.createdAt)
-        OR CAST(NEW.oldValues AS CHAR) <=> CAST(OLD.oldValues AS CHAR) IS FALSE OR CAST(NEW.newValues AS CHAR) <=> CAST(OLD.newValues AS CHAR) IS FALSE
+        OR NOT (CAST(NEW.oldValues AS CHAR) <=> CAST(OLD.oldValues AS CHAR))
+        OR NOT (CAST(NEW.newValues AS CHAR) <=> CAST(OLD.newValues AS CHAR))
         OR (NOT (NEW.event_type <=> OLD.event_type) AND OLD.event_type IS NOT NULL)
         OR (NOT (NEW.userId <=> OLD.userId) AND NEW.userId IS NOT NULL)
       ) THEN

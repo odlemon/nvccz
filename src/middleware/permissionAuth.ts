@@ -1,6 +1,6 @@
 // @ts-nocheck
 import { Request, Response, NextFunction } from "express";
-import { userHasEffectivePermission } from "../config/cfoModulePermissions";
+import { isCeoOrPlatformAdministrator, isPlatformAdministrator, userHasEffectivePermission } from "../config/cfoModulePermissions";
 import { AuthRequest, authorize } from "./authenticate";
 import { isExternalPortalUser } from "../utils/portalAuth";
 import { RbacService } from "../services/RbacService";
@@ -113,6 +113,22 @@ export function requireInternalStaffUserOrSelf(param = "id") {
   };
 }
 
+/** User Master detail is visible to the subject, the CEO, or platform admins. */
+export function requireCeoOrAdminOrSelf(param = "id") {
+  const elevated = requireCeoOrAdmin();
+  return (req: AuthRequest, res: Response, next: NextFunction): void => {
+    if (!req.user) {
+      res.status(401).json({ success: false, message: "Unauthorized" });
+      return;
+    }
+    if (req.params[param] && req.params[param] === req.user.id) {
+      next();
+      return;
+    }
+    elevated(req, res, next);
+  };
+}
+
 /** Identity and access administration is restricted to the CEO and platform admins. */
 export function requireCeoOrAdmin() {
   return (req: AuthRequest, res: Response, next: NextFunction): void => {
@@ -120,14 +136,23 @@ export function requireCeoOrAdmin() {
       res.status(401).json({ success: false, message: "Unauthorized" });
       return;
     }
-    const roleCode = String(req.user.roleCode || "").trim().toUpperCase();
-    const roleName = String((req.user as any).role?.name || "")
-      .trim()
-      .toUpperCase()
-      .replace(/\s+/g, "_");
-    const administrators = ["CEO", "ADMIN", "ADMINISTRATOR", "SYSADMIN", "SYSTEM_ADMIN", "SYSTEM_ADMINISTRATOR"];
-    if (!administrators.includes(roleCode) && !administrators.includes(roleName)) {
+    if (!isCeoOrPlatformAdministrator(req.user)) {
       res.status(403).json({ success: false, message: "Only the CEO or an administrator may view or manage user access." });
+      return;
+    }
+    next();
+  };
+}
+
+/** Platform-only administration for settings outside the CEO's Accounting scope. */
+export function requirePlatformAdministrator() {
+  return (req: AuthRequest, res: Response, next: NextFunction): void => {
+    if (!req.user) {
+      res.status(401).json({ success: false, message: "Unauthorized" });
+      return;
+    }
+    if (!isPlatformAdministrator(req.user)) {
+      res.status(403).json({ success: false, message: "Only a platform administrator may manage this setting." });
       return;
     }
     next();

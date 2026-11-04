@@ -1,7 +1,7 @@
 // @ts-nocheck
 import express from "express";
 import { authenticate } from "../middleware/authenticate";
-import { requireCeoOrAdmin, requireInternalStaffUser, requireInternalStaffUserOrSelf, requirePermission } from "../middleware/permissionAuth";
+import { requireCeoOrAdmin, requireCeoOrAdminOrSelf, requireInternalStaffUser } from "../middleware/permissionAuth";
 import { UserController } from "../controllers/UserController";
 import { SavedFilterFavoriteController } from "../controllers/SavedFilterFavoriteController";
 
@@ -271,7 +271,7 @@ router.delete("/me/saved-filter-favorites/:presetId", SavedFilterFavoriteControl
  *       401:
  *         description: Unauthorized
  */
-router.get("/:id", requireInternalStaffUserOrSelf(), UserController.getUserById);
+router.get("/:id", requireCeoOrAdminOrSelf(), UserController.getUserById);
 
 /**
  * @swagger
@@ -378,7 +378,7 @@ router.get("/:id", requireInternalStaffUserOrSelf(), UserController.getUserById)
 // Account creation is privilege granting: it returns a temporary password and
 // assigns a role. Guarded strictly -- an INVESTEE account reached this and
 // created an IT_MGR user.
-router.post("/", requireInternalStaffUser(), requirePermission("manage_users"), UserController.createUser);
+router.post("/", requireInternalStaffUser(), requireCeoOrAdmin(), UserController.createUser);
 
 /**
  * @swagger
@@ -487,7 +487,7 @@ router.post("/", requireInternalStaffUser(), requirePermission("manage_users"), 
  *       404:
  *         description: User not found
  */
-router.put("/:id", requireInternalStaffUser(), requirePermission("manage_users"), UserController.updateUser);
+router.put("/:id", requireInternalStaffUser(), requireCeoOrAdmin(), UserController.updateUser);
 
 /**
  * @swagger
@@ -504,7 +504,7 @@ router.put("/:id", requireInternalStaffUser(), requirePermission("manage_users")
  *       404: { description: User not found }
  *       502: { description: Password reset but the email failed }
  */
-router.post("/:id/resend-credentials", requireInternalStaffUser(), requirePermission("manage_users"), UserController.resendCredentials);
+router.post("/:id/resend-credentials", requireInternalStaffUser(), requireCeoOrAdmin(), UserController.resendCredentials);
 
 /**
  * @swagger
@@ -542,6 +542,6 @@ router.post("/:id/resend-credentials", requireInternalStaffUser(), requirePermis
  *         description: User not found
  */
 // Removal is permission-gated. A user with transaction history is deactivated, never permanently deleted.
-router.delete("/:id", requireInternalStaffUser(), requirePermission("manage_users"), UserController.deleteUser);
+router.delete("/:id", requireInternalStaffUser(), requireCeoOrAdmin(), UserController.deleteUser);
 
 export default router;

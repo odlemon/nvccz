@@ -16,9 +16,20 @@ import { prisma } from "../utils/database";
 const router = express.Router();
 router.use(authenticate);
 router.use((req: any, res: any, next: any) => (isExternalPortalUser(req.user) ? res.status(403).json({ success: false, message: "Not available to portal accounts." }) : next()));
+
+export function getAccountingSelfPermissionKeys(user: any): string[] {
+  return [...Object.values(ACC), "accounting.timesheets.view", "accounting.timesheets.manage"]
+    .filter((key) => userHasEffectivePermission(user, key));
+}
+
+router.use((req: any, res: any, next: any) => {
+  if (getAccountingSelfPermissionKeys(req.user).length) return next();
+  return res.status(403).json({ success: false, code: "ACCOUNTING_FORBIDDEN", message: "Your role does not include access to Accounting." });
+});
+
 router.get("/", (req: any, res: any) => {
   const user = req.user;
-  const keys = [...Object.values(ACC), "accounting.timesheets.view", "accounting.timesheets.manage"].filter((k) => userHasEffectivePermission(user, k));
+  const keys = getAccountingSelfPermissionKeys(user);
   res.json({ success: true, data: { userId: user.id, roleCode: user.role?.code || user.roleCode || null, keys } });
 });
 
@@ -26,6 +37,14 @@ router.get("/counts", async (req: any, res: any) => {
   try {
     const user = req.user;
     const can = (k) => userHasEffectivePermission(user, k);
+    const canReadAccounting = [ACC.VIEW, ACC.MANAGE, ACC.LEDGER_VIEW, ACC.LEDGER_POST, ACC.REPORTS, ACC.BANK_REC, ACC.PERIOD_VIEW, ACC.PERIOD_MANAGE, ACC.PERIOD_AUDIT, ACC.TREASURY, ACC.TREASURY_APPROVE, ACC.ACCESS].some(can);
+    // Timesheets-only staff may call this shared navigation endpoint, but its
+    // other counters are sourced from Accounting records. Return no counters
+    // unless the caller has at least one non-timesheet Accounting grant.
+    if (!canReadAccounting) {
+      res.json({ success: true, data: { approvals: null, journals: null, close: null, reconciliation: null, receivables: null, payables: null, investments: null, claims: null } });
+      return;
+    }
     const now = new Date();
     const safe = (p) => p.catch(() => null);
     const [myApprovals, drafts, myDrafts, overdueAr, dueAp, staleBanks, stiDrafts, stiPlacements] = await Promise.all([
@@ -84,6 +103,11 @@ const ACCOUNTING_STAGES = new Set(["PAYMENT_EXECUTION", "INVESTMENT_BOOKING", "M
 router.get("/queue", async (req: any, res: any) => {
   try {
     const user = req.user;
+    const canViewAccountingQueue = [ACC.MANAGE, ACC.LEDGER_POST, ACC.TREASURY_APPROVE, ACC.ACCESS].some((key) => userHasEffectivePermission(user, key));
+    if (!canViewAccountingQueue) {
+      res.status(403).json({ success: false, code: "ACCOUNTING_FORBIDDEN", message: "You do not have access to the Accounting approval queue." });
+      return;
+    }
     const items: any[] = [];
     const approvals = await prisma.approval.findMany({
       where: { approverId: user.id, status: "PENDING", request: { status: "PENDING" } },

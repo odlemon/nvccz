@@ -1,7 +1,6 @@
 // @ts-nocheck
 import { Router } from "express";
 import { authenticate } from "../middleware/authenticate";
-import { authorize } from "../middleware/permissionAuth";
 import { userHasEffectivePermission } from "../config/cfoModulePermissions";
 import {
   requireTaxReturnPackApprove,
@@ -11,13 +10,13 @@ import {
 import { TaxReturnPackController } from "../controllers/TaxReturnPackController";
 
 const router = Router();
-const gpRoles = ["admin", "fund_manager", "cfo", "analyst"];
-
 router.use(authenticate);
-// tax returns are prepared in Accounting as well as by the fund team: either the GP roles or an accounting permission
-const gpOnly = authorize(gpRoles);
-const ACCOUNTING_READ = ["view_accounting", "manage_accounting", "manage_ledger", "view_financial_reports"];
-router.use((req: any, res: any, next: any) => (ACCOUNTING_READ.some((k) => userHasEffectivePermission(req.user, k)) ? next() : gpOnly(req, res, next)));
+// Tax return packs are an Accounting surface. A Portfolio role or another GP
+// title alone does not grant access; every route remains behind an Accounting key.
+const ACCOUNTING_TAX_KEYS = ["view_accounting", "manage_accounting", "view_financial_reports"];
+router.use((req: any, res: any, next: any) => (ACCOUNTING_TAX_KEYS.some((k) => userHasEffectivePermission(req.user, k))
+  ? next()
+  : res.status(403).json({ success: false, code: "ACCOUNTING_FORBIDDEN", message: "Your role does not include tax compliance in Accounting." })));
 
 router.get("/", TaxReturnPackController.list);
 router.post("/", requireTaxReturnPackCompile, TaxReturnPackController.create);

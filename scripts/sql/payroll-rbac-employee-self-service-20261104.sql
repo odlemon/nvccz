@@ -18,7 +18,8 @@ SET hr_role.`permissions` = JSON_ARRAY_APPEND(
   '$',
   JSON_OBJECT('name', 'payroll.reports.manage', 'value', TRUE)
 )
-WHERE UPPER(COALESCE(hr_role.`code`, '')) = 'HR_MGR'
+WHERE (UPPER(COALESCE(hr_role.`code`, '')) = 'HR_MGR'
+       OR LOWER(TRIM(COALESCE(hr_role.`name`, ''))) IN ('hr manager', 'human resources manager'))
   AND JSON_SEARCH(
     COALESCE(hr_role.`permissions`, JSON_ARRAY()),
     'one', 'payroll.reports.manage', NULL, '$[*].name'
@@ -67,7 +68,8 @@ SELECT ROW_COUNT() AS role_rows_updated;
 -- Verify: this result must be empty.
 SELECT hr_role.`name`, hr_role.`code`
 FROM `roles` AS hr_role
-WHERE UPPER(COALESCE(hr_role.`code`, '')) = 'HR_MGR'
+WHERE (UPPER(COALESCE(hr_role.`code`, '')) = 'HR_MGR'
+       OR LOWER(TRIM(COALESCE(hr_role.`name`, ''))) IN ('hr manager', 'human resources manager'))
   AND JSON_SEARCH(
     COALESCE(hr_role.`permissions`, JSON_ARRAY()),
     'one', 'payroll.reports.manage', NULL, '$[*].name'

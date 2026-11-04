@@ -10,6 +10,7 @@ export class CurrencyController {
   async createCurrency(req: AuthRequest, res: Response, next: NextFunction) {
     try {
       const { code, name, symbol, isDefault } = req.body;
+      const normalizedCode = String(code || "").trim().toUpperCase();
 
       // Validation
       if (!code || !name || !symbol) {
@@ -20,9 +21,16 @@ export class CurrencyController {
         return;
       }
 
+      if (normalizedCode === "ZWL") {
+        return res.status(400).json({
+          success: false,
+          message: "ZWL is retired and cannot be added as an Accounting currency"
+        });
+      }
+
       // Check if currency code already exists
       const existingCurrency = await prisma.currency.findUnique({
-        where: { code: code.toUpperCase() }
+        where: { code: normalizedCode }
       });
 
       if (existingCurrency) {
@@ -42,7 +50,7 @@ export class CurrencyController {
 
       const currency = await prisma.currency.create({
         data: {
-          code: code.toUpperCase(),
+          code: normalizedCode,
           name,
           symbol,
           isDefault: isDefault || false
@@ -71,6 +79,9 @@ export class CurrencyController {
       const { isActive, isDefault } = req.query;
       
       const where: any = {};
+      // ZWL is a retired currency. Keep its database row for historical transaction relations,
+      // but do not expose it as a configurable currency or selectable option in Accounting.
+      where.code = { not: "ZWL" };
       
       if (isActive !== undefined) {
         where.isActive = isActive === 'true';
@@ -118,8 +129,8 @@ export class CurrencyController {
     try {
       const { id } = req.params;
 
-      const currency = await prisma.currency.findUnique({
-        where: { id }
+      const currency = await prisma.currency.findFirst({
+        where: { id, code: { not: "ZWL" } }
       });
 
       if (!currency) {
@@ -150,12 +161,26 @@ export class CurrencyController {
       const { id } = req.params;
       const { code, name, symbol, isActive, isDefault } = req.body;
 
+      if (code !== undefined && String(code).trim().toUpperCase() === "ZWL") {
+        return res.status(400).json({
+          success: false,
+          message: "ZWL is retired and cannot be configured as an Accounting currency"
+        });
+      }
+
       // Check if currency exists
       const existingCurrency = await prisma.currency.findUnique({
         where: { id }
       });
 
       if (!existingCurrency) {
+        return res.status(404).json({
+          success: false,
+          message: "Currency not found"
+        });
+      }
+
+      if (existingCurrency.code === "ZWL") {
         return res.status(404).json({
           success: false,
           message: "Currency not found"
@@ -232,6 +257,13 @@ export class CurrencyController {
         });
       }
 
+      if (currency.code === "ZWL") {
+        return res.status(404).json({
+          success: false,
+          message: "Currency not found"
+        });
+      }
+
       // Check if currency is in use
       const expenseCount = await prisma.expense.count({
         where: { currencyId: id }
@@ -269,7 +301,7 @@ export class CurrencyController {
   async getDefaultCurrency(req: AuthRequest, res: Response) {
     try {
       const currency = await prisma.currency.findFirst({
-        where: { isDefault: true }
+        where: { isDefault: true, code: { not: "ZWL" } }
       });
 
       if (!currency) {
@@ -311,6 +343,13 @@ export class CurrencyController {
         });
       }
 
+      if (currency.code === "ZWL") {
+        return res.status(404).json({
+          success: false,
+          message: "Currency not found"
+        });
+      }
+
       // Unset current default
       await prisma.currency.updateMany({
         where: { isDefault: true },
@@ -338,4 +377,4 @@ export class CurrencyController {
   }
 }
 
-export const currencyController = new CurrencyController(); 
+export const currencyController = new CurrencyController();

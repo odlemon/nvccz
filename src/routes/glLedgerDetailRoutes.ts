@@ -238,7 +238,7 @@ router.get("/", GLLedgerDetailController.generateGLLedgerDetail);
  *                           type: string
  *                         name:
  *                           type: string
- *                           example: "Main Bank Account - ZWL"
+ *                           example: "Main Bank Account - ZIG"
  *                         accountNumber:
  *                           type: string
  *                           example: "1100-001"

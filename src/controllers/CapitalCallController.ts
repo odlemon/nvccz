@@ -16,7 +16,7 @@ export class CapitalCallController {
       const userId = req.user?.id;
       if (!userId) return res.status(401).json({ success: false, message: "Unauthorized" });
 
-      const { callPercent, paymentDueDate, bankInstructions, transactionDate } = req.body || {};
+      const { callPercent, targetAmount, paymentDueDate, bankInstructions, transactionDate, purpose } = req.body || {};
       if (bankInstructions == null || String(bankInstructions).trim() === "") {
         return res.status(400).json({ success: false, message: "bankInstructions is required" });
       }
@@ -24,20 +24,70 @@ export class CapitalCallController {
       const data = await CapitalCallService.initiate({
         fundId,
         callPercent,
+        targetAmount,
         paymentDueDate: parseDateOnly(paymentDueDate, "paymentDueDate"),
         bankInstructions: String(bankInstructions),
         transactionDate: parseDateOnly(transactionDate, "transactionDate"),
+        purpose: String(purpose || ""),
         createdById: userId,
       });
 
       return res.status(201).json({
         success: true,
-        message: "Capital call initiated; journal entry posted (Dr 1210 / Cr 3010).",
+        message: "Capital call draft created with LP allocation snapshots. It is not posted until an independent approver approves it.",
         data,
       });
     } catch (e: any) {
       return res.status(400).json({ success: false, message: e?.message || "Error" });
     }
+  }
+
+  static async preview(req: Request, res: Response) {
+    try {
+      const data = await CapitalCallService.previewAllocation({ fundId: req.params.fundId, callPercent: req.body?.callPercent, targetAmount: req.body?.targetAmount });
+      return res.json({ success: true, data });
+    } catch (e: any) { return res.status(400).json({ success: false, message: e?.message || "Error" }); }
+  }
+
+  static async updateDraft(req: Request, res: Response) {
+    try {
+      const userId = req.user?.id; if (!userId) return res.status(401).json({ success: false, message: "Unauthorized" });
+      const body = req.body || {};
+      const data = await CapitalCallService.updateDraft({ fundId: req.params.fundId, capitalCallId: req.params.capitalCallId, userId, callPercent: body.callPercent, paymentDueDate: parseDateOnly(body.paymentDueDate, "paymentDueDate"), transactionDate: parseDateOnly(body.transactionDate, "transactionDate"), bankInstructions: String(body.bankInstructions || ""), purpose: String(body.purpose || "") });
+      return res.json({ success: true, message: "Rejected capital call updated as a draft; submit it again for approval.", data });
+    } catch (e: any) { return res.status(400).json({ success: false, message: e?.message || "Error" }); }
+  }
+
+  static async submitForApproval(req: Request, res: Response) {
+    try {
+      const userId = req.user?.id; if (!userId) return res.status(401).json({ success: false, message: "Unauthorized" });
+      const data = await CapitalCallService.submitForApproval(req.params.fundId, req.params.capitalCallId, userId);
+      return res.json({ success: true, message: "Capital call submitted for independent approval.", data });
+    } catch (e: any) { return res.status(400).json({ success: false, message: e?.message || "Error" }); }
+  }
+
+  static async approve(req: Request, res: Response) {
+    try {
+      const userId = req.user?.id; if (!userId) return res.status(401).json({ success: false, message: "Unauthorized" });
+      const data = await CapitalCallService.approve(req.params.fundId, req.params.capitalCallId, userId);
+      return res.json({ success: true, message: "Capital call approved and journal entry posted.", data });
+    } catch (e: any) { return res.status(400).json({ success: false, message: e?.message || "Error" }); }
+  }
+
+  static async reject(req: Request, res: Response) {
+    try {
+      const userId = req.user?.id; if (!userId) return res.status(401).json({ success: false, message: "Unauthorized" });
+      const data = await CapitalCallService.reject(req.params.fundId, req.params.capitalCallId, userId, String(req.body?.reason || ""));
+      return res.json({ success: true, message: "Capital call rejected with a recorded reason.", data });
+    } catch (e: any) { return res.status(400).json({ success: false, message: e?.message || "Error" }); }
+  }
+
+  static async addActivityNote(req: Request, res: Response) {
+    try {
+      const userId = req.user?.id; if (!userId) return res.status(401).json({ success: false, message: "Unauthorized" });
+      const data = await CapitalCallService.addActivityNote(req.params.fundId, req.params.capitalCallId, userId, String(req.body?.note || ""));
+      return res.json({ success: true, message: "Activity note saved.", data });
+    } catch (e: any) { return res.status(400).json({ success: false, message: e?.message || "Error" }); }
   }
 
   static async list(req: Request, res: Response) {
@@ -84,7 +134,7 @@ export class CapitalCallController {
   static async sendNotices(req: Request, res: Response) {
     try {
       const { fundId, capitalCallId } = req.params;
-      const data = await CapitalCallService.sendNotices(fundId, capitalCallId);
+      const data = await CapitalCallService.sendNotices(fundId, capitalCallId, req.user?.id);
       return res.json({
         success: true,
         message:

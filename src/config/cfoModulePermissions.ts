@@ -20,6 +20,8 @@ export const CFO_MODULE_PERMISSIONS: PermissionEntry[] = [
   { name: "accounting.period_lock.manage", value: true },
   { name: "accounting.period_lock.override", value: true },
   { name: "accounting.period_lock.audit_view", value: true },
+  { name: "accounting.treasury.manage", value: true },
+  { name: "accounting.treasury.approve", value: true },
   { name: "accounting.timesheets.view", value: true },
   { name: "accounting.timesheets.manage", value: true },
   { name: "view_business_operations", value: true },
@@ -31,6 +33,34 @@ export const CFO_MODULE_PERMISSIONS: PermissionEntry[] = [
 ];
 
 const CFO_PERMISSION_NAMES = new Set(CFO_MODULE_PERMISSIONS.map((p) => p.name));
+
+/** Accounting permissions are the bounded grant set the CEO receives under the task's full Accounting rule. */
+export const ACCOUNTING_PERMISSION_NAMES = new Set([
+  "view_accounting", "manage_accounting", "view_ledger", "manage_ledger", "view_financial_reports",
+  "manage_financial_reports", "bank_reconciliation", "accounting.period_lock.view", "accounting.period_lock.manage",
+  "accounting.period_lock.override", "accounting.period_lock.audit_view", "accounting.treasury.manage",
+  "accounting.treasury.approve", "accounting.timesheets.view", "accounting.timesheets.manage", "accounting.access.manage",
+]);
+
+export function isCeo(user: any): boolean {
+  if (!user) return false;
+  const code = String(user.roleCode || user.role?.code || "").trim().toUpperCase();
+  const name = String(user.role?.name || "").trim().toUpperCase().replace(/\\s+/g, "_");
+  return code === "CEO" || name === "CEO";
+}
+
+const PLATFORM_ADMIN_IDENTITIES = new Set(["ADMIN", "ADMINISTRATOR", "SYSADMIN", "SYSTEM_ADMIN", "SYSTEM_ADMINISTRATOR", "SUPER_ADMIN", "SUPERADMIN"]);
+
+export function isPlatformAdministrator(user: any): boolean {
+  if (!user) return false;
+  const code = String(user.roleCode || user.role?.code || "").trim().toUpperCase();
+  const name = String(user.role?.name || "").trim().toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_|_$/g, "");
+  return PLATFORM_ADMIN_IDENTITIES.has(code) || PLATFORM_ADMIN_IDENTITIES.has(name);
+}
+
+export function isCeoOrPlatformAdministrator(user: any): boolean {
+  return isCeo(user) || isPlatformAdministrator(user);
+}
 
 export function isCfoUser(user: any): boolean {
   if (!user) return false;
@@ -68,13 +98,12 @@ export function userHasEffectivePermission(user: any, permissionName: string): b
   // User Master: a person's procurement function / access profile can only narrow what their role grants.
   if (!procurementScopeAllows(user, permissionName)) return false;
   // Platform administrators are intentionally not required to carry every
-  // module-specific permission row. Treat the explicit admin/super-admin
-  // identity as an effective grant so accounting navigation and its guarded
-  // read endpoints stay consistent with the administrator role. The generic
-  // helper uses substring matching, which would also classify "Payroll
-  // Administrator" as a platform admin; Payroll needs exact role identity.
+  // Platform administrator grants are based on exact role identities. Payroll's
+  // business administrator role is intentionally excluded from that global grant.
   const isPayrollPermission = permissionName.startsWith("payroll.");
-  if (isPayrollPermission ? isPayrollPlatformAdministrator(user) : isAdminViewer(user)) return true;
+  if (isPayrollPermission ? isPayrollPlatformAdministrator(user) : isPlatformAdministrator(user)) return true;
+  // The CEO receives full Accounting access only.
+  if (!isPayrollPermission && isCeo(user) && ACCOUNTING_PERMISSION_NAMES.has(permissionName)) return true;
   // Payroll policies are module-scoped overlays. When a user has an assigned
   // Payroll role, its active grants are authoritative for payroll.* only; their
   // platform Role remains untouched and continues governing other modules.
