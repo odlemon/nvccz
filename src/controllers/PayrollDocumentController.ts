@@ -55,6 +55,7 @@ export class PayrollDocumentController {
         entityLabel: doc.name,
         detail: `${doc.category} · ${doc.classification}`,
         actor,
+        request: req,
       })
       res.status(201).json({ success: true, data: doc, message: "Document uploaded" })
     } catch (e: any) {
@@ -74,6 +75,7 @@ export class PayrollDocumentController {
         entityLabel: doc.name,
         detail: `Downloaded (${doc.classification})`,
         actor,
+        request: req,
       })
       res.setHeader("Content-Type", doc.mimeType || "application/octet-stream")
       res.setHeader(
@@ -93,6 +95,7 @@ export class PayrollDocumentController {
           entityLabel: e.doc.name,
           detail: e.message,
           actor,
+          request: req,
         })
       }
       res.status(e?.status || 500).json({

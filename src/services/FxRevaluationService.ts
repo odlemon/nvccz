@@ -14,10 +14,11 @@ import { prisma } from "../utils/database";
 import { baseContext, lineBaseRate } from "../utils/baseCurrencyAmounts";
 import { buildJournalEntryWhereForGlReporting } from "../utils/journalEntryReportingFilter";
 import { assignNextAuditIdAndCreateJournal } from "./AuditTrailSequenceService";
+import { configuredChartOfAccountsNumber, COA_KEYS } from "../config/chartOfAccountsMapping";
 
 const r2 = (x: number) => Math.round(x * 100) / 100;
 const fail = (message: string, statusCode = 400) => Object.assign(new Error(message), { statusCode });
-const FX_ACCOUNT_NO = "4050";
+const FX_ACCOUNT_NO = configuredChartOfAccountsNumber(COA_KEYS.UNREALIZED_GAIN, "4050");
 /** A revaluation line's description names its currency, so the next run knows what it already booked. */
 const tagOf = (code: string) => `FX revaluation (${code})`;
 

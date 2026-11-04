@@ -3,11 +3,19 @@ import { Response } from "express";
 import { AuthRequest } from "../middleware/authenticate";
 import { ResponseHelper } from "../utils/responseHelper";
 import { CashbookReconciliationSessionService } from "../services/CashbookReconciliationSessionService";
+import { userHasEffectivePermission } from "../config/cfoModulePermissions";
+
+function requireBankReconciliation(req: AuthRequest, res: Response): boolean {
+  if (userHasEffectivePermission(req.user, "bank_reconciliation")) return true;
+  res.status(403).json({ success: false, message: "Bank reconciliation permission is required." });
+  return false;
+}
 
 export class CashbookReconciliationSessionController {
   /** GET /api/cashbook/reconciliation/banks/:bankId/entries?asOf=&includeReconciled= */
   static async listEntries(req: AuthRequest, res: Response) {
     try {
+      if (!requireBankReconciliation(req, res)) return;
       const { bankId } = req.params;
       const { asOf, includeReconciled } = req.query;
       if (!asOf) {
@@ -28,6 +36,7 @@ export class CashbookReconciliationSessionController {
   /** GET /api/cashbook/reconciliation/banks/:bankId/sessions */
   static async listSessions(req: AuthRequest, res: Response) {
     try {
+      if (!requireBankReconciliation(req, res)) return;
       const { bankId } = req.params;
       const data = await CashbookReconciliationSessionService.listForBank(bankId);
       return ResponseHelper.success(res, "Reconciliation sessions retrieved", data);
@@ -42,6 +51,7 @@ export class CashbookReconciliationSessionController {
   /** POST /api/cashbook/reconciliation/banks/:bankId/sessions */
   static async createDraft(req: AuthRequest, res: Response) {
     try {
+      if (!requireBankReconciliation(req, res)) return;
       const { bankId } = req.params;
       const b = req.body ?? {};
       if (!b.statementDate || b.statementEndBalance === undefined || b.statementEndBalance === null) {
@@ -87,6 +97,7 @@ export class CashbookReconciliationSessionController {
   /** GET /api/cashbook/reconciliation/sessions/:sessionId */
   static async getById(req: AuthRequest, res: Response) {
     try {
+      if (!requireBankReconciliation(req, res)) return;
       const row = await CashbookReconciliationSessionService.getById(req.params.sessionId);
       if (!row) return ResponseHelper.notFound(res, "Reconciliation session not found");
       return ResponseHelper.success(res, "Reconciliation session retrieved", row);
@@ -99,6 +110,7 @@ export class CashbookReconciliationSessionController {
   /** PATCH /api/cashbook/reconciliation/sessions/:sessionId */
   static async updateDraft(req: AuthRequest, res: Response) {
     try {
+      if (!requireBankReconciliation(req, res)) return;
       const b = req.body ?? {};
       const lines =
         b.lines === undefined
@@ -163,6 +175,7 @@ export class CashbookReconciliationSessionController {
   /** POST /api/cashbook/reconciliation/sessions/:sessionId/finish */
   static async finish(req: AuthRequest, res: Response) {
     try {
+      if (!requireBankReconciliation(req, res)) return;
       const data = await CashbookReconciliationSessionService.finish({
         sessionId: req.params.sessionId,
         userId: req.user!.id,
@@ -171,6 +184,10 @@ export class CashbookReconciliationSessionController {
     } catch (error: any) {
       console.error("CashbookReconciliationSessionController.finish:", error);
       const msg = error?.message || "Failed to finish reconciliation";
+      if (Number.isInteger(error?.statusCode)) return ResponseHelper.error(res, msg, undefined, error.statusCode, { code: error?.code });
+      // A period lock is an expected business-rule refusal, not an internal server failure.
+      // 423 communicates that the operation is blocked by the current accounting-period state.
+      if (error?.code === "PERIOD_LOCK_REJECTED") return ResponseHelper.error(res, msg, undefined, 423, { code: error.code });
       if (
         msg.includes("Only draft") ||
         msg.includes("openingBalance") ||
@@ -190,8 +207,10 @@ export class CashbookReconciliationSessionController {
   /** POST /api/cashbook/reconciliation/sessions/:sessionId/discard */
   static async discard(req: AuthRequest, res: Response) {
     try {
+      if (!requireBankReconciliation(req, res)) return;
       const data = await CashbookReconciliationSessionService.discard({
         sessionId: req.params.sessionId,
+        userId: req.user!.id,
       });
       return ResponseHelper.success(res, "Draft reconciliation discarded", data);
     } catch (error: any) {

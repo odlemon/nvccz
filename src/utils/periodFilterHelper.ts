@@ -42,9 +42,11 @@ export function parsePeriodToDateRange(periodType: PeriodType, periodValue: stri
         throw new Error(`Invalid month. Must be between 01-12, got: ${month}`);
       }
 
-      startDate = new Date(year, month - 1, 1, 0, 0, 0, 0);
+      // Period values are calendar dates. Build them in UTC so the selected
+      // day does not shift to the previous date on UTC+ time-zone servers.
+      startDate = new Date(Date.UTC(year, month - 1, 1, 0, 0, 0, 0));
       // Get last day of month
-      endDate = new Date(year, month, 0, 23, 59, 59, 999);
+      endDate = new Date(Date.UTC(year, month, 0, 23, 59, 59, 999));
       break;
     }
 
@@ -63,11 +65,11 @@ export function parsePeriodToDateRange(periodType: PeriodType, periodValue: stri
 
       // Calculate start month (Q1=Jan, Q2=Apr, Q3=Jul, Q4=Oct)
       const startMonth = (quarter - 1) * 3;
-      startDate = new Date(year, startMonth, 1, 0, 0, 0, 0);
+      startDate = new Date(Date.UTC(year, startMonth, 1, 0, 0, 0, 0));
       
       // Calculate end month (Q1=Mar, Q2=Jun, Q3=Sep, Q4=Dec)
       const endMonth = startMonth + 2;
-      endDate = new Date(year, endMonth + 1, 0, 23, 59, 59, 999);
+      endDate = new Date(Date.UTC(year, endMonth + 1, 0, 23, 59, 59, 999));
       break;
     }
 
@@ -79,8 +81,8 @@ export function parsePeriodToDateRange(periodType: PeriodType, periodValue: stri
       }
       const year = parseInt(match[1], 10);
       
-      startDate = new Date(year, 0, 1, 0, 0, 0, 0); // January 1
-      endDate = new Date(year, 11, 31, 23, 59, 59, 999); // December 31
+      startDate = new Date(Date.UTC(year, 0, 1, 0, 0, 0, 0)); // January 1
+      endDate = new Date(Date.UTC(year, 11, 31, 23, 59, 59, 999)); // December 31
       break;
     }
 

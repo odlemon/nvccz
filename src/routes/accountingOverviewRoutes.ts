@@ -9,6 +9,7 @@
 import express from "express";
 import { authenticate } from "../middleware/authenticate";
 import { prisma } from "../utils/database";
+import { COA_KEYS, resolveChartOfAccountsKey } from "../config/chartOfAccountsMapping";
 import { buildJournalEntryWhereForGlReporting } from "../utils/journalEntryReportingFilter";
 
 const router = express.Router();
@@ -43,9 +44,8 @@ async function pnlByMonth(currencyId: string, from: string, to: string) {
   return [...by.values()].sort((a, b) => a.month.localeCompare(b.month)).map((m) => ({ month: m.month, revenue: r2(m.revenue), expenses: r2(m.expenses), netIncome: r2(m.revenue - m.expenses) }));
 }
 
-async function balanceOf(accountNo: string, currencyId: string, upto: Date) {
-  const acc = await prisma.chartOfAccounts.findUnique({ where: { accountNo }, select: { id: true, accountNo: true, accountName: true } });
-  if (!acc) return null;
+async function balanceOf(accountKey: keyof typeof COA_KEYS, currencyId: string, upto: Date) {
+  const acc = await resolveChartOfAccountsKey(prisma, COA_KEYS[accountKey]);
   const agg = await prisma.journalEntryLine.aggregate({ where: { chartOfAccountId: acc.id, journalEntry: buildJournalEntryWhereForGlReporting({ lte: upto }, currencyId) }, _sum: { debitAmount: true, creditAmount: true } });
   return { account: `${acc.accountNo} ${acc.accountName}`, debitBalance: r2(n(agg._sum.debitAmount) - n(agg._sum.creditAmount)) };
 }
@@ -70,8 +70,8 @@ router.get("/", async (req: any, res: any) => {
     for (const c of cash) byCurrency[c.currency] = r2((byCurrency[c.currency] || 0) + c.balance);
 
     const [ar, ap, openInv, overdueInv, openBills, dueBills, ytd, ly, months, drafts, approvals, recent, integrity] = await Promise.all([
-      balanceOf("1200", base.id, upto),
-      balanceOf("2000", base.id, upto),
+      balanceOf("ACCOUNTS_RECEIVABLE", base.id, upto),
+      balanceOf("ACCOUNTS_PAYABLE", base.id, upto),
       prisma.invoice.aggregate({ where: { status: { in: ["SENT", "PARTIALLY_PAID", "OVERDUE"] } }, _count: { _all: true } }),
       prisma.invoice.count({ where: { status: { in: ["SENT", "PARTIALLY_PAID", "OVERDUE"] }, dueDate: { lt: new Date(`${today}T00:00:00Z`) } } }),
       prisma.procurementInvoice.count({ where: { status: "APPROVED", paymentStatus: { not: "PAID" } } }),

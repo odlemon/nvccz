@@ -6,9 +6,14 @@ import { PrismaClient, Decimal } from '@prisma/client';
 import { prisma } from '../utils/database';
 import ControlAccountIntegrationService from './ControlAccountIntegrationService';
 import VATService from './VATService';
-import { createJournalEntryWithAuditSequence } from './AuditTrailSequenceService';
+import { assignNextAuditIdAndCreateJournal, createJournalEntryWithAuditSequence } from './AuditTrailSequenceService';
 import PeriodLockService from './PeriodLockService';
 import { vatInputAccount as resolveVatInput, vatOutputAccount as resolveVatOutput } from '../utils/vatAccounts';
+import { configuredChartOfAccountsNumber, COA_KEYS, reportingBucketAccountNo } from '../config/chartOfAccountsMapping';
+
+const CASHBOOK_AR_NO = configuredChartOfAccountsNumber(COA_KEYS.ACCOUNTS_RECEIVABLE, '1200');
+const CASHBOOK_AP_NO = configuredChartOfAccountsNumber(COA_KEYS.ACCOUNTS_PAYABLE, '2000');
+const CASHBOOK_REVENUE_NO = configuredChartOfAccountsNumber(COA_KEYS.SALES_REVENUE, '4000');
 
 export interface CreateCashReceiptParams {
   bankId: string;
@@ -70,6 +75,32 @@ export interface BatchPostResult {
 }
 
 export class CashbookService {
+  /** Supplier settlements debit the AP control account and credit the selected bank in full.
+   * Allocation to individual bills is a separate operation and can occur after posting. */
+  private static async postSupplierPaymentInTransaction(tx: any, entry: any, bank: any, userId: string, journalHeaderDescription?: string | null) {
+    const bankGlId = bank?.glAccountId ?? bank?.glAccount?.id;
+    const currencyId = bank?.currency?.id;
+    if (!bankGlId || !currencyId) throw new Error('Bank account must have a ledger account and currency.');
+    const payable = await tx.chartOfAccounts.findFirst({ where: { accountNo: CASHBOOK_AP_NO, isActive: true } });
+    if (!payable) throw new Error(`Accounts Payable account (${CASHBOOK_AP_NO}) not found. Please configure the payable account.`);
+    if (payable.id === bankGlId) throw new Error('Bank and Accounts Payable must use different ledger accounts.');
+
+    const journalEntry = await assignNextAuditIdAndCreateJournal(tx, {
+      transactionDate: entry.transactionDate,
+      referenceNumber: `CB-${entry.id.substring(entry.id.length - 8).toUpperCase()}`,
+      description: journalHeaderDescription?.trim() || `Bank Payment: ${entry.description}`,
+      totalAmount: entry.amount,
+      currencyId,
+      status: 'POSTED',
+      createdById: userId,
+    }, { source: 'API' });
+    await tx.journalEntryLine.createMany({ data: [
+      { journalEntryId: journalEntry.id, chartOfAccountId: payable.id, debitAmount: entry.amount, creditAmount: new Decimal(0), description: `Payment to: ${entry.description}` },
+      { journalEntryId: journalEntry.id, chartOfAccountId: bankGlId, debitAmount: new Decimal(0), creditAmount: entry.amount, description: `Bank payment: ${entry.description}` },
+    ] });
+    const transaction = await tx.cashbookEntry.update({ where: { id: entry.id }, data: { status: 'POSTED', journalEntryId: journalEntry.id } });
+    return { transaction, journalEntry };
+  }
   
   /**
    * Create Cash Receipt (Money In)
@@ -232,6 +263,21 @@ export class CashbookService {
         actionType: 'CREATE_CASH_PAYMENT',
       };
       await PeriodLockService.assertBankAndGlOpenForCashbookPayment(lockCtx);
+
+      if (params.counterpartyType === 'SUPPLIER' && params.vendorId) {
+        const posted = await prisma.$transaction(async (tx) => {
+          const entry = await tx.cashbookEntry.create({ data: {
+            bankId: params.bankId, transactionDate: params.transactionDate, type: 'PAYMENT',
+            amount: new Decimal(params.amount), reference: params.reference, description: params.description,
+            status: 'PENDING', counterpartyType: 'SUPPLIER', vendorId: params.vendorId, createdById: params.createdById,
+          } });
+          return CashbookService.postSupplierPaymentInTransaction(tx, entry, bank, params.createdById, params.journalHeaderDescription);
+        }, { maxWait: 10000, timeout: 30000 });
+        const controlAccountResult = await ControlAccountIntegrationService.applySupplierPayment(
+          posted.transaction.id, params.vendorId, params.amount, params.createdById, false
+        ).catch(() => null);
+        return { ...posted, controlAccountResult, success: true, message: 'Cash payment created and posted to the general ledger. Allocate it to bills when ready.' };
+      }
       
       // 3. Calculate VAT (standard code 15% / 15.5% → 15.5%)
       const vatRate = VATService.standardRateFromVatCode(params.vatCode);
@@ -258,11 +304,10 @@ export class CashbookService {
       
       console.log(`✅ Cash Payment created: ${transaction.id}`);
       
-      // 5. For SUPPLIER and CUSTOMER payments, keep as PENDING to allow allocations before posting
-      // GL payments can be auto-posted if needed
+      // Customer refunds keep the existing allocation workflow; standard GL payments post here.
       let updatedTransaction;
       let postedJournalFromCreate: any = null;
-      if (params.counterpartyType === 'SUPPLIER' || params.counterpartyType === 'CUSTOMER') {
+      if (params.counterpartyType === 'CUSTOMER') {
         // Keep payment as PENDING - user must allocate and post manually
         updatedTransaction = transaction;
         console.log(`ℹ️  Payment kept as PENDING - allocate to invoices before posting`);
@@ -293,23 +338,7 @@ export class CashbookService {
         });
       }
       
-      // 7. Apply Control Account Integration for supplier payments
-      let controlAccountResult = null;
-      if (params.counterpartyType === 'SUPPLIER' && params.vendorId) {
-        try {
-          controlAccountResult = await ControlAccountIntegrationService.applySupplierPayment(
-            updatedTransaction.id,
-            params.vendorId,
-            params.amount,
-            params.createdById,
-            false // Set to true for auto-allocation
-          );
-          console.log(`📊 Control Account Integration: ${controlAccountResult.message}`);
-        } catch (error: any) {
-          console.warn(`⚠️ Control Account Integration failed (non-critical): ${error.message}`);
-          // Don't fail the transaction if control account integration fails
-        }
-      }
+      const controlAccountResult = null;
       
       return {
         transaction: updatedTransaction,
@@ -358,16 +387,13 @@ export class CashbookService {
         where: { cashbookEntryId: transactionId }
       });
       
-      // Attach allocations to transaction object
-      (transaction as any).allocations = allocations;
-      console.log(`📋 Allocations found: ${allocations.length} for transaction ${transactionId}`);
-      
       if (!transaction) {
         throw new Error(`Transaction not found: ${transactionId}`);
       }
+      (transaction as any).allocations = allocations;
       
-      if (transaction.status === 'POSTED') {
-        throw new Error('Transaction already posted');
+      if (transaction.status !== 'PENDING') {
+        throw new Error('Only a pending transaction can be posted');
       }
 
       const postLockCtx = {
@@ -385,11 +411,20 @@ export class CashbookService {
         ...postLockCtx,
         actionType: 'POST_CASHBOOK',
       });
+
+      if (transaction.type === 'PAYMENT' && transaction.counterpartyType === 'SUPPLIER') {
+        const posted = await prisma.$transaction(async (tx) => {
+          await tx.$queryRaw`SELECT id FROM cashbook_entries WHERE id = ${transactionId} FOR UPDATE`;
+          const current = await tx.cashbookEntry.findUnique({ where: { id: transactionId }, include: { bank: { include: { glAccount: true, currency: true } } } });
+          if (!current || current.status !== 'PENDING') throw new Error('Only a pending transaction can be posted');
+          return CashbookService.postSupplierPaymentInTransaction(tx, current, current.bank, userId);
+        }, { maxWait: 10000, timeout: 30000 });
+        return { ...posted, success: true, message: 'Transaction posted successfully; allocation to bills can be completed separately.' };
+      }
       
-      // 2. Validate multi-line allocation for PAYMENT transactions
-      // For SUPPLIER and CUSTOMER payments, ensure all allocations sum to the payment amount
+      // Customer refunds retain the existing allocation requirement.
       if (transaction.type === 'PAYMENT' && 
-          (transaction.counterpartyType === 'SUPPLIER' || transaction.counterpartyType === 'CUSTOMER')) {
+          transaction.counterpartyType === 'CUSTOMER') {
         
         const allocations = transaction.allocations || [];
         const totalAllocated = allocations.reduce((sum, alloc) => 
@@ -415,7 +450,7 @@ export class CashbookService {
       );
       
       // 4. Update transaction status
-      await prisma.cashbookEntry.update({
+      const postedTransaction = await prisma.cashbookEntry.update({
         where: { id: transactionId },
         data: {
           status: 'POSTED',
@@ -426,7 +461,7 @@ export class CashbookService {
       console.log(`✅ Transaction posted: ${transactionId} -> ${journalEntry.id}`);
       
       return {
-        transaction,
+        transaction: postedTransaction,
         journalEntry,
         success: true,
         message: 'Transaction posted successfully'
@@ -627,6 +662,51 @@ export class CashbookService {
   /**
    * Get Cashbook Entries with Filters
    */
+  private static cashbookEntriesWhere(filters: {
+    bankId?: string; currencyId?: string; transactionType?: string; status?: string;
+    dateFrom?: Date; dateTo?: Date; search?: string;
+  } = {}): any {
+    const where: any = { originalTransactionId: null };
+    if (filters.bankId) where.bankId = filters.bankId;
+    if (filters.currencyId) where.bank = { currencyId: filters.currencyId };
+    if (filters.transactionType) where.type = filters.transactionType;
+    if (filters.status) where.status = filters.status;
+    if (filters.dateFrom || filters.dateTo) {
+      where.transactionDate = {};
+      if (filters.dateFrom) where.transactionDate.gte = filters.dateFrom;
+      if (filters.dateTo) where.transactionDate.lte = filters.dateTo;
+    }
+    const search = filters.search?.trim();
+    if (search) where.OR = [
+      { reference: { contains: search } }, { description: { contains: search } },
+      { customer: { name: { contains: search } } }, { vendor: { name: { contains: search } } },
+      { glAccount: { accountNo: { contains: search } } }, { glAccount: { accountName: { contains: search } } },
+      { bank: { name: { contains: search } } },
+    ];
+    return where;
+  }
+
+  static async getCashbookEntriesPage(filters: {
+    bankId?: string; currencyId?: string; transactionType?: string; status?: string;
+    dateFrom?: Date; dateTo?: Date; search?: string; limit?: number; offset?: number;
+  } = {}): Promise<{ entries: any[]; total: number }> {
+    const where = CashbookService.cashbookEntriesWhere(filters);
+    const [entries, total] = await Promise.all([
+      prisma.cashbookEntry.findMany({
+        where,
+        include: {
+          bank: { include: { currency: true } }, glAccount: true, customer: true, vendor: true,
+          batch: true, createdBy: true, journalEntry: true, entryType: true, transfer: true,
+          originalTransaction: true, reversalTransactions: true, reversedBy: true, postedBy: true,
+        },
+        orderBy: [{ transactionDate: 'desc' }, { createdAt: 'desc' }],
+        take: filters.limit || 9, skip: filters.offset || 0,
+      }),
+      prisma.cashbookEntry.count({ where }),
+    ]);
+    return { entries, total };
+  }
+
   static async getCashbookEntries(filters: {
     bankId?: string;
     currencyId?: string;
@@ -634,28 +714,14 @@ export class CashbookService {
     status?: string;
     dateFrom?: Date;
     dateTo?: Date;
+    search?: string;
     limit?: number;
     offset?: number;
   } = {}): Promise<any[]> {
     try {
       console.log(`📋 Getting cashbook entries with filters...`);
       
-      const where: any = {};
-      
-      // Exclude reversals from normal cashbook views (reversals have originalTransactionId set)
-      where.originalTransactionId = null;
-      
-      if (filters.bankId) where.bankId = filters.bankId;
-      if (filters.currencyId) {
-        where.bank = { currencyId: filters.currencyId };
-      }
-      if (filters.transactionType) where.transactionType = filters.transactionType;
-      if (filters.status) where.status = filters.status;
-      if (filters.dateFrom || filters.dateTo) {
-        where.transactionDate = {};
-        if (filters.dateFrom) where.transactionDate.gte = filters.dateFrom;
-        if (filters.dateTo) where.transactionDate.lte = filters.dateTo;
-      }
+      const where = CashbookService.cashbookEntriesWhere(filters);
       
       const entries = await prisma.cashbookEntry.findMany({
         where,
@@ -776,12 +842,12 @@ export class CashbookService {
    */
   static async ensureConsultingIncomeAccount4000(): Promise<any> {
     let coa = await prisma.chartOfAccounts.findFirst({
-      where: { accountNo: '4000', isActive: true },
+      where: { accountNo: CASHBOOK_REVENUE_NO, isActive: true },
     });
     if (!coa) {
       coa = await prisma.chartOfAccounts.create({
         data: {
-          accountNo: '4000',
+          accountNo: CASHBOOK_REVENUE_NO,
           accountName: 'Consulting Services',
           accountType: 'Revenue',
           financialStatement: 'Income Statement',
@@ -829,9 +895,9 @@ export class CashbookService {
         if (!counterparty) {
           throw new Error(`GL account not found: ${params.glAccountId}`);
         }
-        if (counterparty.accountNo === '1000') {
+        if (counterparty.accountNo === reportingBucketAccountNo()) {
           throw new Error(
-            'Cash and Cash Equivalents (1000) is a reporting bucket and cannot be used as a posting account. Select a specific bank/cash GL (or a revenue/expense account) instead.'
+            `Cash and Cash Equivalents (${reportingBucketAccountNo()}) is a reporting bucket and cannot be used as a posting account. Select a specific bank/cash GL (or a revenue/expense account) instead.`
           );
         }
         break;
@@ -927,12 +993,12 @@ export class CashbookService {
         // Use Accounts Receivable account for customer receipts
         const arAccount = await prisma.chartOfAccounts.findFirst({
           where: { 
-            accountNo: '1200', // Accounts Receivable
+            accountNo: CASHBOOK_AR_NO, // Accounts Receivable
             isActive: true 
           }
         });
         if (!arAccount) {
-          throw new Error('Accounts Receivable account not found. Please create account code 1200.');
+          throw new Error(`Accounts Receivable account not found. Please configure account code ${CASHBOOK_AR_NO}.`);
         }
         contraAccountId = arAccount.id;
       } else if (transaction.counterpartyType === 'GL' && transaction.glAccountId) {
@@ -980,7 +1046,8 @@ export class CashbookService {
       // Payment: For SUPPLIER/CUSTOMER with allocations, use Net + VAT breakdown
       // Otherwise, use Accounts Payable for supplier or GL account for GL payments
       
-      if ((transaction.counterpartyType === 'SUPPLIER' || transaction.counterpartyType === 'CUSTOMER') && 
+      // Supplier invoices already carry expense and VAT. Settlements debit AP in full below.
+      if (transaction.counterpartyType === 'CUSTOMER' &&
           transaction.allocations && transaction.allocations.length > 0) {
         // UAT Requirement: DR entries (Net + VAT) totaling payment amount
         
@@ -1083,12 +1150,12 @@ export class CashbookService {
           // 1. Debit Expense/Net Account (use Accounts Payable as expense for supplier payments)
           const expenseAccount = await prisma.chartOfAccounts.findFirst({
             where: { 
-              accountNo: '2000', // Accounts Payable
+              accountNo: CASHBOOK_AP_NO, // Accounts Payable
               isActive: true 
             }
           });
           if (!expenseAccount) {
-            throw new Error('Accounts Payable account (2000) not found. Please create account code 2000.');
+            throw new Error(`Accounts Payable account (${CASHBOOK_AP_NO}) not found. Please configure the payable account.`);
           }
           
           await prisma.journalEntryLine.create({
@@ -1130,12 +1197,12 @@ export class CashbookService {
           // No VAT - single DR entry for Net
           const expenseAccount = await prisma.chartOfAccounts.findFirst({
             where: { 
-              accountNo: '2000', // Accounts Payable
+              accountNo: CASHBOOK_AP_NO, // Accounts Payable
               isActive: true 
             }
           });
           if (!expenseAccount) {
-            throw new Error('Accounts Payable account (2000) not found. Please create account code 2000.');
+            throw new Error(`Accounts Payable account (${CASHBOOK_AP_NO}) not found. Please configure the payable account.`);
           }
           
           await prisma.journalEntryLine.create({
@@ -1167,12 +1234,12 @@ export class CashbookService {
           // Use Accounts Payable account for vendor payments
           const apAccount = await prisma.chartOfAccounts.findFirst({
             where: { 
-              accountNo: '2000', // Accounts Payable
+              accountNo: CASHBOOK_AP_NO, // Accounts Payable
               isActive: true 
             }
           });
           if (!apAccount) {
-            throw new Error('Accounts Payable account not found. Please create account code 2000.');
+            throw new Error(`Accounts Payable account (${CASHBOOK_AP_NO}) not found. Please configure the payable account.`);
           }
           contraAccountId = apAccount.id;
         } else if (transaction.counterpartyType === 'GL' && transaction.glAccountId) {

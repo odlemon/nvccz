@@ -75,9 +75,6 @@ export const ALL_PAYROLL_PERMISSIONS: string[] = Object.values(PAYROLL_PERMISSIO
 
 const P = PAYROLL_PERMISSIONS
 
-/** Every read permission — convenience bundle for view-only roles. */
-const ALL_VIEW: string[] = ALL_PAYROLL_PERMISSIONS.filter((n) => n.endsWith(".view"))
-
 /**
  * Default grants per role NAME (matched case-insensitively against `Role.name`,
  * falling back to `Role.roleCode`). Roles absent from this map are left untouched
@@ -89,112 +86,43 @@ const ALL_VIEW: string[] = ALL_PAYROLL_PERMISSIONS.filter((n) => n.endsWith(".vi
 export const PAYROLL_ROLE_GRANTS: Record<string, string[]> = {
   // Full administrative access, both sides of maker-checker.
   "System Administrator": ALL_PAYROLL_PERMISSIONS,
+  "Super Admin": ALL_PAYROLL_PERMISSIONS,
   admin: ALL_PAYROLL_PERMISSIONS,
-
-  // Prepares payroll; cannot approve its own work.
-  "Payroll Manager": [
+  // Employee records, statutory controls, and payroll output distribution.
+  // Approval remains with a separate platform administrator for maker-checker.
+  "Payroll Administrator": [
     P.dashboardView,
     P.employeesView,
     P.employeesManage,
     P.runsView,
     P.runsManage,
     P.runsRelease,
-    P.componentsView,
-    P.componentsManage,
     P.taxView,
     P.taxManage,
-    P.leaveView,
-    P.leaveManage,
-    P.trainingView,
-    P.vaultView,
-    P.vaultManage,
     P.reportsView,
     P.reportsManage,
-    P.auditView,
-    P.calendarView,
-    P.inputsView,
-    P.onboardingView,
-    P.calendarManage,
-    P.inputsView,
-    P.inputsManage,
-    P.onboardingView,
-    P.onboardingManage,
-    P.exceptionsView,
-    P.exceptionsManage,
-    P.vendorsView,
-    P.settingsView,
   ],
 
-  // People data owner: employees, leave, training. Sees payroll, does not run it.
+  // Defines salary structures and initiates payroll; cannot approve or release.
+  "Payroll Manager": [
+    P.dashboardView,
+    P.employeesView,
+    P.runsView,
+    P.runsManage,
+    P.componentsView,
+    P.componentsManage,
+    P.calendarView,
+  ],
+
+  // Generates the statutory outputs required by HR (P4 and NSSA schedules).
   "HR Manager": [
     P.dashboardView,
-    P.employeesView,
-    P.employeesManage,
-    P.runsView,
-    P.componentsView,
-    P.taxView,
-    P.leaveView,
-    P.leaveManage,
-    P.trainingView,
-    P.trainingManage,
-    P.vaultView,
-    P.vaultManage,
-    P.reportsView,
-    P.auditView,
-    P.calendarView,
-    P.inputsView,
-    P.onboardingView,
-    P.exceptionsView,
-  ],
-
-  "HR Officer": [
-    P.dashboardView,
-    P.employeesView,
-    P.leaveView,
-    P.leaveManage,
-    P.trainingView,
-    P.vaultView,
-    P.reportsView,
-  ],
-
-  // Checker side of maker-checker plus release authority.
-  "Chief Financial Officer": [
-    ...ALL_VIEW,
-    P.runsApprove,
-    P.runsRelease,
-    P.reportsManage,
-  ],
-  CEO: [...ALL_VIEW, P.runsApprove],
-  "Finance Manager": [
-    ...ALL_VIEW,
-    P.runsApprove,
-    P.componentsManage,
-    P.reportsManage,
-  ],
-
-  "Compliance Officer": [
-    P.dashboardView,
-    P.employeesView,
-    P.runsView,
-    P.taxView,
-    P.taxManage,
-    P.trainingView,
-    P.trainingManage,
-    P.vaultView,
     P.reportsView,
     P.reportsManage,
-    P.auditView,
-    P.exceptionsView,
   ],
 
-  "Internal Auditor": [...ALL_VIEW],
-  "External Auditor": [P.auditView, P.reportsView, P.runsView],
-
-  // Line managers: visibility over their people, no compensation editing.
-  "Operations Manager": [P.dashboardView, P.employeesView, P.leaveView, P.trainingView],
-
-  // Plain staff get nothing here — My Pay self-service is authenticated-only
-  // and scoped to the caller's own employee record, so it needs no grant.
+  // All other staff roles use authenticated, self-scoped My Pay routes only.
+  // They receive no Payroll administration grants by virtue of their global role.
 }
 
 /**

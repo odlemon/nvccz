@@ -1,4 +1,5 @@
 import type { PrismaClient } from '@prisma/client';
+import type { PrismaClientWithLegacyMiddleware } from './prismaLegacyMiddleware';
 
 /**
  * Natural balance (normal balance) for GL accounts.
@@ -36,7 +37,7 @@ export function isDebitNaturalBalance(
  * Sets naturalBalance from accountType on every create/update/upsert so it stays locked to the type rule.
  */
 export function attachChartOfAccountsNaturalBalanceMiddleware(client: PrismaClient): void {
-  client.$use(async (params, next) => {
+  (client as PrismaClientWithLegacyMiddleware).$use(async (params, next) => {
     if (params.model !== 'ChartOfAccounts') {
       return next(params);
     }

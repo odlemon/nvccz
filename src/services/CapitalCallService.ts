@@ -1,4 +1,6 @@
 // @ts-nocheck
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { Decimal } from "@prisma/client/runtime/library";
 import { prisma } from "../utils/database";
 import { assignNextAuditIdAndCreateJournal } from "./AuditTrailSequenceService";
@@ -10,6 +12,7 @@ import {
 } from "../utils/capitalCallAccountingLetterhead";
 import { buildCapitalCallNoticePdfBuffer, safePdfFileBaseName } from "../utils/capitalCallNoticePdf";
 import { FundService } from "./FundService";
+import { configuredChartOfAccountsNumber, COA_KEYS } from "../config/chartOfAccountsMapping";
 
 const COMMITMENT_STATUSES_ELIGIBLE = ["ACTIVE", "PENDING"];
 /** Must match chart_of_accounts.account_no — created by `npm run db:ensure:capital-call-accounts` (or `db:ensure:chart-of-accounts`). */
@@ -70,9 +73,14 @@ function escapeHtml(s: string): string {
 /** Accounting letterhead block for capital call HTML emails (matches PDF identity). */
 function capitalCallEmailLetterheadBlockHtml(lh: CapitalCallAccountingLetterhead): string {
   const logoUrl = lh.logoUrlForEmail?.trim() ?? "";
+  const logoSrc = lh.logoBuffer
+    ? "cid:nvccz-capital-call-letterhead-logo"
+    : logoUrl && /^https:\/\//i.test(logoUrl)
+      ? logoUrl
+      : "";
   const logo =
-    logoUrl && /^https:\/\//i.test(logoUrl)
-      ? `<div style="text-align:right;margin-bottom:10px;"><img src="${escapeHtml(logoUrl)}" alt="" width="80" height="80" style="width:80px;height:80px;border-radius:50%;object-fit:cover;border:1px solid #e8e8e8;display:inline-block;" /></div>`
+    logoSrc
+      ? `<div style="text-align:right;margin-bottom:10px;"><img src="${escapeHtml(logoSrc)}" alt="NVCCZ" width="240" height="60" style="width:240px;height:60px;object-fit:contain;display:inline-block;" /></div>`
       : "";
   const detail = lh.detailLines
     .map(
@@ -189,7 +197,7 @@ async function resolveReceiptCashGlAccountId(explicitId?: string | null): Promis
   }
   const fallback = await prisma.chartOfAccounts.findFirst({
     where: {
-      OR: [{ accountNo: "1100" }, { accountName: { contains: "Bank" } }, { accountName: { contains: "Cash" } }],
+      OR: [{ accountNo: configuredChartOfAccountsNumber(COA_KEYS.CASH_AND_CASH_EQUIVALENTS, "1100") }, { accountName: { contains: "Bank" } }, { accountName: { contains: "Cash" } }],
       isActive: true,
     },
     orderBy: { accountNo: "asc" },
@@ -221,13 +229,106 @@ async function priorCalledPerCommitment(
   if (commitmentIds.length === 0) return map;
   const rows = await prisma.capitalCallAllocation.groupBy({
     by: ["investmentCommitmentId"],
-    where: { investmentCommitmentId: { in: commitmentIds } },
+    where: { investmentCommitmentId: { in: commitmentIds }, capitalCall: { status: { notIn: ["DRAFT", "PENDING_APPROVAL", "REJECTED"] } } },
     _sum: { currentCallAmount: true },
   });
   for (const r of rows) {
     map.set(r.investmentCommitmentId, new Decimal(r._sum.currentCallAmount?.toString() ?? "0"));
   }
   return map;
+}
+
+async function priorReservedPerCommitment(commitmentIds: string[], excludeCallId?: string): Promise<Map<string, Decimal>> {
+  const map = new Map<string, Decimal>();
+  if (!commitmentIds.length) return map;
+  const rows = await prisma.capitalCallAllocation.groupBy({
+    by: ["investmentCommitmentId"],
+    where: {
+      investmentCommitmentId: { in: commitmentIds },
+      ...(excludeCallId ? { capitalCallId: { not: excludeCallId } } : {}),
+      capitalCall: { status: { not: "REJECTED" } },
+    },
+    _sum: { currentCallAmount: true },
+  });
+  for (const row of rows) map.set(row.investmentCommitmentId, new Decimal(row._sum.currentCallAmount?.toString() ?? "0"));
+  return map;
+}
+
+async function calculateCapitalCallSnapshot(fundId: string, callPercent?: number | string, excludeCallId?: string, targetAmount?: number | string) {
+  const requestedAmount = targetAmount == null || targetAmount === "" ? null : roundMoney(new Decimal(String(targetAmount)));
+  if (requestedAmount && (!requestedAmount.isFinite() || requestedAmount.lte(0))) throw new Error("targetAmount must be a positive amount");
+  if (!requestedAmount && callPercent == null) throw new Error("callPercent or targetAmount is required");
+  const [fund, commitments] = await Promise.all([
+    prisma.fund.findUnique({ where: { id: fundId }, select: { id: true, name: true } }),
+    prisma.investmentCommitment.findMany({
+      where: { fundId, status: { in: COMMITMENT_STATUSES_ELIGIBLE } },
+      include: { client: { select: { id: true, legalName: true, email: true } } },
+    }),
+  ]);
+  if (!fund) throw new Error("Fund not found");
+  if (!commitments.length) throw new Error("No eligible investment commitments found for this fund (need ACTIVE or PENDING).");
+  const codes = [...new Set(commitments.map((row) => row.currency.toUpperCase()))];
+  if (codes.length !== 1) throw new Error("All commitments for a capital call must share one currency; found: " + codes.join(", "));
+  const [{ id: currencyId }, priorMap] = await Promise.all([
+    resolveCurrencyId(codes[0]),
+    priorReservedPerCommitment(commitments.map((row) => row.id), excludeCallId),
+  ]);
+  const buildAtPercent = (callPct: Decimal) => {
+    const allocations: any[] = [];
+    for (const commitment of commitments) {
+      const total = new Decimal(commitment.amount.toString());
+      const uncalled = roundMoney(total.minus(priorMap.get(commitment.id) ?? new Decimal(0)));
+      if (uncalled.lte(0)) continue;
+      const callAmount = Decimal.min(uncalled, roundMoney(total.mul(callPct).div(100)));
+      if (callAmount.gt(0)) allocations.push({
+        commitmentId: commitment.id, clientId: commitment.clientId, lpName: commitment.client.legalName,
+        email: commitment.client.email, totalCommitment: total, uncalledBefore: uncalled, callAmount,
+      });
+    }
+    const totalAmount = roundMoney(allocations.reduce((sum, row) => sum.plus(row.callAmount), new Decimal(0)));
+    return { allocations, totalAmount };
+  };
+  let callPct: Decimal;
+  let allocationSnapshot: ReturnType<typeof buildAtPercent>;
+  if (requestedAmount) {
+    const maximum = buildAtPercent(new Decimal(100));
+    if (requestedAmount.gt(maximum.totalAmount)) {
+      throw new Error(`Requested total exceeds available uncalled capital (${maximum.totalAmount.toFixed(2)} ${codes[0]}).`);
+    }
+    let low = new Decimal(0);
+    let high = new Decimal(100);
+    for (let i = 0; i < 64; i += 1) {
+      const mid = low.plus(high).div(2);
+      if (buildAtPercent(mid).totalAmount.gte(requestedAmount)) high = mid;
+      else low = mid;
+    }
+    callPct = high;
+    allocationSnapshot = buildAtPercent(callPct);
+    let remainder = requestedAmount.minus(allocationSnapshot.totalAmount);
+    for (let i = allocationSnapshot.allocations.length - 1; i >= 0 && !remainder.isZero(); i -= 1) {
+      const row = allocationSnapshot.allocations[i];
+      if (remainder.gt(0)) {
+        const add = Decimal.min(remainder, row.uncalledBefore.minus(row.callAmount));
+        row.callAmount = roundMoney(row.callAmount.plus(add));
+        remainder = roundMoney(remainder.minus(add));
+      } else {
+        const remove = Decimal.min(remainder.abs(), row.callAmount);
+        row.callAmount = roundMoney(row.callAmount.minus(remove));
+        remainder = roundMoney(remainder.plus(remove));
+      }
+    }
+    allocationSnapshot.allocations = allocationSnapshot.allocations.filter((row) => row.callAmount.gt(0));
+    allocationSnapshot.totalAmount = roundMoney(allocationSnapshot.allocations.reduce((sum, row) => sum.plus(row.callAmount), new Decimal(0)));
+    if (!remainder.isZero() || !allocationSnapshot.totalAmount.eq(requestedAmount)) throw new Error("Requested total cannot be allocated against the eligible uncalled balances.");
+  } else {
+    callPct = parsePercent(callPercent);
+    allocationSnapshot = buildAtPercent(callPct);
+  }
+  if (!allocationSnapshot.allocations.length) throw new Error("No callable balances — all commitments are fully drawn or call percent yields zero.");
+  return { fund, currencyId, currencyCode: codes[0], callPct, allocations: allocationSnapshot.allocations, totalAmount: allocationSnapshot.totalAmount };
+}
+async function recordCapitalCallActivity(userId: string, capitalCallId: string, action: string, newValues?: Record<string, unknown>) {
+  await prisma.auditLog.create({ data: { userId, action, entityType: "CapitalCall", entityId: capitalCallId, newValues: newValues as any } });
 }
 
 function allocationStatus(currentCall: Decimal, paid: Decimal): string {
@@ -238,8 +339,11 @@ function allocationStatus(currentCall: Decimal, paid: Decimal): string {
 
 function capitalCallHeaderStatusLabel(status: string): string {
   const m: Record<string, string> = {
+    DRAFT: "Draft",
+    PENDING_APPROVAL: "Pending approval",
+    REJECTED: "Rejected",
     INITIATED: "Initiated",
-    NOTICES_SENT: "Notices Sent",
+    NOTICES_SENT: "Notices sent",
     PARTIALLY_PAID: "Partially Paid",
     FULLY_PAID: "Fully Paid",
   };
@@ -279,184 +383,161 @@ function recomputeHeaderStatus(
 }
 
 export class CapitalCallService {
+  static async previewAllocation(params: { fundId: string; callPercent?: number | string; targetAmount?: number | string }) {
+    const snapshot = await calculateCapitalCallSnapshot(params.fundId, params.callPercent, undefined, params.targetAmount);
+    return {
+      currencyCode: snapshot.currencyCode,
+      callPercent: snapshot.callPct.toString(),
+      totalAmount: snapshot.totalAmount.toString(),
+      allocationCount: snapshot.allocations.length,
+      allocations: snapshot.allocations.map((row) => ({
+        lpLegalNameSnapshot: row.lpName,
+        totalCommitmentSnapshot: row.totalCommitment.toString(),
+        uncalledCapitalBeforeSnapshot: row.uncalledBefore.toString(),
+        currentCallAmount: row.callAmount.toString(),
+        ownershipSharePercent: snapshot.totalAmount.gt(0) ? Number(row.callAmount.div(snapshot.totalAmount).mul(100).toFixed(2)) : 0,
+      })),
+    };
+  }
+
   static async initiate(params: {
     fundId: string;
-    callPercent: number | string;
+    callPercent?: number | string;
+    targetAmount?: number | string;
     paymentDueDate: Date;
     bankInstructions: string;
     transactionDate: Date;
+    purpose: string;
     createdById: string;
   }) {
-    const callPct = parsePercent(params.callPercent);
-
-    const [fund, commitments] = await Promise.all([
-      prisma.fund.findUnique({
-        where: { id: params.fundId },
-        select: { id: true, name: true },
-      }),
-      prisma.investmentCommitment.findMany({
-        where: {
-          fundId: params.fundId,
-          status: { in: COMMITMENT_STATUSES_ELIGIBLE },
+    const purpose = String(params.purpose || "").trim();
+    if (!purpose) throw new Error("purpose is required");
+    if (!String(params.bankInstructions || "").trim()) throw new Error("bankInstructions is required");
+    const snapshot = await calculateCapitalCallSnapshot(params.fundId, params.callPercent, undefined, params.targetAmount);
+    const call = await prisma.$transaction(async (tx) => {
+      const created = await tx.capitalCall.create({
+        data: {
+          fundId: params.fundId, currencyId: snapshot.currencyId, callPercent: snapshot.callPct,
+          paymentDueDate: params.paymentDueDate, transactionDate: params.transactionDate,
+          bankInstructions: params.bankInstructions.trim(), purpose, status: "DRAFT", createdById: params.createdById,
         },
-        include: { client: { select: { id: true, legalName: true, email: true } } },
-      }),
-    ]);
-    if (!fund) throw new Error("Fund not found");
-
-    if (commitments.length === 0) {
-      throw new Error("No eligible investment commitments found for this fund (need ACTIVE or PENDING).");
-    }
-
-    const codes = [...new Set(commitments.map((c) => c.currency.toUpperCase()))];
-    if (codes.length !== 1) {
-      throw new Error(
-        `All commitments for a capital call must share one currency; found: ${codes.join(", ")}`
-      );
-    }
-    const commitmentIds = commitments.map((c) => c.id);
-    const [{ id: currencyId }, priorMap] = await Promise.all([
-      resolveCurrencyId(codes[0]),
-      priorCalledPerCommitment(commitmentIds),
-    ]);
-
-    const draftLines: Array<{
-      commitmentId: string;
-      clientId: string;
-      lpName: string;
-      totalCommitment: Decimal;
-      uncalledBefore: Decimal;
-      callAmount: Decimal;
-    }> = [];
-
-    for (const c of commitments) {
-      const total = new Decimal(c.amount.toString());
-      const prior = priorMap.get(c.id) ?? new Decimal(0);
-      const uncalledBefore = roundMoney(total.minus(prior));
-      if (uncalledBefore.lte(0)) continue;
-
-      const rawCall = roundMoney(total.mul(callPct).div(100));
-      const callAmount = uncalledBefore.lessThan(rawCall) ? uncalledBefore : rawCall;
-      if (callAmount.lte(0)) continue;
-
-      draftLines.push({
-        commitmentId: c.id,
-        clientId: c.clientId,
-        lpName: c.client.legalName,
-        totalCommitment: total,
-        uncalledBefore,
-        callAmount,
       });
-    }
+      await tx.capitalCallAllocation.createMany({ data: snapshot.allocations.map((row) => ({
+        capitalCallId: created.id, clientId: row.clientId, investmentCommitmentId: row.commitmentId,
+        lpLegalNameSnapshot: row.lpName, totalCommitmentSnapshot: row.totalCommitment,
+        uncalledCapitalBeforeSnapshot: row.uncalledBefore, currentCallAmount: row.callAmount,
+        amountPaid: new Decimal(0), status: "PENDING",
+      })) });
+      return created;
+    }, { maxWait: 5000, timeout: 12000 });
+    await recordCapitalCallActivity(params.createdById, call.id, "CREATE", { status: "DRAFT", purpose, allocationCount: snapshot.allocations.length, totalAmount: snapshot.totalAmount.toString() });
+    return this.getById(params.fundId, call.id);
+  }
 
-    if (draftLines.length === 0) {
-      throw new Error("No callable balances — all commitments are fully drawn or call percent yields zero.");
-    }
+  static async updateDraft(params: { fundId: string; capitalCallId: string; callPercent: number | string; paymentDueDate: Date; transactionDate: Date; bankInstructions: string; purpose: string; userId: string }) {
+    const existing = await prisma.capitalCall.findFirst({ where: { id: params.capitalCallId, fundId: params.fundId } });
+    if (!existing) throw new Error("Capital call not found");
+    if (!["DRAFT", "REJECTED"].includes(existing.status)) throw new Error("Only a draft or rejected capital call can be edited");
+    if (existing.createdById !== params.userId) throw new Error("Only the capital call creator can edit and resubmit it");
+    const purpose = String(params.purpose || "").trim();
+    if (!purpose || !String(params.bankInstructions || "").trim()) throw new Error("Purpose and bank instructions are required");
+    const snapshot = await calculateCapitalCallSnapshot(params.fundId, params.callPercent, params.capitalCallId);
+    await prisma.$transaction(async (tx) => {
+      await tx.capitalCallAllocation.deleteMany({ where: { capitalCallId: params.capitalCallId } });
+      await tx.capitalCall.update({ where: { id: params.capitalCallId }, data: {
+        currencyId: snapshot.currencyId, callPercent: snapshot.callPct, paymentDueDate: params.paymentDueDate,
+        transactionDate: params.transactionDate, bankInstructions: params.bankInstructions.trim(), purpose,
+        status: "DRAFT", submittedAt: null, submittedById: null, rejectedAt: null, rejectedById: null, rejectionReason: null,
+      } });
+      await tx.capitalCallAllocation.createMany({ data: snapshot.allocations.map((row) => ({
+        capitalCallId: params.capitalCallId, clientId: row.clientId, investmentCommitmentId: row.commitmentId,
+        lpLegalNameSnapshot: row.lpName, totalCommitmentSnapshot: row.totalCommitment,
+        uncalledCapitalBeforeSnapshot: row.uncalledBefore, currentCallAmount: row.callAmount,
+        amountPaid: new Decimal(0), status: "PENDING",
+      })) });
+    }, { maxWait: 5000, timeout: 12000 });
+    await recordCapitalCallActivity(params.userId, params.capitalCallId, "UPDATE_DRAFT", { purpose, callPercent: snapshot.callPct.toString(), status: "DRAFT" });
+    return this.getById(params.fundId, params.capitalCallId);
+  }
 
-    const totalCall = draftLines.reduce((s, r) => s.plus(r.callAmount), new Decimal(0));
-    const totalRounded = roundMoney(totalCall);
-    if (totalRounded.lte(0)) throw new Error("Total call amount is zero.");
+  static async submitForApproval(fundId: string, capitalCallId: string, userId: string) {
+    const call = await prisma.capitalCall.findFirst({ where: { id: capitalCallId, fundId }, include: { _count: { select: { allocations: true } } } });
+    if (!call) throw new Error("Capital call not found");
+    if (call.createdById !== userId) throw new Error("Only the creator may submit this draft");
+    if (call.status !== "DRAFT") throw new Error("Only a draft can be submitted for approval");
+    if (!call._count.allocations) throw new Error("A capital call must have LP allocations before submission");
+    await prisma.capitalCall.update({ where: { id: capitalCallId }, data: { status: "PENDING_APPROVAL", submittedAt: new Date(), submittedById: userId } });
+    await recordCapitalCallActivity(userId, capitalCallId, "SUBMIT_FOR_APPROVAL", { status: "PENDING_APPROVAL" });
+    return this.getById(fundId, capitalCallId);
+  }
 
+  private static async requireDifferentApprover(fundId: string, capitalCallId: string, userId: string) {
+    const call = await prisma.capitalCall.findFirst({ where: { id: capitalCallId, fundId } });
+    if (!call) throw new Error("Capital call not found");
+    if (call.status !== "PENDING_APPROVAL") throw new Error("Only a pending capital call can be decided");
+    if (call.createdById === userId) throw new Error("A different user must approve or reject the call");
+    return call;
+  }
+
+  static async approve(fundId: string, capitalCallId: string, userId: string) {
+    const call = await this.requireDifferentApprover(fundId, capitalCallId, userId);
+    const [fund, allocations] = await Promise.all([
+      prisma.fund.findUnique({ where: { id: fundId }, select: { name: true } }),
+      prisma.capitalCallAllocation.findMany({ where: { capitalCallId }, select: { currentCallAmount: true } }),
+    ]);
+    if (!fund || !allocations.length) throw new Error("Capital call allocation data is unavailable");
+    const total = roundMoney(allocations.reduce((sum, row) => sum.plus(row.currentCallAmount.toString()), new Decimal(0)));
     const { drId, crId } = await requireChartAccounts();
+    const result = await prisma.$transaction(async (tx) => {
+      const entry = await assignNextAuditIdAndCreateJournal(tx, {
+        transactionDate: call.transactionDate, referenceNumber: "CCALL-" + fundId.slice(0, 6) + "-" + Date.now(),
+        description: "Capital call — " + fund.name + " (" + call.callPercent.toString() + "%)", totalAmount: total,
+        currencyId: call.currencyId, status: "POSTED", createdById: userId,
+      });
+      await tx.journalEntryLine.createMany({ data: [
+        { journalEntryId: entry.id, chartOfAccountId: drId, debitAmount: total, creditAmount: new Decimal(0), description: DR_ACCOUNT_NO + " — Capital contributions receivable (" + fund.name + ")" },
+        { journalEntryId: entry.id, chartOfAccountId: crId, debitAmount: new Decimal(0), creditAmount: total, description: CR_ACCOUNT_NO + " — Partners capital uncalled (" + fund.name + ")" },
+      ] });
+      await tx.capitalCall.update({ where: { id: capitalCallId }, data: { status: "INITIATED", journalEntryId: entry.id, approvedAt: new Date(), approvedById: userId } });
+      return entry;
+    }, { maxWait: 5000, timeout: 12000 });
+    await recordCapitalCallActivity(userId, capitalCallId, "APPROVE", { status: "INITIATED", journalReference: result.referenceNumber });
+    await FundService.recordPerformanceSnapshot(fundId).catch(() => {});
+    return this.getById(fundId, capitalCallId);
+  }
 
-    const referenceNumber = `CCALL-${params.fundId.slice(0, 6)}-${Date.now()}`;
-    const desc = `Capital call — ${fund.name} (${callPct.toString()}%)`;
+  static async reject(fundId: string, capitalCallId: string, userId: string, reason: string) {
+    await this.requireDifferentApprover(fundId, capitalCallId, userId);
+    const cleanReason = String(reason || "").trim();
+    if (!cleanReason) throw new Error("A rejection reason is required");
+    await prisma.capitalCall.update({ where: { id: capitalCallId }, data: { status: "REJECTED", rejectedAt: new Date(), rejectedById: userId, rejectionReason: cleanReason } });
+    await recordCapitalCallActivity(userId, capitalCallId, "REJECT", { status: "REJECTED", reason: cleanReason });
+    return this.getById(fundId, capitalCallId);
+  }
 
-    const result = await prisma.$transaction(
-      async (tx) => {
-        const journalEntry = await assignNextAuditIdAndCreateJournal(tx, {
-          transactionDate: params.transactionDate,
-          referenceNumber,
-          description: desc,
-          totalAmount: totalRounded,
-          currencyId,
-          status: "POSTED",
-          createdById: params.createdById,
-        });
-
-        await tx.journalEntryLine.createMany({
-          data: [
-            {
-              journalEntryId: journalEntry.id,
-              chartOfAccountId: drId,
-              debitAmount: totalRounded,
-              creditAmount: new Decimal(0),
-              description: `${DR_ACCOUNT_NO} — Capital contributions receivable (${fund.name})`,
-            },
-            {
-              journalEntryId: journalEntry.id,
-              chartOfAccountId: crId,
-              debitAmount: new Decimal(0),
-              creditAmount: totalRounded,
-              description: `${CR_ACCOUNT_NO} — Partners capital uncalled (${fund.name})`,
-            },
-          ],
-        });
-
-        const capitalCall = await tx.capitalCall.create({
-          data: {
-            fundId: params.fundId,
-            currencyId,
-            callPercent: callPct,
-            paymentDueDate: params.paymentDueDate,
-            bankInstructions: params.bankInstructions.trim(),
-            transactionDate: params.transactionDate,
-            journalEntryId: journalEntry.id,
-            status: "INITIATED",
-            createdById: params.createdById,
-          },
-        });
-
-        await tx.capitalCallAllocation.createMany({
-          data: draftLines.map((row) => ({
-            capitalCallId: capitalCall.id,
-            clientId: row.clientId,
-            investmentCommitmentId: row.commitmentId,
-            lpLegalNameSnapshot: row.lpName,
-            totalCommitmentSnapshot: row.totalCommitment,
-            uncalledCapitalBeforeSnapshot: row.uncalledBefore,
-            currentCallAmount: row.callAmount,
-            amountPaid: new Decimal(0),
-            status: "PENDING",
-          })),
-        });
-
-        return { capitalCallId: capitalCall.id, journalEntryId: journalEntry.id };
-      },
-      { maxWait: 5000, timeout: 12_000 }
-    );
-
-    const detail = await this.getById(params.fundId, result.capitalCallId);
-    // Issuing a call changes the fund's real cash-flow history — refresh its performance snapshot
-    // (and Gross IRR) rather than leaving it stale until the fund itself is next edited.
-    await FundService.recordPerformanceSnapshot(params.fundId).catch(() => {});
-    return detail;
+  static async addActivityNote(fundId: string, capitalCallId: string, userId: string, note: string) {
+    const call = await prisma.capitalCall.findFirst({ where: { id: capitalCallId, fundId }, select: { id: true } });
+    if (!call) throw new Error("Capital call not found");
+    const cleanNote = String(note || "").trim();
+    if (!cleanNote) throw new Error("Activity note is required");
+    await recordCapitalCallActivity(userId, capitalCallId, "NOTE", { note: cleanNote });
+    return this.getById(fundId, capitalCallId);
   }
 
   static async listForFund(fundId: string) {
     const [fund, rows] = await Promise.all([
       prisma.fund.findUnique({ where: { id: fundId }, select: { id: true } }),
       prisma.capitalCall.findMany({
-        where: { fundId },
-        orderBy: { createdAt: "desc" },
-        select: {
-          id: true,
-          callPercent: true,
-          paymentDueDate: true,
-          transactionDate: true,
-          status: true,
-          noticesSentAt: true,
-          journalEntryId: true,
-          createdAt: true,
-          _count: { select: { allocations: true } },
-        },
+        where: { fundId }, orderBy: { createdAt: "desc" },
+        include: { allocations: { select: { currentCallAmount: true, amountPaid: true } }, createdBy: { select: { id: true, firstName: true, lastName: true, email: true } } },
       }),
     ]);
     if (!fund) throw new Error("Fund not found");
-    return rows.map((r: any) => ({
-      ...r,
-      statusLabel: capitalCallHeaderStatusLabel(r.status),
-    }));
+    return rows.map((row: any) => {
+      const totalAmount = row.allocations.reduce((sum: Decimal, item: any) => sum.plus(item.currentCallAmount.toString()), new Decimal(0));
+      const totalCollected = row.allocations.reduce((sum: Decimal, item: any) => sum.plus(item.amountPaid.toString()), new Decimal(0));
+      return { ...row, totalAmount: totalAmount.toString(), totalCollected: totalCollected.toString(), totalOutstanding: Decimal.max(0, totalAmount.minus(totalCollected)).toString(), statusLabel: capitalCallHeaderStatusLabel(row.status), _count: { allocations: row.allocations.length }, allocations: undefined };
+    });
   }
 
   static async getById(fundId: string, capitalCallId: string) {
@@ -465,6 +546,7 @@ export class CapitalCallService {
       include: {
         fund: { select: { name: true } },
         currency: { select: { code: true, symbol: true } },
+        createdBy: { select: { id: true, firstName: true, lastName: true, email: true } },
         allocations: {
           orderBy: { lpLegalNameSnapshot: "asc" },
           include: {
@@ -484,7 +566,17 @@ export class CapitalCallService {
       },
     });
     if (!row) throw new Error("Capital call not found");
-    return enrichCapitalCallRow(row);
+    const activity = await prisma.auditLog.findMany({
+      where: { entityType: "CapitalCall", entityId: capitalCallId },
+      include: { user: { select: { firstName: true, lastName: true, email: true } } },
+      orderBy: { createdAt: "desc" }, take: 100,
+    });
+    return enrichCapitalCallRow({ ...row, activity: activity.map((event: any) => ({
+      action: event.action, timestamp: event.createdAt,
+      actor: [event.user?.firstName, event.user?.lastName].filter(Boolean).join(" ") || event.user?.email || "System",
+      note: event.newValues?.note || event.newValues?.reason || null,
+      summary: event.action === "CREATE" ? "Draft created" : event.action === "SUBMIT_FOR_APPROVAL" ? "Submitted for approval" : event.action === "APPROVE" ? "Approved and posted" : event.action === "REJECT" ? "Rejected" : event.action === "NOTE" ? "Activity note" : event.action === "SEND_NOTICES" ? "Notices sent" : event.action.replaceAll("_", " ").toLowerCase(),
+    })) });
   }
 
   static async fundLpDashboardSummary(fundId: string) {
@@ -615,8 +707,9 @@ export class CapitalCallService {
     };
   }
 
-  static async sendNotices(fundId: string, capitalCallId: string) {
+  static async sendNotices(fundId: string, capitalCallId: string, userId?: string) {
     const call = await this.getById(fundId, capitalCallId);
+    if (!["INITIATED", "NOTICES_SENT"].includes(call.status)) throw new Error("Notices can be sent only after an approver has posted the capital call");
     const fundName = call.fund?.name;
     if (!fundName) throw new Error("Fund not found");
 
@@ -667,7 +760,16 @@ export class CapitalCallService {
     const fundNameEsc = escapeHtml(fundName);
     const sentRecipients: Array<{ allocationId: string; lpName: string; email: string }> = [];
 
-    const letterhead = await loadCapitalCallAccountingLetterhead();
+    // Capital-call customer-facing documents use the NVCCZ brand consistently.
+    // Keep the active accounting profile's logo and address details, but do not
+    // use its location label as the name of the fund manager.
+    const nvcczLogo = readFileSync(path.resolve(__dirname, "../../assets/brands/nvccz.png"));
+    const letterhead: CapitalCallAccountingLetterhead = {
+      ...(await loadCapitalCallAccountingLetterhead()),
+      displayName: "NVCCZ",
+      logoUrlForEmail: null,
+      logoBuffer: nvcczLogo,
+    };
     const letterheadHtml = capitalCallEmailLetterheadBlockHtml(letterhead);
 
     const concurrency = capitalCallEmailConcurrency();
@@ -719,6 +821,13 @@ export class CapitalCallService {
         fundName,
         subjectDateLabel: dateLabel,
         html,
+        inlineAttachments: letterhead.logoBuffer
+          ? [{
+              filename: "nvccz-capital-call-letterhead-logo",
+              content: letterhead.logoBuffer,
+              cid: "nvccz-capital-call-letterhead-logo",
+            }]
+          : undefined,
         pdfAttachment: { filename: pdfFilename, content: pdfBuffer },
       });
       sentRecipients.push({
@@ -764,6 +873,7 @@ export class CapitalCallService {
         status: call.status === "INITIATED" ? "NOTICES_SENT" : call.status,
       },
     });
+    await recordCapitalCallActivity(userId || call.createdById, capitalCallId, "SEND_NOTICES", { status: "NOTICES_SENT", recipientCount: toSend.length });
 
     const data = await this.getById(fundId, capitalCallId);
     return { ...data, noticeDispatch: report };

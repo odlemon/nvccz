@@ -395,7 +395,7 @@ router.patch("/:id/send", InvoiceController.sendInvoice);
  *                 description: Payment method used
  *               paymentAmount:
  *                 type: number
- *                 description: Amount received in invoice currency (ZiG/ZWL). If less than outstanding, invoice stays PARTIALLY_PAID; omit to pay remaining balance in full.
+ *                 description: Amount received in invoice currency (USD or ZiG). If less than outstanding, invoice stays PARTIALLY_PAID; omit to pay remaining balance in full.
  *               paymentCurrencyId:
  *                 type: string
  *                 description: Optional; must match invoice currency for partial payments (same-currency path).
@@ -454,4 +454,4 @@ router.patch("/:id/void", InvoiceController.voidInvoice);
 
 
 
-export default router; 
+export default router;

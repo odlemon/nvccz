@@ -15,13 +15,17 @@ const prisma = new PrismaClient() as any;
 const password = process.env.UAT_TEST_PASSWORD || "admin123";
 
 const PERSONAS = [
+  ["admin", "Synthetic Local Admin", "ADMIN", "Operations", "admin"],
   ["tino", "Synthetic CEO", "CEO", "Investments", "CEO"],
   ["sophia", "Synthetic CFO", "CFO", "Finance", "Chief Financial Officer"],
-  ["ropa", "Synthetic Finance Assistant", "FIN_ASST", "Finance", "Finance Assistant"],
+  ["ropa", "Synthetic Payroll Administrator", "PAYROLL_ADMIN", "Finance", "Payroll Administrator"],
   ["brendon", "Synthetic Investment Analyst 1", "INV_ANALYST", "Investments", "Investment Analyst"],
   ["natsai", "Synthetic Investment Analyst 2", "INV_ANALYST", "Investments", "Investment Analyst"],
   ["vongai", "Synthetic Investment Analyst 3", "INV_ANALYST", "Investments", "Investment Analyst"],
   ["gilbert", "Synthetic Portfolio Manager", "PORTFOLIO_MGR", "Investments", "Portfolio Manager"],
+  ["finance-owner", "Synthetic Finance Owner", "FIN_OWNER", "Finance", "Finance Owner"],
+  ["finance-approver", "Synthetic Finance Approver", "ACCOUNTANT", "Finance", "Accountant"],
+  ["sibusisiwa-ops", "Synthetic Sibusisiwa UAT", "MONITORING_EVALUATION", "Operations", "Monitoring & Evaluation Officer"],
 ] as const;
 
 async function main() {

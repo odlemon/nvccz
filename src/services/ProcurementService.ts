@@ -28,6 +28,7 @@ import { computePurchaseRequisitionContentFingerprint } from "../utils/purchaseR
 import { normalizeRfqItemLinesFromBody, prItemsToNormalizedRfqLines } from "../utils/rfqItemInput";
 import { isModulePrivilegedUser, isCfoUser } from "../config/cfoModulePermissions";
 import { assertValidProcurementLineItems } from "../utils/procurementLineItemValidation";
+import { configuredChartOfAccountsNumber, COA_KEYS } from "../config/chartOfAccountsMapping";
 
 // Hardcoded departments
 export enum Department {
@@ -3734,7 +3735,7 @@ export class ProcurementService {
       const accountsPayableAccount = await prisma.chartOfAccounts.findFirst({
         where: {
           OR: [
-            { accountNo: "2000" },
+            { accountNo: configuredChartOfAccountsNumber(COA_KEYS.ACCOUNTS_PAYABLE, "2000") },
             { accountName: { contains: "Accounts Payable" } }
           ],
           isActive: true

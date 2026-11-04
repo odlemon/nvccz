@@ -1,0 +1,7 @@
+ALTER TABLE `event_guests`
+  ADD COLUMN `invitationSentAt` DATETIME(3) NULL,
+  ADD COLUMN `deliveryStatus` VARCHAR(191) NOT NULL DEFAULT 'PENDING',
+  ADD COLUMN `deliveryError` TEXT NULL,
+  ADD COLUMN `openedAt` DATETIME(3) NULL,
+  ADD COLUMN `lastOpenedAt` DATETIME(3) NULL,
+  ADD COLUMN `openCount` INTEGER NOT NULL DEFAULT 0;

@@ -81,6 +81,13 @@ export const HARDCODED_ROLES: HardcodedRole[] = [
     description: "Supports finance operations and assists senior staff"
   },
   {
+    code: "PAYROLL_ADMIN",
+    name: "Payroll Administrator",
+    level: 4,
+    department: "Finance",
+    description: "Full payroll administration without widening general Finance Assistant access"
+  },
+  {
     code: "FIN_MEM",
     name: "Finance Member",
     level: 1,
@@ -132,6 +139,13 @@ export const HARDCODED_ROLES: HardcodedRole[] = [
     level: 5,
     department: "Operations",
     description: "Head of operations department, oversees all operational activities"
+  },
+  {
+    code: "MONITORING_EVALUATION",
+    name: "Monitoring & Evaluation Officer",
+    level: 4,
+    department: "Operations",
+    description: "Monitors organizational performance, outcomes, and evaluation reporting"
   },
   {
     code: "OPS_OFF",

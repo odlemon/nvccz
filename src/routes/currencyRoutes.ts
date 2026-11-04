@@ -30,12 +30,12 @@ router.use(authenticate);
  *             properties:
  *               code:
  *                 type: string
- *                 description: Currency code (e.g., ZWL, USD, EUR)
- *                 example: "ZWL"
+ *                 description: Currency code (e.g., ZIG, USD, EUR)
+ *                 example: "ZIG"
  *               name:
  *                 type: string
  *                 description: Currency name
- *                 example: "Zimbabwe Dollar"
+ *                 example: "Zimbabwe Gold"
  *               symbol:
  *                 type: string
  *                 description: Currency symbol
@@ -274,4 +274,4 @@ router.get("/default", currencyController.getDefaultCurrency);
  */
 router.post("/:id/set-default", currencyController.setDefaultCurrency);
 
-export default router; 
+export default router;

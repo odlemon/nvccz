@@ -24,9 +24,13 @@ const shape = (r) => ({ id: r.id, date: r.date, rate: n(r.rate), pair: `${r.from
 /** Units of `code` per one base unit at the latest rate on or before `asOf` (either direction stored). */
 async function perBase(baseId: string, curId: string, asOf: Date): Promise<number | null> {
   if (curId === baseId) return 1;
-  const direct = await prisma.exchangeRate.findFirst({ where: { fromCurrencyId: baseId, toCurrencyId: curId, isActive: true, date: { lte: asOf } }, orderBy: { date: "desc" } });
+  const pairCurrencies = await prisma.currency.findMany({ where: { id: { in: [baseId, curId] } }, select: { id: true, code: true } });
+  const codes = pairCurrencies.map((c) => c.code.toUpperCase());
+  const usdZigPair = codes.includes("USD") && codes.some((c) => ["ZIG", "ZWG"].includes(c));
+  const allowedBasis = usdZigPair ? { source: { in: ["ZIMRATE_ASK", "MANUAL_ASK"] } } : {};
+  const direct = await prisma.exchangeRate.findFirst({ where: { fromCurrencyId: baseId, toCurrencyId: curId, isActive: true, date: { lte: asOf }, ...allowedBasis }, orderBy: { date: "desc" } });
   if (direct && n(direct.rate) > 0) return n(direct.rate);
-  const inverse = await prisma.exchangeRate.findFirst({ where: { fromCurrencyId: curId, toCurrencyId: baseId, isActive: true, date: { lte: asOf } }, orderBy: { date: "desc" } });
+  const inverse = await prisma.exchangeRate.findFirst({ where: { fromCurrencyId: curId, toCurrencyId: baseId, isActive: true, date: { lte: asOf }, ...allowedBasis }, orderBy: { date: "desc" } });
   if (inverse && n(inverse.rate) > 0) return 1 / n(inverse.rate);
   return null;
 }
@@ -35,22 +39,28 @@ export const FxRatesController = {
   list: run(async (req) => {
     const { from, to, dateFrom, dateTo } = req.query as any;
     const limit = Math.min(Math.max(parseInt(String(req.query.limit || "60"), 10) || 60, 1), 500);
+    const page = Math.max(1, parseInt(String(req.query.page || "1"), 10) || 1);
     const cur = await prisma.currency.findMany({ select: { id: true, code: true } });
-    const idOf = (code) => (code ? cur.find((c) => c.code.toUpperCase() === String(code).toUpperCase())?.id : undefined);
-    const where: any = { isActive: true };
+    const selectable = cur.filter((c) => c.code.toUpperCase() !== "ZWL");
+    const selectableIds = selectable.map((c) => c.id);
+    const idOf = (code) => (code ? selectable.find((c) => c.code.toUpperCase() === String(code).toUpperCase())?.id : undefined);
+    const where: any = { isActive: true, fromCurrencyId: { in: selectableIds }, toCurrencyId: { in: selectableIds } };
     if (from) where.fromCurrencyId = idOf(from) || "none";
     if (to) where.toCurrencyId = idOf(to) || "none";
     if (dateFrom || dateTo) where.date = { ...(dateFrom ? { gte: new Date(`${String(dateFrom).slice(0, 10)}T00:00:00Z`) } : {}), ...(dateTo ? { lte: new Date(`${String(dateTo).slice(0, 10)}T23:59:59Z`) } : {}) };
-    const rows = await prisma.exchangeRate.findMany({ where, orderBy: [{ date: "desc" }, { createdAt: "desc" }], take: limit, select: SEL });
-    const pairs = await prisma.exchangeRate.groupBy({ by: ["fromCurrencyId", "toCurrencyId"], where: { isActive: true } });
+    const [rows, total] = await Promise.all([
+      prisma.exchangeRate.findMany({ where, orderBy: [{ date: "desc" }, { createdAt: "desc" }], skip: (page - 1) * limit, take: limit, select: SEL }),
+      prisma.exchangeRate.count({ where }),
+    ]);
+    const pairs = await prisma.exchangeRate.groupBy({ by: ["fromCurrencyId", "toCurrencyId"], where: { isActive: true, fromCurrencyId: { in: selectableIds }, toCurrencyId: { in: selectableIds } } });
     const latest = [];
     for (const p of pairs) {
       const r = await prisma.exchangeRate.findFirst({ where: { fromCurrencyId: p.fromCurrencyId, toCurrencyId: p.toCurrencyId, isActive: true }, orderBy: { date: "desc" }, select: SEL });
       const prev = r && (await prisma.exchangeRate.findFirst({ where: { fromCurrencyId: p.fromCurrencyId, toCurrencyId: p.toCurrencyId, isActive: true, date: { lt: r.date } }, orderBy: { date: "desc" }, select: { rate: true, date: true } }));
       if (r) latest.push({ ...shape(r), previous: prev ? { rate: n(prev.rate), date: prev.date } : null });
     }
-    const base = await prisma.currency.findFirst({ where: { isDefault: true }, select: { code: true } });
-    return { baseCurrency: base?.code || null, latest, rates: rows.map(shape) };
+    const base = await prisma.currency.findFirst({ where: { isDefault: true, code: { not: "ZWL" } }, select: { code: true } });
+    return { baseCurrency: base?.code || null, latest, rates: rows.map(shape), total, page, totalPages: Math.max(1, Math.ceil(total / limit)) };
   }),
 
   /** Record a rate for a date (UTC day). A date already rated is corrected: the old value and the reason are audited. */
@@ -67,23 +77,24 @@ export const FxRatesController = {
     const cur = await prisma.currency.findMany({ select: { id: true, code: true } });
     const f = cur.find((c) => c.code.toUpperCase() === String(from || "").toUpperCase()), t = cur.find((c) => c.code.toUpperCase() === String(to || "").toUpperCase());
     if (!f || !t || f.id === t.id) throw fail("Choose two different currencies.");
+    if ([f.code, t.code].some((code) => code.toUpperCase() === "ZWL")) throw fail("ZWL is retired and cannot be used for new exchange rates.");
     const when = new Date(`${day}T00:00:00.000Z`);
     const existing = await prisma.exchangeRate.findUnique({ where: { date_fromCurrencyId_toCurrencyId: { date: when, fromCurrencyId: f.id, toCurrencyId: t.id } } });
     if (existing && !String(reason || "").trim()) throw fail(`${f.code}/${t.code} already has a rate for ${day} (${n(existing.rate)}); give the reason for correcting it.`);
     const row = existing
-      ? await prisma.exchangeRate.update({ where: { id: existing.id }, data: { rate: String(value), source: "MANUAL", isActive: true, createdById: req.user.id }, select: SEL })
-      : await prisma.exchangeRate.create({ data: { date: when, fromCurrencyId: f.id, toCurrencyId: t.id, rate: String(value), source: "MANUAL", isActive: true, createdById: req.user.id }, select: SEL });
-    await AuditService.log({ userId: req.user.id, action: existing ? "UPDATE" : "CREATE", entityType: "ExchangeRate", entityId: row.id, oldValues: existing ? { rate: n(existing.rate), source: existing.source } : null, newValues: { pair: `${f.code}/${t.code}`, date: day, rate: value, source: "MANUAL", reason: reason || null } }).catch(() => null);
+      ? await prisma.exchangeRate.update({ where: { id: existing.id }, data: { rate: String(value), source: "MANUAL_ASK", isActive: true, createdById: req.user.id }, select: SEL })
+      : await prisma.exchangeRate.create({ data: { date: when, fromCurrencyId: f.id, toCurrencyId: t.id, rate: String(value), source: "MANUAL_ASK", isActive: true, createdById: req.user.id }, select: SEL });
+    await AuditService.log({ userId: req.user.id, action: existing ? "UPDATE" : "CREATE", entityType: "ExchangeRate", entityId: row.id, oldValues: existing ? { rate: n(existing.rate), source: existing.source } : null, newValues: { pair: `${f.code}/${t.code}`, date: day, rate: value, source: "MANUAL_ASK", rateBasis: "ASK", reason: reason || null } }).catch(() => null);
     return { ...shape(row), corrected: !!existing };
   }),
 
   /** What is held in each non-base currency: bank accounts (cashbook), short-term investments, open customer invoices
    *  and supplier bills, in that currency and in the base currency at the latest rate. */
   exposure: run(async () => {
-    const base = await prisma.currency.findFirst({ where: { isDefault: true }, select: { id: true, code: true } });
+    const base = await prisma.currency.findFirst({ where: { isDefault: true, code: { not: "ZWL" } }, select: { id: true, code: true } });
     if (!base) throw fail("No base currency is set.");
     const now = new Date();
-    const currencies = await prisma.currency.findMany({ where: { isActive: true, NOT: { id: base.id } }, select: { id: true, code: true } });
+    const currencies = await prisma.currency.findMany({ where: { isActive: true, NOT: { id: base.id }, code: { not: "ZWL" } }, select: { id: true, code: true } });
     const out = [];
     for (const c of currencies) {
       const [banks, sti, ar, ap] = await Promise.all([

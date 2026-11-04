@@ -4,6 +4,7 @@ import { prisma } from "../utils/database";
 import { computeAchievementPercent } from "./performanceGoalRollupUtils";
 import { PerformanceGoalService } from "./PerformanceGoalService";
 import { filterUsersByNotificationPreference } from "./NotificationPreferenceService";
+import { configuredChartOfAccountsNumber, COA_KEYS } from "../config/chartOfAccountsMapping";
 
 export interface GoalTrackingResult {
   goalId: string;
@@ -264,7 +265,7 @@ export class EnhancedGoalTrackingService {
                 status: 'POSTED'
               },
               chartOfAccount: {
-                accountNo: '4000' // Sales Revenue account
+                accountNo: configuredChartOfAccountsNumber(COA_KEYS.SALES_REVENUE, '4000') // Sales Revenue account
               }
             }
           });

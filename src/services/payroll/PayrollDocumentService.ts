@@ -94,20 +94,72 @@ const LIST_SELECT = {
 
 export class PayrollDocumentService {
   static async list() {
-    const rows = await prisma.payrollDocument.findMany({
-      orderBy: { createdAt: "desc" },
-      select: LIST_SELECT,
+    const [rows, certificates] = await Promise.all([
+      prisma.payrollDocument.findMany({
+        orderBy: { createdAt: "desc" },
+        select: LIST_SELECT,
+      }),
+      prisma.employeeCertification.findMany({
+        where: { OR: [{ storagePath: { not: null } }, { fileUrl: { not: null } }] },
+        orderBy: { createdAt: "desc" },
+        select: {
+          id: true,
+          issuedDate: true,
+          createdAt: true,
+          storagePath: true,
+          fileUrl: true,
+          employee: {
+            select: {
+              employeeNumber: true,
+              user: { select: { firstName: true, lastName: true } },
+            },
+          },
+          course: { select: { code: true, title: true } },
+          verifiedBy: { select: { firstName: true, lastName: true } },
+        },
+      }),
+    ])
+    const certificateDocuments = certificates.map((certificate: any) => {
+      const employeeName =
+        `${certificate.employee?.user?.firstName ?? ""} ${certificate.employee?.user?.lastName ?? ""}`.trim() ||
+        certificate.employee?.employeeNumber ||
+        "Employee"
+      const employeeNumber = String(certificate.employee?.employeeNumber || "EMP").replace(/[^A-Za-z0-9-]/g, "")
+      const courseCode = String(certificate.course?.code || "COURSE").replace(/[^A-Za-z0-9-]/g, "")
+      const issuedDate = certificate.issuedDate instanceof Date
+        ? certificate.issuedDate.toISOString().slice(0, 10).replace(/-/g, "")
+        : "DATE-UNKNOWN"
+      const verifier = certificate.verifiedBy
+        ? `${certificate.verifiedBy.firstName ?? ""} ${certificate.verifiedBy.lastName ?? ""}`.trim()
+        : null
+      return {
+        id: `CERT-${certificate.id}`,
+        reference: `CERT-${employeeNumber}-${courseCode}-${issuedDate}`,
+        name: `${employeeName} - ${certificate.course?.title || "Training"} certificate`,
+        category: "Training and compliance",
+        classification: "RESTRICTED",
+        periodLabel: null,
+        payrollRun: null,
+        mimeType: null,
+        fileSizeBytes: null,
+        uploadedBy: verifier ? { id: null, name: verifier } : null,
+        createdAt: certificate.createdAt,
+        updatedAt: certificate.createdAt,
+      }
     })
+    const items = [...rows.map(shape), ...certificateDocuments].sort(
+      (left: any, right: any) => new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime(),
+    )
     // A category already in use stays listed even if it is later dropped from the
     // catalogue, so no stored document disappears from the folder view.
     const categories = Array.from(
-      new Set([...PAYROLL_DOCUMENT_CATEGORIES, ...rows.map((r: any) => r.category)]),
+      new Set([...PAYROLL_DOCUMENT_CATEGORIES, ...items.map((r: any) => r.category)]),
     )
     return {
-      items: rows.map(shape),
+      items,
       categories,
       classifications: PAYROLL_DOCUMENT_CLASSIFICATIONS,
-      total: rows.length,
+      total: items.length,
     }
   }
 
@@ -174,17 +226,42 @@ export class PayrollDocumentService {
    * exists but its file does not, so the caller can audit the failed attempt too.
    */
   static async fetchFile(id: string) {
-    const doc = await prisma.payrollDocument.findUnique({
-      where: { id: String(id) },
-      select: {
-        id: true,
-        name: true,
-        classification: true,
-        mimeType: true,
-        storagePath: true,
-        fileUrl: true,
-      },
-    })
+    const requestedId = String(id)
+    const isCertificate = requestedId.startsWith("CERT-")
+    const doc = isCertificate
+      ? await prisma.employeeCertification.findUnique({
+          where: { id: requestedId.slice("CERT-".length) },
+          select: {
+            id: true,
+            storagePath: true,
+            fileUrl: true,
+            employee: {
+              select: {
+                employeeNumber: true,
+                user: { select: { firstName: true, lastName: true } },
+              },
+            },
+            course: { select: { title: true } },
+          },
+        }).then((certificate: any) => certificate ? {
+          id: requestedId,
+          name: `${`${certificate.employee?.user?.firstName ?? ""} ${certificate.employee?.user?.lastName ?? ""}`.trim() || certificate.employee?.employeeNumber || "Employee"} - ${certificate.course?.title || "Training"} certificate`,
+          classification: "RESTRICTED",
+          mimeType: "application/octet-stream",
+          storagePath: certificate.storagePath,
+          fileUrl: certificate.fileUrl,
+        } : null)
+      : await prisma.payrollDocument.findUnique({
+          where: { id: requestedId },
+          select: {
+            id: true,
+            name: true,
+            classification: true,
+            mimeType: true,
+            storagePath: true,
+            fileUrl: true,
+          },
+        })
     if (!doc) throw bad("Document not found", 404)
     try {
       const buffer = await remoteUploadService.downloadFile(doc.storagePath || doc.fileUrl)

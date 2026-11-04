@@ -36,4 +36,18 @@ router.post(
   AccountingDocumentController.upload
 );
 
+router.get("/expenses/:expenseId", authenticate, async (req: any, res: any) => {
+  req.query.expenseId = req.params.expenseId;
+  return AccountingDocumentController.list(req, res);
+});
+router.post(
+  "/expenses/:expenseId",
+  authenticate,
+  accountingDocumentUpload.single("file"),
+  async (req: any, res: any) => {
+    req.body = { ...(req.body || {}), expenseId: req.params.expenseId, category: "Expense supporting document" };
+    return AccountingDocumentController.upload(req, res);
+  }
+);
+
 export default router;

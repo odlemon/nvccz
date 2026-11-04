@@ -76,7 +76,7 @@ export class TaxReturnPackApprovalService {
     if (!isVat && totalTax > 0) {
       journalEntryId = await TaxReturnPackGlPostingService.postTaxAccrual({
         packId,
-        entityName: pack.forecastEntity.name,
+        entityName: pack.forecastEntity?.isDefault && pack.forecastEntity?.companyProfile?.legalName || pack.forecastEntity.name,
         amount: totalTax,
         createdById: checkerUserId,
         effectiveDate: pack.periodEnd,

@@ -43,6 +43,8 @@ export interface PayrollCalculationResult {
     isStatutory: boolean;
     /** When set, payroll deduction rows and GL classification use this catalog row (avoids taxRule.name vs DeductionTypes.name mismatches). */
     deductionTypeId?: string;
+    /** Native currency for a dual-currency payroll leg; scalar legacy calculations inherit the run currency. */
+    currencyCode?: 'USD' | 'ZIG';
   }>;
 }
 
@@ -171,10 +173,13 @@ export class PayrollService {
 
         if (isEffective) {
           // Currency conversion for allowances
-          let allowanceAmount = salaryStructure.amount;
+          const percentage = salaryStructure.allowanceType.calculationMethod === 'PERCENT_BASIC';
+          let allowanceAmount = percentage
+            ? basicSalary.mul(salaryStructure.allowanceType.calculationRate || 0).div(100)
+            : salaryStructure.amount;
           
           // If allowance has different currency than payroll currency, convert it
-          if (salaryStructure.currencyId && salaryStructure.currencyId !== currencyId) {
+          if (!percentage && salaryStructure.currencyId && salaryStructure.currencyId !== currencyId) {
             allowanceAmount = this.convertCurrency(salaryStructure.amount, salaryStructure.currencyId, currencyId);
           }
 
@@ -398,6 +403,16 @@ export class PayrollService {
   ): Promise<{ created: number; skippedUnresolved: number }> {
     let created = 0;
     let skippedUnresolved = 0;
+    const currencyCodes = [...new Set(calculation.deductions.map((deduction) => deduction.currencyCode).filter(Boolean))] as string[];
+    const currencies = currencyCodes.length
+      ? await prisma.currency.findMany({ where: { code: { in: currencyCodes } }, select: { id: true, code: true } })
+      : [];
+    const currencyIdByCode = new Map(currencies.map((currency: any) => [String(currency.code).toUpperCase(), currency.id]));
+    for (const currencyCode of currencyCodes) {
+      if (!currencyIdByCode.has(currencyCode.toUpperCase())) {
+        throw new Error(`Payroll deduction currency ${currencyCode} is not configured. No deduction rows were persisted.`);
+      }
+    }
     for (const deduction of calculation.deductions) {
       let deductionTypeId = deduction.deductionTypeId;
       if (!deductionTypeId) {
@@ -429,7 +444,9 @@ export class PayrollService {
             employeePayrollId,
             deductionTypeId,
             amount: deduction.amount,
-            currencyId,
+            currencyId: deduction.currencyCode
+              ? currencyIdByCode.get(deduction.currencyCode.toUpperCase())
+              : currencyId,
           },
         });
         created += 1;
@@ -640,34 +657,27 @@ export class PayrollService {
           }
         });
 
+        // Replace calculated component lines on recalculation, so ledger
+        // allocations are never doubled by a prior processing attempt.
+        const employeePayrollRow = await prisma.employeePayroll.findFirst({
+          where: { payrollRunId, employeeId: employee.id },
+        });
+        if (!employeePayrollRow) throw new Error(`Employee payroll row missing for employee ${employee.id}`);
+        await prisma.payrollAllowance.deleteMany({ where: { employeePayrollId: employeePayrollRow.id } });
+        await prisma.payrollDeduction.deleteMany({ where: { employeePayrollId: employeePayrollRow.id } });
+
         // Create allowance records
         for (const allowance of calculation.allowances) {
-          const allowanceType = await prisma.allowanceTypes.findFirst({
-            where: { name: allowance.type }
-          });
-
-          if (allowanceType) {
+          if (allowance.allowanceTypeId) {
             await prisma.payrollAllowance.create({
               data: {
-                employeePayrollId: (await prisma.employeePayroll.findFirst({
-                  where: {
-                    payrollRunId,
-                    employeeId: employee.id
-                  }
-                }))!.id,
-                allowanceTypeId: allowanceType.id,
+                employeePayrollId: employeePayrollRow.id,
+                allowanceTypeId: allowance.allowanceTypeId,
                 amount: allowance.amount,
                 currencyId: payrollRun.currencyId
               }
             });
           }
-        }
-
-        const employeePayrollRow = await prisma.employeePayroll.findFirst({
-          where: { payrollRunId, employeeId: employee.id },
-        });
-        if (!employeePayrollRow) {
-          throw new Error(`Employee payroll row missing after upsert for employee ${employee.id}`);
         }
 
         await PayrollService.persistPayrollDeductionLinesFromCalculation(
@@ -833,13 +843,16 @@ export class PayrollService {
       const payrollRun = await prisma.payrollRun.findUnique({
         where: { id: payrollRunId },
         include: {
+          currency: true,
           employeePayrolls: {
             include: {
               deductions: {
                 include: {
-                  deductionType: true
+                  deductionType: true,
+                  currency: true,
                 }
               },
+              allowances: { include: { allowanceType: true } },
               legs: true,
             }
           }
@@ -857,6 +870,8 @@ export class PayrollService {
       let totalNSSA = new Decimal(0);
       let totalPension = new Decimal(0);
       let totalSDL = new Decimal(0);
+      let totalOther = new Decimal(0);
+      const liabilityParts: Array<{ code: string; accountId?: string | null; amount: Decimal }> = [];
 
       // Legs are stored per currency. A ZiG leg's amounts are ZiG, and adding
       // them to USD amounts produced a PAYE credit of 60,890 against a gross of
@@ -887,8 +902,23 @@ export class PayrollService {
             totalPAYE = totalPAYE
               .add(toRunCurrency(leg.payeAmount, cc))
               .add(toRunCurrency(leg.aidsLevyAmount, cc));
+            liabilityParts.push({ code: 'PAYE', amount: toRunCurrency(leg.payeAmount, cc) });
+            liabilityParts.push({ code: 'AIDS_LEVY', amount: toRunCurrency(leg.aidsLevyAmount, cc) });
+            liabilityParts.push({ code: 'NSSA', amount: toRunCurrency(leg.nssaAmount, cc) });
+            liabilityParts.push({ code: 'SDL', amount: toRunCurrency(leg.sdlAmount, cc) });
             totalNSSA = totalNSSA.add(toRunCurrency(leg.nssaAmount, cc));
             totalSDL = totalSDL.add(toRunCurrency(leg.sdlAmount, cc));
+            totalOther = totalOther.add(toRunCurrency(leg.otherDeductions, cc));
+          }
+          for (const deduction of employeePayroll.deductions) {
+            const dt = deduction.deductionType;
+            const code = String(dt.code || '').toUpperCase();
+            if (/PAYE|NSSA|AIDS|^SDL/.test(code)) continue;
+            liabilityParts.push({
+              code: 'OTHER',
+              accountId: dt.glAccountId,
+              amount: toRunCurrency(deduction.amount, String(deduction.currency?.code || payrollRun.currency?.code || 'USD')),
+            });
           }
           // The deduction rows mirror the legs for a split-currency employee, so
           // reading both counted every statutory amount twice: NSSA was credited
@@ -906,18 +936,28 @@ export class PayrollService {
           const deductionTypeCode = String(dt.code || '').toUpperCase();
 
           if (bucket === 'PAYE') {
-            totalPAYE = totalPAYE.add(deduction.amount);
+            const amount = toRunCurrency(deduction.amount, String(deduction.currency?.code || payrollRun.currency?.code || 'USD'));
+            totalPAYE = totalPAYE.add(amount);
+            liabilityParts.push({ code: deductionTypeCode.includes('AIDS') ? 'AIDS_LEVY' : 'PAYE', accountId: dt.glAccountId, amount });
             console.log(`   Found PAYE deduction: ${deductionTypeName} = $${deduction.amount.toString()}`);
           } else if (bucket === 'NSSA_PENSION') {
+            const amount = toRunCurrency(deduction.amount, String(deduction.currency?.code || payrollRun.currency?.code || 'USD'));
+            liabilityParts.push({ code: 'NSSA', accountId: dt.glAccountId, amount });
             if (deductionTypeCode.includes('PENSION') || deductionTypeName.includes('PENSION')) {
-              totalPension = totalPension.add(deduction.amount);
+              totalPension = totalPension.add(amount);
               console.log(`   Found Pension deduction: ${deductionTypeName} = $${deduction.amount.toString()}`);
             } else {
-              totalNSSA = totalNSSA.add(deduction.amount);
+              totalNSSA = totalNSSA.add(amount);
               console.log(`   Found NSSA deduction: ${deductionTypeName} = $${deduction.amount.toString()}`);
             }
           } else if (bucket === 'SDL') {
-            totalSDL = totalSDL.add(deduction.amount);
+            const amount = toRunCurrency(deduction.amount, String(deduction.currency?.code || payrollRun.currency?.code || 'USD'));
+            totalSDL = totalSDL.add(amount);
+            liabilityParts.push({ code: 'SDL', accountId: dt.glAccountId, amount });
+          } else {
+            const amount = toRunCurrency(deduction.amount, String(deduction.currency?.code || payrollRun.currency?.code || 'USD'));
+            totalOther = totalOther.add(amount);
+            liabilityParts.push({ code: 'OTHER', accountId: dt.glAccountId, amount });
           }
         }
       }
@@ -941,7 +981,7 @@ export class PayrollService {
       console.log(`   Total Net Wages Payable: $${totalNetPay.toString()}`);
       
       // Verify: PAYE + NSSA/Pension + Net Pay = Gross Pay (within rounding tolerance)
-      const calculatedTotal = totalPAYE.add(totalNSSAPension).add(totalSDL).add(totalNetPay);
+      const calculatedTotal = totalPAYE.add(totalNSSAPension).add(totalSDL).add(totalOther).add(totalNetPay);
       const difference = totalGrossPay.sub(calculatedTotal).abs();
       console.log(`   Verification: Gross Pay ($${totalGrossPay.toString()}) = PAYE + NSSA/Pension + SDL + Net Pay ($${calculatedTotal.toString()})`);
       console.log(`   Difference: $${difference.toString()}`);
@@ -959,7 +999,8 @@ export class PayrollService {
       const netWagesPayable = totalGrossPay
         .sub(totalPAYE)
         .sub(totalNSSAPension)
-        .sub(totalSDL);
+        .sub(totalSDL)
+        .sub(totalOther);
 
       if (netWagesPayable.lt(0)) {
         throw new Error(
@@ -1048,14 +1089,45 @@ export class PayrollService {
         debitAmount: Decimal;
         creditAmount: Decimal;
         description: string;
-      }> = [
-        {
-          chartOfAccountId: salariesExpenseAccount.id,
-          debitAmount: totalGrossPay,
-          creditAmount: new Decimal(0),
-          description: `Gross Pay Expense: ${payrollRun.payPeriod}`,
-        },
-      ];
+      }> = [];
+
+      const expenses = new Map<string, Decimal>();
+      let mappedEarnings = new Decimal(0);
+      for (const employeePayroll of payrollRun.employeePayrolls) {
+        for (const allowance of employeePayroll.allowances) {
+          const accountId = allowance.allowanceType.glAccountId;
+          if (!accountId) continue;
+          const amount = new Decimal(allowance.amount.toString());
+          mappedEarnings = mappedEarnings.add(amount);
+          expenses.set(accountId, (expenses.get(accountId) || new Decimal(0)).add(amount));
+        }
+      }
+      if (mappedEarnings.gt(totalGrossPay.add(0.01))) throw new Error('Mapped earnings exceed payroll gross; check the calculated allowance lines before posting.');
+      expenses.set(salariesExpenseAccount.id, (expenses.get(salariesExpenseAccount.id) || new Decimal(0)).add(totalGrossPay.sub(mappedEarnings)));
+
+      const configuredTypes = await prisma.deductionTypes.findMany({
+        where: { isActive: true, glAccountId: { not: null }, effectiveDate: { lte: payrollRun.endDate }, OR: [{ endDate: null }, { endDate: { gte: payrollRun.endDate } }] },
+        select: { code: true, glAccountId: true },
+      });
+      const mappedByCode = new Map(configuredTypes.map((item) => [String(item.code).toUpperCase(), item.glAccountId]));
+      const defaults: Record<string, string> = { PAYE: payePayableAccount.id, AIDS_LEVY: payePayableAccount.id, NSSA: nssaPensionPayableAccount.id, SDL: sdlPayableAccount.id };
+      const liabilities = new Map<string, Decimal>();
+      let otherLines = new Decimal(0);
+      for (const part of liabilityParts) {
+        if (part.amount.lte(0)) continue;
+        if (part.code === 'OTHER') otherLines = otherLines.add(part.amount);
+        const accountId = part.accountId || mappedByCode.get(part.code) || defaults[part.code];
+        if (!accountId) throw new Error('A payroll deduction has no liability account mapping. Configure the deduction before posting.');
+        liabilities.set(accountId, (liabilities.get(accountId) || new Decimal(0)).add(part.amount));
+      }
+      if (otherLines.sub(totalOther).abs().gt(0.05)) throw new Error('Payroll deduction detail does not reconcile to the currency legs. No journal was posted.');
+      const accountIds = [...new Set([...expenses.keys(), ...liabilities.keys()])];
+      const accounts = await prisma.chartOfAccounts.findMany({ where: { id: { in: accountIds }, isActive: true }, select: { id: true, accountType: true } });
+      const accountTypes = new Map(accounts.map((account) => [account.id, String(account.accountType).toLowerCase()]));
+      for (const [accountId, amount] of expenses) {
+        if (!accountTypes.get(accountId)?.includes('expense')) throw new Error('A mapped payroll expense account is missing, inactive or not an expense account.');
+        if (amount.gt(0)) plannedLines.push({ chartOfAccountId: accountId, debitAmount: amount, creditAmount: new Decimal(0), description: `Payroll expense: ${payrollRun.payPeriod}` });
+      }
 
       const creditLine = (accountId: string, amount: Decimal, description: string) => {
         if (amount.lte(0)) return;
@@ -1067,13 +1139,10 @@ export class PayrollService {
         });
       };
 
-      creditLine(payePayableAccount.id, totalPAYE, `PAYE Payable: ${payrollRun.payPeriod}`);
-      creditLine(
-        nssaPensionPayableAccount.id,
-        totalNSSAPension,
-        `NSSA/Pension Payable: ${payrollRun.payPeriod}`
-      );
-      creditLine(sdlPayableAccount.id, totalSDL, `SDL Payable: ${payrollRun.payPeriod}`);
+      for (const [accountId, amount] of liabilities) {
+        if (!accountTypes.get(accountId)?.includes('liabil')) throw new Error('A mapped payroll liability account is missing, inactive or not a liability account.');
+        creditLine(accountId, amount, `Payroll deductions payable: ${payrollRun.payPeriod}`);
+      }
       creditLine(
         netWagesPayableAccount.id,
         totalNetPay,
@@ -1343,6 +1412,9 @@ export class PayrollService {
           },
           employeePayrolls: {
             include: {
+              legs: true,
+              allowances: { include: { allowanceType: true, currency: true } },
+              deductions: { include: { deductionType: true, currency: true } },
               employee: {
                 include: { user: true }
               }
@@ -1504,8 +1576,9 @@ export class PayrollService {
       const employeePayroll = await prisma.employeePayroll.findFirst({
         where: { payrollRunId, employeeId },
         include: {
-          allowances: { include: { allowanceType: true } },
-          deductions: { include: { deductionType: true } },
+          allowances: { include: { allowanceType: true, currency: true } },
+          deductions: { include: { deductionType: true, currency: true } },
+          legs: true,
         },
       });
 
@@ -1529,18 +1602,35 @@ export class PayrollService {
       // Build a PDF attachment (letterhead + clean layout), same identity source as capital calls
       const letterhead = await loadCapitalCallAccountingLetterhead().catch(() => null);
       const employeeName = `${payslip.employee.user.firstName} ${payslip.employee.user.lastName}`;
-      const ccy = String(payslip.currency?.code || payslip.currency?.symbol || "USD").toUpperCase();
+      const ccy = employeePayroll?.legs?.length
+        ? "USD"
+        : String(payslip.currency?.code || payslip.currency?.symbol || "USD").toUpperCase();
       const paymentDateLabel = new Date(payslip.payrollRun.endDate).toISOString().slice(0, 10);
       const allowances =
         employeePayroll?.allowances?.map((a: any) => ({
           name: a.allowanceType?.name || "Allowance",
           amount: Number(a.amount || 0),
         })) || [];
-      const deductions =
-        employeePayroll?.deductions?.map((d: any) => ({
+      const statutoryCodes = /^(PAYE|NSSA|AIDS(?:_LEVY)?|SDL)(?:\b|_)/i;
+      const deductions = (employeePayroll?.deductions || [])
+        .filter((d: any) => !statutoryCodes.test(String(d.deductionType?.code || d.deductionType?.name || "")))
+        .map((d: any) => ({
           name: d.deductionType?.name || "Deduction",
           amount: Number(d.amount || 0),
-        })) || [];
+          currencyCode: String(d.currency?.code || ccy).toUpperCase(),
+        }));
+      const currencyLegs = (employeePayroll?.legs || []).map((leg: any) => ({
+        currencyCode: String(leg.currencyCode || "USD").toUpperCase(),
+        grossPay: Number(leg.grossPay || 0),
+        totalDeductions: Number(leg.totalDeductions || 0),
+        netPay: Number(leg.netPay || 0),
+      }));
+      deductions.push(...(employeePayroll?.legs || []).flatMap((leg: any) => [
+        { name: `PAYE (${leg.currencyCode})`, amount: Number(leg.payeAmount || 0), currencyCode: String(leg.currencyCode).toUpperCase() },
+        { name: `AIDS Levy (${leg.currencyCode})`, amount: Number(leg.aidsLevyAmount || 0), currencyCode: String(leg.currencyCode).toUpperCase() },
+        { name: `NSSA (${leg.currencyCode})`, amount: Number(leg.nssaAmount || 0), currencyCode: String(leg.currencyCode).toUpperCase() },
+        { name: `SDL (${leg.currencyCode})`, amount: Number(leg.sdlAmount || 0), currencyCode: String(leg.currencyCode).toUpperCase() },
+      ]));
       const pdfBuffer = await buildPayslipPdfBuffer({
         payslipNumber: payslip.id,
         payPeriod: String(payslip.payrollRun.payPeriod || ""),
@@ -1558,6 +1648,7 @@ export class PayrollService {
         basicSalary: payslip.employee.basicSalary ? Number(payslip.employee.basicSalary) : null,
         allowances,
         deductions,
+        currencyLegs,
         letterhead,
       });
       const pdfFilename = `Payslip-${safePayslipPdfFileBaseName(employeeName)}-${safePayslipPdfFileBaseName(

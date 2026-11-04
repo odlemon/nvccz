@@ -43,7 +43,7 @@ export class OpenItemMatchingService {
     try {
       // invoices the customer owes: sent (posted) and not fully paid; a draft is not a receivable yet
       const invoices = await prisma.invoice.findMany({
-        where: { customerId, isActive: true, status: { in: ['SENT', 'PARTIALLY_PAID'] }, outstandingAmount: { gt: 0 } },
+        where: { customerId, vendorId: null, isActive: true, status: { in: ['SENT', 'PARTIALLY_PAID'] }, outstandingAmount: { gt: 0 } },
         include: { currency: true },
         orderBy: [{ dueDate: 'asc' }, { transactionDate: 'asc' }],
       });
@@ -77,8 +77,10 @@ export class OpenItemMatchingService {
       const openItems = await prisma.invoice.findMany({
         where: {
           vendorId: supplierId,
+          isActive: true,
+          outstandingAmount: { gt: 0 },
           status: {
-            in: ['DRAFT', 'SENT', 'PARTIALLY_PAID']
+            in: ['SENT', 'PARTIALLY_PAID']
           }
         },
         include: {
@@ -103,17 +105,18 @@ export class OpenItemMatchingService {
             sum.add(allocation.allocatedAmount), new Decimal(0)
           );
           
-          const outstandingAmount = invoice.totalAmount.sub(totalAllocated);
+          const outstandingAmount = invoice.outstandingAmount;
           
           return {
             id: invoice.id,
             supplierId: invoice.vendorId,
             invoiceNumber: invoice.invoiceNumber,
-            invoiceDate: invoice.invoiceDate,
+            invoiceDate: invoice.transactionDate,
             dueDate: invoice.dueDate,
             originalAmount: invoice.totalAmount,
             outstandingAmount: outstandingAmount,
             currency: invoice.currency?.code || 'USD',
+            currencyId: invoice.currencyId,
             description: `Invoice ${invoice.invoiceNumber}`,
             status: outstandingAmount.gt(0) ? 
               (invoice.dueDate < new Date() ? 'OVERDUE' : 'OPEN') : 
@@ -149,11 +152,15 @@ export class OpenItemMatchingService {
   ): Promise<MatchingResult> {
     try {
       const payment = await prisma.cashbookEntry.findUnique({ where: { id: paymentId }, include: { bank: true } });
-      if (!payment) return { success: false, message: 'Receipt not found' };
-      if (payment.status !== 'POSTED' && payment.status !== 'PENDING') return { success: false, message: 'Only a posted receipt can be allocated.' };
-      if (payment.type !== 'RECEIPT' || payment.counterpartyType !== 'CUSTOMER' || !payment.customerId) return { success: false, message: 'Only a customer receipt is allocated to customer invoices.' };
-      const lines = (allocations || []).filter((a) => Number(a.allocatedAmount) > 0);
+      if (!payment) return { success: false, message: 'Cashbook entry not found.' };
+      if (payment.status !== 'POSTED' && payment.status !== 'PENDING') return { success: false, message: 'Only posted or pending entries can be allocated.' };
+      const customerReceipt = payment.type === 'RECEIPT' && payment.counterpartyType === 'CUSTOMER' && !!payment.customerId;
+      const vendorPayment = payment.type === 'PAYMENT' && payment.counterpartyType === 'SUPPLIER' && !!payment.vendorId;
+      if (!customerReceipt && !vendorPayment) return { success: false, message: 'Only customer receipts and vendor payments can be allocated to invoices.' };
+      if (!Array.isArray(allocations) || allocations.some((a) => !a || typeof a.openItemId !== 'string' || !Number.isFinite(Number(a.allocatedAmount)) || Number(a.allocatedAmount) <= 0 || Number(a.discountAmount || 0) !== 0)) return { success: false, message: 'Select valid invoices with positive allocation amounts. Discounts must be recorded separately.' };
+      const lines = allocations;
       if (!lines.length) return { success: false, message: 'Give an amount to allocate.' };
+      if (new Set(lines.map((a) => a.openItemId)).size !== lines.length) return { success: false, message: 'An invoice can only appear once in an allocation.' };
       const already = await prisma.paymentAllocation.aggregate({ where: { cashbookEntryId: paymentId }, _sum: { allocatedAmount: true } });
       const alreadyAllocated = Number(already._sum.allocatedAmount || 0);
       const asked = lines.reduce((t, a) => t + Number(a.allocatedAmount), 0);
@@ -163,10 +170,16 @@ export class OpenItemMatchingService {
       const bankCurrencyId = payment.bank?.currencyId || null;
       const processed = [];
       await prisma.$transaction(async (tx) => {
-        for (const a of lines) {
+        await tx.$queryRaw`SELECT id FROM cashbook_entries WHERE id = ${paymentId} FOR UPDATE`;
+        const current = await tx.cashbookEntry.findUnique({ where: { id: paymentId } });
+        if (!current || !['POSTED', 'PENDING'].includes(current.status)) throw new Error('This entry can no longer be allocated.');
+        const existing = await tx.paymentAllocation.aggregate({ where: { cashbookEntryId: paymentId }, _sum: { allocatedAmount: true } });
+        if (Number(existing._sum.allocatedAmount || 0) + asked > Number(payment.amount) + 0.005) throw new Error('The allocation exceeds the amount remaining on this entry.');
+        for (const a of [...lines].sort((a, b) => a.openItemId.localeCompare(b.openItemId))) {
+          await tx.$queryRaw`SELECT id FROM invoices WHERE id = ${a.openItemId} FOR UPDATE`;
           const inv = await tx.invoice.findUnique({ where: { id: a.openItemId } });
           if (!inv || !inv.isActive) throw new Error(`Invoice not found: ${a.openItemId}`);
-          if (inv.customerId !== payment.customerId) throw new Error(`${inv.invoiceNumber} is another customer's invoice.`);
+          if (customerReceipt ? inv.customerId !== payment.customerId || !!inv.vendorId : inv.vendorId !== payment.vendorId) throw new Error(`${inv.invoiceNumber} belongs to another counterparty.`);
           if (inv.status !== 'SENT' && inv.status !== 'PARTIALLY_PAID') throw new Error(`${inv.invoiceNumber} is ${String(inv.status).toLowerCase()}; only a sent, unpaid invoice takes a receipt.`);
           if (bankCurrencyId && inv.currencyId !== bankCurrencyId) throw new Error(`${inv.invoiceNumber} is in another currency than the receipt.`);
           const amt = Number(a.allocatedAmount);

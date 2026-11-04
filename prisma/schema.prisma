@@ -61,8 +61,9 @@ model User {
   /// Null means no personal ceiling override -- decisions defer entirely to the approval matrix/workflow step
   /// (AMOUNT_THRESHOLD, department, role, named person), exactly as before this field existed. Enforced at
   /// decision time in ProcurementRequisitionApprovalService.decide().
-  approvalLimit                         Decimal?                        @db.Decimal(15, 2) @map("approval_limit")
+  approvalLimit                         Decimal?                        @map("approval_limit") @db.Decimal(15, 2)
   role                                  Role                            @relation(fields: [roleId], references: [id])
+  portfolioRoleAssignment               PortfolioRoleAssignment?
   posts                                 Post[]
   replies                               Reply[]
   newsletters                           Newsletter[]
@@ -119,6 +120,9 @@ model User {
   performanceReviewsAsReviewer          PerformanceReview[]             @relation("PerformanceReviewReviewer")
   performanceReviewCyclesCreated        PerformanceReviewCycle[]        @relation("PerformanceReviewCycleCreatedBy")
   performanceReviewFeedback             PerformanceReviewFeedback[]     @relation("PerformanceReviewFeedbackProvider")
+  performanceReviewNominationsMade       PerformanceReviewNomination[]   @relation("PerformanceReviewNominationNominator")
+  performanceReviewNominationsReceived   PerformanceReviewNomination[]   @relation("PerformanceReviewNominationNominee")
+  performanceReviewNominationsDecided    PerformanceReviewNomination[]   @relation("PerformanceReviewNominationDecider")
   reportTemplatesCreated                ReportTemplate[]                @relation("ReportTemplateCreator")
   clientPortalProfile                   Client?                         @relation("ClientPortalUser")
   lpUserRelations                       LpUserRelation[]                @relation("LpUserRelationUser")
@@ -166,6 +170,7 @@ model User {
   payrollRunsCreated                    PayrollRun[]                    @relation("PayrollRunCreatedBy")
   payrollRunsApproved                   PayrollRun[]                    @relation("PayrollRunApprovedBy")
   payrollRunsSubmitted                  PayrollRun[]                    @relation("PayrollRunSubmittedBy")
+  payrollReportRunsGenerated            PayrollReportRun[]              @relation("PayrollReportGeneratedBy")
   employeeChangeRequestsMade            EmployeeChangeRequest[]         @relation("EmployeeChangeRequestMaker")
   employeeChangeRequestsChecked         EmployeeChangeRequest[]         @relation("EmployeeChangeRequestChecker")
   employeeCertificationsVerified        EmployeeCertification[]         @relation("EmployeeCertificationVerifiedBy")
@@ -268,6 +273,10 @@ model User {
   projectsCreated                       Project[]
   timesheets                            Timesheet[]                     @relation("TimesheetUser")
   timesheetsApproved                    Timesheet[]                     @relation("TimesheetApprover")
+  timesheetAuditEvents                  TimesheetAuditEvent[]            @relation("TimesheetAuditActor")
+  payrollAccessRoleAssignment           PayrollAccessRoleAssignment?
+  portfolioCompanyDocumentsUploaded     PortfolioCompanyDocument[] @relation("PortfolioCompanyDocumentUploader")
+  portfolioCompanyDocumentRequests      PortfolioCompanyDocumentRequest[] @relation("PortfolioCompanyDocumentRequester")
 
   @@index([status], map: "users_status_idx")
   @@map("users")
@@ -295,18 +304,18 @@ model SavedFilterFavorite {
 /// catch-all reserved for Phase 8 (the Settings modal: language, timezone, density,
 /// notification toggles) so that phase does not need its own migration.
 model HomePreference {
-  id             String   @id @default(cuid())
-  userId         String   @unique @map("user_id")
-  coverTheme     String   @default("Porcelain") @map("cover_theme") @db.VarChar(64)
-  coverWallpaper String   @default("auto") @map("cover_wallpaper") @db.VarChar(64)
+  id                      String   @id @default(cuid())
+  userId                  String   @unique @map("user_id")
+  coverTheme              String   @default("Porcelain") @map("cover_theme") @db.VarChar(64)
+  coverWallpaper          String   @default("auto") @map("cover_wallpaper") @db.VarChar(64)
   /// Only meaningful when coverWallpaper = "auto": how often the background rotates, in
   /// minutes. 1440 (default) matches the original "changes automatically each day" copy;
   /// the UI also offers short intervals (3/5/15 min, 1 hr) for a Windows-lockscreen-style feel.
   rotationIntervalMinutes Int      @default(1440) @map("rotation_interval_minutes")
-  settings       Json?
-  createdAt      DateTime @default(now()) @map("created_at")
-  updatedAt      DateTime @updatedAt @map("updated_at")
-  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  settings                Json?
+  createdAt               DateTime @default(now()) @map("created_at")
+  updatedAt               DateTime @updatedAt @map("updated_at")
+  user                    User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@map("home_preferences")
 }
@@ -410,6 +419,9 @@ model CalendarEntry {
 model Role {
   id                           String                     @id @default(cuid())
   name                         String                     @unique
+  code                         String?                    @unique @db.VarChar(64)
+  level                        Int?                       @db.Int
+  department                   String?                    @db.VarChar(128)
   description                  String?
   permissions                  Json
   /// Portfolio module's own page-level read/write matrix (Settings > Roles & Access).
@@ -421,8 +433,65 @@ model Role {
   updatedAt                    DateTime                   @updatedAt
   users                        User[]
   approvalStages               ProcurementApprovalStage[] @relation("ApprovalStageRole")
+  portfolioAccessRole          PortfolioAccessRole?
 
   @@map("roles")
+}
+
+model PortfolioAccessRole {
+  id              String                    @id @default(cuid())
+  name            String                    @unique
+  description     String?
+  globalRoleId    String?                   @unique @map("global_role_id")
+  activeVersionId String?                   @unique @map("active_version_id")
+  draftVersionId  String?                   @unique @map("draft_version_id")
+  revision        Int                       @default(0)
+  status          String                    @default("enabled")
+  createdById     String                    @map("created_by_id")
+  createdAt       DateTime                  @default(now()) @map("created_at")
+  updatedAt       DateTime                  @updatedAt @map("updated_at")
+  globalRole      Role?                     @relation(fields: [globalRoleId], references: [id], onDelete: SetNull, onUpdate: NoAction)
+  activeVersion   PortfolioPolicyVersion?   @relation("PortfolioActiveVersion", fields: [activeVersionId], references: [id], onDelete: SetNull, onUpdate: NoAction)
+  draftVersion    PortfolioPolicyVersion?   @relation("PortfolioDraftVersion", fields: [draftVersionId], references: [id], onDelete: SetNull, onUpdate: NoAction)
+  versions        PortfolioPolicyVersion[]  @relation("PortfolioPolicyVersions")
+  assignments     PortfolioRoleAssignment[]
+
+  @@map("portfolio_access_roles")
+}
+
+model PortfolioPolicyVersion {
+  id               String               @id @default(cuid())
+  subjectId        String               @map("subject_id")
+  version          Int
+  catalogueVersion String               @map("catalogue_version")
+  permissions      Json
+  state            String               @default("draft")
+  createdById      String               @map("created_by_id")
+  createdAt        DateTime             @default(now()) @map("created_at")
+  subject          PortfolioAccessRole  @relation("PortfolioPolicyVersions", fields: [subjectId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  activeFor        PortfolioAccessRole? @relation("PortfolioActiveVersion")
+  draftFor         PortfolioAccessRole? @relation("PortfolioDraftVersion")
+
+  @@unique([subjectId, version])
+  @@index([subjectId, state])
+  @@map("portfolio_policy_versions")
+}
+
+model PortfolioRoleAssignment {
+  id               String              @id @default(cuid())
+  userId           String              @unique @map("user_id")
+  subjectId        String              @map("subject_id")
+  previousRoleId   String?             @map("previous_role_id")
+  previousRoleCode String?             @map("previous_role_code") @db.VarChar(64)
+  revision         Int                 @default(0)
+  assignedById     String              @map("assigned_by_id")
+  createdAt        DateTime            @default(now()) @map("created_at")
+  updatedAt        DateTime            @updatedAt @map("updated_at")
+  user             User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  subject          PortfolioAccessRole @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+
+  @@index([subjectId])
+  @@map("portfolio_role_assignments")
 }
 
 /// Shared by the Home hub's News feed and Forums: `category` null = a News/company post,
@@ -557,30 +626,45 @@ model Event {
 }
 
 model EventGuest {
-  id                  String          @id @default(cuid())
-  eventId             String
-  email               String
-  name                String
-  phone               String?
-  company             String?
-  title               String?
-  invitationToken     String          @unique
-  rsvpStatus          RSVPStatus      @default(PENDING)
-  rsvpRespondedAt     DateTime?
-  rsvpNotes           String?         @db.Text
-  checkedIn           Boolean         @default(false)
-  checkedInAt         DateTime?
-  checkedInBy         String?
-  dietaryRequirements String?         @db.Text
-  accessibilityNeeds  String?         @db.Text
-  emergencyContact    String?
-  emergencyPhone      String?
-  createdAt           DateTime        @default(now())
-  updatedAt           DateTime        @updatedAt
-  event               Event           @relation(fields: [eventId], references: [id], onDelete: Cascade)
-  checkedInUser       User?           @relation("EventGuestCheckIn", fields: [checkedInBy], references: [id])
-  feedback            EventFeedback[]
-  checkIns            EventCheckIn[]
+  id                         String          @id @default(cuid())
+  eventId                    String
+  email                      String
+  name                       String
+  salutation                 String?
+  phone                      String?
+  company                    String?
+  title                      String?
+  invitationToken            String          @unique
+  announcementSentAt         DateTime?
+  announcementDeliveryStatus String          @default("PENDING")
+  announcementDeliveryError  String?         @db.Text
+  anniversaryVideoUrl        String?         @db.Text
+  videoConsentAt             DateTime?
+  invitationSentAt           DateTime?
+  deliveryStatus             String          @default("PENDING")
+  deliveryError              String?         @db.Text
+  openedAt                   DateTime?
+  lastOpenedAt               DateTime?
+  openCount                  Int             @default(0)
+  clickedAt                  DateTime?
+  lastClickedAt              DateTime?
+  clickCount                 Int             @default(0)
+  rsvpStatus                 RSVPStatus      @default(PENDING)
+  rsvpRespondedAt            DateTime?
+  rsvpNotes                  String?         @db.Text
+  checkedIn                  Boolean         @default(false)
+  checkedInAt                DateTime?
+  checkedInBy                String?
+  dietaryRequirements        String?         @db.Text
+  accessibilityNeeds         String?         @db.Text
+  emergencyContact           String?
+  emergencyPhone             String?
+  createdAt                  DateTime        @default(now())
+  updatedAt                  DateTime        @updatedAt
+  event                      Event           @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  checkedInUser              User?           @relation("EventGuestCheckIn", fields: [checkedInBy], references: [id])
+  feedback                   EventFeedback[]
+  checkIns                   EventCheckIn[]
 
   @@unique([eventId, email])
   @@map("event_guests")
@@ -949,29 +1033,29 @@ model VendorBank {
 
 /// KYC document uploads for vendor onboarding (CR14, Bank Letter, Certificate of Incorporation, etc.).
 model VendorKycDocument {
-  id                String    @id @default(cuid())
-  vendorId          String    @map("vendor_id")
+  id                 String    @id @default(cuid())
+  vendorId           String    @map("vendor_id")
   /// Document type: CR14, BANK_LETTER, CERTIFICATE_OF_INCORPORATION, ITF263, OTHER
-  documentType      String    @map("document_type")
-  fileName          String    @map("file_name")
-  fileUrl           String    @map("file_url") @db.Text
+  documentType       String    @map("document_type")
+  fileName           String    @map("file_name")
+  fileUrl            String    @map("file_url") @db.Text
   /// At-rest encryption (AES-256-GCM) before remote upload; IV + tag stored for decryption by authorized roles.
-  isEncrypted       Boolean   @default(true) @map("is_encrypted")
-  encryptionIv      String?   @map("encryption_iv") @db.Text
-  encryptionAuthTag String?   @map("encryption_auth_tag") @db.VarChar(64)
-  expiryDate        DateTime? @map("expiry_date") @db.Date
-  issueDate         DateTime? @map("issue_date") @db.Date
-  documentNumber    String?   @map("document_number") @db.VarChar(64)
+  isEncrypted        Boolean   @default(true) @map("is_encrypted")
+  encryptionIv       String?   @map("encryption_iv") @db.Text
+  encryptionAuthTag  String?   @map("encryption_auth_tag") @db.VarChar(64)
+  expiryDate         DateTime? @map("expiry_date") @db.Date
+  issueDate          DateTime? @map("issue_date") @db.Date
+  documentNumber     String?   @map("document_number") @db.VarChar(64)
   /// Lead time for the pre-expiry notice on this document; null = the settings default.
-  notifyDaysBefore  Int?      @map("notify_days_before")
+  notifyDaysBefore   Int?      @map("notify_days_before")
   lastExpiryNoticeAt DateTime? @map("last_expiry_notice_at")
-  isVerified        Boolean   @default(false) @map("is_verified")
-  verifiedById      String?   @map("verified_by_id")
-  verifiedAt        DateTime? @map("verified_at")
-  uploadedById      String    @map("uploaded_by_id")
-  createdAt         DateTime  @default(now()) @map("created_at")
-  updatedAt         DateTime  @updatedAt @map("updated_at")
-  vendor            Vendor    @relation(fields: [vendorId], references: [id])
+  isVerified         Boolean   @default(false) @map("is_verified")
+  verifiedById       String?   @map("verified_by_id")
+  verifiedAt         DateTime? @map("verified_at")
+  uploadedById       String    @map("uploaded_by_id")
+  createdAt          DateTime  @default(now()) @map("created_at")
+  updatedAt          DateTime  @updatedAt @map("updated_at")
+  vendor             Vendor    @relation(fields: [vendorId], references: [id])
 
   @@map("vendor_kyc_documents")
 }
@@ -1104,30 +1188,31 @@ model JournalEntryLine {
 }
 
 model Expense {
-  id                 String          @id @default(cuid())
+  id                 String               @id @default(cuid())
   vendorId           String
   categoryId         String
-  amount             Decimal         @db.Decimal(15, 2)
-  vatAmount          Decimal         @default(0.00) @db.Decimal(15, 2)
-  totalAmount        Decimal         @db.Decimal(15, 2)
+  amount             Decimal              @db.Decimal(15, 2)
+  vatAmount          Decimal              @default(0.00) @db.Decimal(15, 2)
+  totalAmount        Decimal              @db.Decimal(15, 2)
   currencyId         String
   transactionDate    DateTime
   description        String
   receiptNumber      String?
-  isTaxable          Boolean         @default(false)
-  paymentMethod      String          @default("BANK")
-  status             String          @default("DRAFT")
-  isActive           Boolean         @default(true)
+  isTaxable          Boolean              @default(false)
+  paymentMethod      String               @default("BANK")
+  status             String               @default("DRAFT")
+  isActive           Boolean              @default(true)
   journalEntryId     String?
   createdById        String
-  createdAt          DateTime        @default(now())
-  updatedAt          DateTime        @updatedAt
-  vendor             Vendor          @relation(fields: [vendorId], references: [id])
-  category           ExpenseCategory @relation(fields: [categoryId], references: [id])
-  currency           Currency        @relation(fields: [currencyId], references: [id])
-  journalEntry       JournalEntry?   @relation(fields: [journalEntryId], references: [id])
-  createdBy          User            @relation(fields: [createdById], references: [id])
-  usdZwgRateSnapshot Decimal?        @map("usd_zwg_rate_snapshot") @db.Decimal(18, 6)
+  createdAt          DateTime             @default(now())
+  updatedAt          DateTime             @updatedAt
+  vendor             Vendor               @relation(fields: [vendorId], references: [id])
+  category           ExpenseCategory      @relation(fields: [categoryId], references: [id])
+  currency           Currency             @relation(fields: [currencyId], references: [id])
+  journalEntry       JournalEntry?        @relation(fields: [journalEntryId], references: [id])
+  createdBy          User                 @relation(fields: [createdById], references: [id])
+  usdZwgRateSnapshot Decimal?             @map("usd_zwg_rate_snapshot") @db.Decimal(18, 6)
+  attachments        AccountingDocument[] @relation("ExpenseAttachments")
 
   @@map("expenses")
 }
@@ -1524,8 +1609,48 @@ model PortfolioCompany {
   forecastEntities               ForecastEntity[]                @relation("EntityPortfolioCompany")
   capTableRegistry               CapTableRegistry?
   dealExecutionPacks             DealExecutionPack[]
+  documents                      PortfolioCompanyDocument[]
+  documentRequests               PortfolioCompanyDocumentRequest[]
 
   @@map("portfolio_companies")
+}
+
+model PortfolioCompanyDocument {
+  id                 String           @id @default(cuid())
+  portfolioCompanyId String           @map("portfolio_company_id") @db.VarChar(191)
+  folder             String           @db.VarChar(191)
+  name               String           @db.VarChar(512)
+  originalName       String           @map("original_name") @db.VarChar(512)
+  mimeType           String           @map("mime_type") @db.VarChar(191)
+  size               Int
+  storagePath        String           @map("storage_path") @db.VarChar(1024)
+  url                String           @db.VarChar(2048)
+  uploadedById       String           @map("uploaded_by_id") @db.VarChar(191)
+  createdAt          DateTime         @default(now()) @map("created_at")
+  portfolioCompany   PortfolioCompany @relation(fields: [portfolioCompanyId], references: [id], onDelete: Cascade, onUpdate: Cascade, map: "portfolio_company_documents_company_fk")
+  uploadedBy         User             @relation("PortfolioCompanyDocumentUploader", fields: [uploadedById], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "portfolio_company_documents_uploader_fk")
+
+  @@index([portfolioCompanyId, folder, createdAt], map: "portfolio_company_documents_company_folder_created_idx")
+  @@index([uploadedById], map: "portfolio_company_documents_uploaded_by_idx")
+  @@map("portfolio_company_documents")
+}
+
+model PortfolioCompanyDocumentRequest {
+  id                 String           @id @default(cuid())
+  portfolioCompanyId String           @map("portfolio_company_id") @db.VarChar(191)
+  title              String           @db.VarChar(512)
+  folder             String           @db.VarChar(191)
+  dueDate            DateTime?        @map("due_date")
+  status             String           @default("OPEN") @db.VarChar(32)
+  requestedById      String           @map("requested_by_id") @db.VarChar(191)
+  createdAt          DateTime         @default(now()) @map("created_at")
+  completedAt        DateTime?        @map("completed_at")
+  portfolioCompany   PortfolioCompany @relation(fields: [portfolioCompanyId], references: [id], onDelete: Cascade, onUpdate: Cascade, map: "portfolio_company_document_requests_company_fk")
+  requestedBy        User             @relation("PortfolioCompanyDocumentRequester", fields: [requestedById], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "portfolio_company_document_requests_requester_fk")
+
+  @@index([portfolioCompanyId, status, createdAt], map: "portfolio_company_document_requests_company_status_created_idx")
+  @@index([requestedById], map: "portfolio_company_document_requests_requested_by_idx")
+  @@map("portfolio_company_document_requests")
 }
 
 /// Investee letterhead (name, address, logo) for printed/PDF identity — scoped to one portfolio company; not tied to a specific report.
@@ -1752,11 +1877,19 @@ model CapitalCall {
   fundId           String    @map("fund_id")
   currencyId       String    @map("currency_id")
   callPercent      Decimal   @map("call_percent") @db.Decimal(12, 6)
+  purpose          String?   @db.VarChar(512)
   paymentDueDate   DateTime  @map("payment_due_date") @db.Date
   bankInstructions String    @map("bank_instructions") @db.Text
   transactionDate  DateTime  @map("transaction_date") @db.Date
   journalEntryId   String?   @unique @map("journal_entry_id")
-  status           String    @default("INITIATED") @db.VarChar(32)
+  status           String    @default("DRAFT") @db.VarChar(32)
+  submittedAt      DateTime? @map("submitted_at")
+  submittedById    String?   @map("submitted_by_id")
+  approvedAt       DateTime? @map("approved_at")
+  approvedById     String?   @map("approved_by_id")
+  rejectedAt       DateTime? @map("rejected_at")
+  rejectedById     String?   @map("rejected_by_id")
+  rejectionReason  String?   @map("rejection_reason") @db.Text
   noticesSentAt    DateTime? @map("notices_sent_at")
   createdById      String    @map("created_by_id")
   createdAt        DateTime  @default(now()) @map("created_at")
@@ -2399,7 +2532,7 @@ model AuditLog {
   ipAddress  String?
   userAgent  String?
   /// One of the eighteen event classes in src/services/audit/auditEventTypes.ts (SRD §33); OTHER for control blocks and denials.
-  eventType  String?   @map("event_type") @db.VarChar(32)
+  eventType  String?  @map("event_type") @db.VarChar(32)
   createdAt  DateTime @default(now())
   user       User?    @relation(fields: [userId], references: [id])
 
@@ -3009,6 +3142,9 @@ model KPI {
   amberThreshold        Decimal?          @map("amber_threshold") @db.Decimal(9, 4)
   redThreshold          Decimal?          @map("red_threshold") @db.Decimal(9, 4)
   evidenceRule          String?           @map("evidence_rule") @db.VarChar(255)
+  /// Governed KPI definition fields that do not have dedicated columns yet (formula, scope,
+  /// aggregation, precision, data steward, benchmark, tags, source field, and review settings).
+  performanceMetadata   Json?             @map("performance_metadata")
   approvalStatus        String            @default("approved") @map("approval_status") @db.VarChar(24)
   approvedById          String?           @map("approved_by_id")
   approvedAt            DateTime?         @map("approved_at")
@@ -3027,17 +3163,17 @@ model KPI {
 /// DB level by the migration script, not here, so this model can be added
 /// without touching KPI/PerformanceGoal/PlanningModel's own definitions.
 model PerformanceFpaTargetMapping {
-  id                   String    @id @default(cuid())
-  kpiId                String    @map("kpi_id")
-  modelId              String    @map("model_id")
-  lineItemId           String    @map("line_item_id")
+  id                    String   @id @default(cuid())
+  kpiId                 String   @map("kpi_id")
+  modelId               String   @map("model_id")
+  lineItemId            String   @map("line_item_id")
   targetSourceVersionId String?  @map("target_source_version_id")
   /// FULL_YEAR_VALUE | LATEST_PERIOD | AVERAGE — see PerformanceFpaBridge.
-  targetMappingMethod  String    @default("FULL_YEAR_VALUE") @map("target_mapping_method") @db.VarChar(32)
-  isActive             Boolean   @default(true) @map("is_active")
-  createdById          String    @map("created_by_id")
-  createdAt            DateTime  @default(now()) @map("created_at")
-  updatedAt            DateTime  @updatedAt @map("updated_at")
+  targetMappingMethod   String   @default("FULL_YEAR_VALUE") @map("target_mapping_method") @db.VarChar(32)
+  isActive              Boolean  @default(true) @map("is_active")
+  createdById           String   @map("created_by_id")
+  createdAt             DateTime @default(now()) @map("created_at")
+  updatedAt             DateTime @updatedAt @map("updated_at")
 
   @@index([kpiId], map: "performance_fpa_target_mappings_kpi_idx")
   @@index([modelId], map: "performance_fpa_target_mappings_model_idx")
@@ -3048,18 +3184,18 @@ model PerformanceFpaTargetMapping {
 /// raise a Forecast Review Trigger for that driver — Performance never
 /// writes to FP&A directly (guardrail #2/#6 in the digest).
 model PerformanceFpaDriverMapping {
-  id                 String    @id @default(cuid())
-  kpiId              String    @map("kpi_id")
-  modelId            String    @map("model_id")
-  lineItemId         String    @map("line_item_id")
+  id                 String   @id @default(cuid())
+  kpiId              String   @map("kpi_id")
+  modelId            String   @map("model_id")
+  lineItemId         String   @map("line_item_id")
   /// Achievement % below this triggers a review (e.g. 70.00 = "below 70%").
-  thresholdPct       Decimal   @default(70.00) @db.Decimal(7, 4) @map("threshold_pct")
+  thresholdPct       Decimal  @default(70.00) @map("threshold_pct") @db.Decimal(7, 4)
   /// Consecutive breaching periods required before triggering (digest example: 2).
-  consecutivePeriods Int       @default(1) @map("consecutive_periods")
-  isActive           Boolean   @default(true) @map("is_active")
-  createdById        String    @map("created_by_id")
-  createdAt          DateTime  @default(now()) @map("created_at")
-  updatedAt          DateTime  @updatedAt @map("updated_at")
+  consecutivePeriods Int      @default(1) @map("consecutive_periods")
+  isActive           Boolean  @default(true) @map("is_active")
+  createdById        String   @map("created_by_id")
+  createdAt          DateTime @default(now()) @map("created_at")
+  updatedAt          DateTime @updatedAt @map("updated_at")
 
   @@index([kpiId], map: "performance_fpa_driver_mappings_kpi_idx")
   @@map("performance_fpa_driver_mappings")
@@ -3072,26 +3208,26 @@ model PerformanceFpaDriverMapping {
 /// separate, explicit FP&A action (outside this table) would change the
 /// forecast.
 model PerformanceForecastReviewTrigger {
-  id                        String    @id @default(cuid())
-  kpiId                     String    @map("kpi_id")
-  performanceGoalId         String    @map("performance_goal_id")
-  kpiOwnerId                String?   @map("kpi_owner_id")
-  performancePeriod         String    @db.VarChar(20) @map("performance_period")
-  targetValue               Decimal?  @db.Decimal(18, 6) @map("target_value")
-  actualValue                Decimal?  @db.Decimal(18, 6) @map("actual_value")
-  achievementPct            Decimal?  @db.Decimal(7, 4) @map("achievement_pct")
+  id                         String   @id @default(cuid())
+  kpiId                      String   @map("kpi_id")
+  performanceGoalId          String   @map("performance_goal_id")
+  kpiOwnerId                 String?  @map("kpi_owner_id")
+  performancePeriod          String   @map("performance_period") @db.VarChar(20)
+  targetValue                Decimal? @map("target_value") @db.Decimal(18, 6)
+  actualValue                Decimal? @map("actual_value") @db.Decimal(18, 6)
+  achievementPct             Decimal? @map("achievement_pct") @db.Decimal(7, 4)
   /// OPEN | UNDER_REVIEW | NO_FORECAST_CHANGE | FORECAST_CHANGE_PROPOSED | FORECAST_UPDATED | CLOSED
-  status                    String    @default("OPEN") @db.VarChar(32)
-  driverMappingId           String?   @map("driver_mapping_id")
-  currentDriverValue        Decimal?  @db.Decimal(18, 6) @map("current_driver_value")
-  triggerReason             String?   @db.Text @map("trigger_reason")
-  triggerDate               DateTime  @default(now()) @map("trigger_date")
-  fpaReviewerId             String?   @map("fpa_reviewer_id")
-  reviewStatus              String?   @map("review_status") @db.VarChar(32)
-  reviewDecision            String?   @db.Text @map("review_decision")
+  status                     String   @default("OPEN") @db.VarChar(32)
+  driverMappingId            String?  @map("driver_mapping_id")
+  currentDriverValue         Decimal? @map("current_driver_value") @db.Decimal(18, 6)
+  triggerReason              String?  @map("trigger_reason") @db.Text
+  triggerDate                DateTime @default(now()) @map("trigger_date")
+  fpaReviewerId              String?  @map("fpa_reviewer_id")
+  reviewStatus               String?  @map("review_status") @db.VarChar(32)
+  reviewDecision             String?  @map("review_decision") @db.Text
   resultingForecastVersionId String?  @map("resulting_forecast_version_id")
-  createdAt                 DateTime  @default(now()) @map("created_at")
-  updatedAt                 DateTime  @updatedAt @map("updated_at")
+  createdAt                  DateTime @default(now()) @map("created_at")
+  updatedAt                  DateTime @updatedAt @map("updated_at")
 
   @@index([kpiId], map: "performance_forecast_review_triggers_kpi_idx")
   @@index([status], map: "performance_forecast_review_triggers_status_idx")
@@ -3107,7 +3243,7 @@ model PerformanceFinancialTargetSnapshot {
   targetMappingId   String   @map("target_mapping_id")
   performanceGoalId String?  @map("performance_goal_id")
   sourceVersionId   String   @map("source_version_id")
-  snapshotValue     Decimal  @db.Decimal(18, 6) @map("snapshot_value")
+  snapshotValue     Decimal  @map("snapshot_value") @db.Decimal(18, 6)
   appliedToGoal     Boolean  @default(false) @map("applied_to_goal")
   createdAt         DateTime @default(now()) @map("created_at")
 
@@ -3125,7 +3261,7 @@ model PerformanceForecastSnapshot {
   performanceGoalId String?  @map("performance_goal_id")
   modelId           String   @map("model_id")
   sourceVersionId   String   @map("source_version_id")
-  forecastValue     Decimal  @db.Decimal(18, 6) @map("forecast_value")
+  forecastValue     Decimal  @map("forecast_value") @db.Decimal(18, 6)
   createdAt         DateTime @default(now()) @map("created_at")
 
   @@index([kpiId], map: "performance_forecast_snapshots_kpi_idx")
@@ -3382,19 +3518,19 @@ model VendorQuotation {
   procurementRfq              ProcurementRfq?       @relation("QuotationToProcurementRfq", fields: [procurementRfqId], references: [id], onDelete: SetNull, onUpdate: NoAction)
   items                       VendorQuotationItem[]
   /// §15 (db:migrate:sourcing-evaluation)
-  quotationReference   String?   @map("quotation_reference") @db.VarChar(64)
-  quotationDate        DateTime? @map("quotation_date") @db.Date
+  quotationReference          String?               @map("quotation_reference") @db.VarChar(64)
+  quotationDate               DateTime?             @map("quotation_date") @db.Date
   /// VENDOR_PORTAL | STAFF_CAPTURE
-  submissionMethod     String    @default("VENDOR_PORTAL") @map("submission_method") @db.VarChar(24)
-  captureChannel       String?   @map("capture_channel") @db.VarChar(32)
-  capturedById         String?   @map("captured_by_id") @db.VarChar(191)
-  captureReason        String?   @map("capture_reason") @db.Text
-  receivedAt           DateTime? @map("received_at")
-  vatRate              Decimal?  @map("vat_rate") @db.Decimal(7, 4)
-  deliveryPeriodDays   Int?      @map("delivery_period_days")
+  submissionMethod            String                @default("VENDOR_PORTAL") @map("submission_method") @db.VarChar(24)
+  captureChannel              String?               @map("capture_channel") @db.VarChar(32)
+  capturedById                String?               @map("captured_by_id") @db.VarChar(191)
+  captureReason               String?               @map("capture_reason") @db.Text
+  receivedAt                  DateTime?             @map("received_at")
+  vatRate                     Decimal?              @map("vat_rate") @db.Decimal(7, 4)
+  deliveryPeriodDays          Int?                  @map("delivery_period_days")
   /// The record as submitted, frozen at submission; snapshotSha256 proves it has not been altered since.
-  submittedSnapshot    Json?     @map("submitted_snapshot")
-  snapshotSha256       String?   @map("snapshot_sha256") @db.VarChar(64)
+  submittedSnapshot           Json?                 @map("submitted_snapshot")
+  snapshotSha256              String?               @map("snapshot_sha256") @db.VarChar(64)
 
   @@index([procurementRfqId])
   @@index([vendorId])
@@ -3458,19 +3594,19 @@ model ProcurementRfq {
 }
 
 model RfqVendorInvitation {
-  id               String         @id @default(cuid())
-  procurementRfqId String         @map("procurement_rfq_id")
-  vendorId         String         @map("vendor_id")
+  id                    String         @id @default(cuid())
+  procurementRfqId      String         @map("procurement_rfq_id")
+  vendorId              String         @map("vendor_id")
   /// Legacy opaque token; RFQ emails now use stateless signed tokens (see `vendorPortalToken`). Optional.
-  invitationToken  String?        @map("invitation_token") @db.VarChar(512)
-  emailSentAt      DateTime?      @map("email_sent_at")
+  invitationToken       String?        @map("invitation_token") @db.VarChar(512)
+  emailSentAt           DateTime?      @map("email_sent_at")
   /// §14 PENDING | SENT | FAILED | BOUNCED
-  deliveryStatus   String?        @default("PENDING") @map("delivery_status") @db.VarChar(32)
-  deliveryError    String?        @map("delivery_error") @db.Text
-  lastDeliveryAttemptAt DateTime? @map("last_delivery_attempt_at")
-  createdAt        DateTime       @default(now()) @map("created_at")
-  procurementRfq   ProcurementRfq @relation(fields: [procurementRfqId], references: [id], onDelete: Cascade)
-  vendor           Vendor         @relation(fields: [vendorId], references: [id], onDelete: Cascade)
+  deliveryStatus        String?        @default("PENDING") @map("delivery_status") @db.VarChar(32)
+  deliveryError         String?        @map("delivery_error") @db.Text
+  lastDeliveryAttemptAt DateTime?      @map("last_delivery_attempt_at")
+  createdAt             DateTime       @default(now()) @map("created_at")
+  procurementRfq        ProcurementRfq @relation(fields: [procurementRfqId], references: [id], onDelete: Cascade)
+  vendor                Vendor         @relation(fields: [vendorId], references: [id], onDelete: Cascade)
 
   @@unique([procurementRfqId, vendorId])
   @@map("rfq_vendor_invitations")
@@ -3495,72 +3631,72 @@ model RfqClarification {
 
 /// Singleton procurement knobs (e.g. over-delivery tolerance %).
 model ProcurementSettings {
-  id                       String   @id @default("default")
-  overDeliveryTolerancePct Decimal  @default(5.00) @map("over_delivery_tolerance_pct") @db.Decimal(5, 2)
-  poValidityGraceDays      Int      @default(30) @map("po_validity_grace_days")
+  id                          String   @id @default("default")
+  overDeliveryTolerancePct    Decimal  @default(5.00) @map("over_delivery_tolerance_pct") @db.Decimal(5, 2)
+  poValidityGraceDays         Int      @default(30) @map("po_validity_grace_days")
   /// SRD §6.6: an exact three-way match, with the supplier's document agreeing, is approved without a person.
-  autoApproveMatchedInvoices Boolean  @default(false) @map("auto_approve_matched_invoices")
+  autoApproveMatchedInvoices  Boolean  @default(false) @map("auto_approve_matched_invoices")
   /// The largest invoice total approved automatically; null for no limit.
-  autoApproveInvoiceLimit    Decimal? @map("auto_approve_invoice_limit") @db.Decimal(15, 2)
+  autoApproveInvoiceLimit     Decimal? @map("auto_approve_invoice_limit") @db.Decimal(15, 2)
   /// §24 three-way match price variance %
-  matchPriceVariancePct      Decimal? @default(2.00) @map("match_price_variance_pct") @db.Decimal(5, 2)
-  matchQtyTolerancePct       Decimal? @default(0.00) @map("match_qty_tolerance_pct") @db.Decimal(5, 2)
+  matchPriceVariancePct       Decimal? @default(2.00) @map("match_price_variance_pct") @db.Decimal(5, 2)
+  matchQtyTolerancePct        Decimal? @default(0.00) @map("match_qty_tolerance_pct") @db.Decimal(5, 2)
   /// §39 numbering templates — placeholders {YYYY}{MM}{DD}{####}
-  prNumberFormat             String?  @default("PR-{YYYY}-{######}") @map("pr_number_format") @db.VarChar(64)
-  poNumberFormat             String?  @default("PO_{YYYY}{MM}{DD}_{####}") @map("po_number_format") @db.VarChar(64)
-  rfqNumberFormat            String?  @default("RFQ_{YYYY}{MM}{DD}_{####}") @map("rfq_number_format") @db.VarChar(64)
-  tenderNumberFormat         String?  @map("tender_number_format") @db.VarChar(64)
-  grnNumberFormat            String?  @map("grn_number_format") @db.VarChar(64)
-  invoiceNumberFormat        String?  @map("invoice_number_format") @db.VarChar(64)
-  quotationNumberFormat      String?  @map("quotation_number_format") @db.VarChar(64)
+  prNumberFormat              String?  @default("PR-{YYYY}-{######}") @map("pr_number_format") @db.VarChar(64)
+  poNumberFormat              String?  @default("PO_{YYYY}{MM}{DD}_{####}") @map("po_number_format") @db.VarChar(64)
+  rfqNumberFormat             String?  @default("RFQ_{YYYY}{MM}{DD}_{####}") @map("rfq_number_format") @db.VarChar(64)
+  tenderNumberFormat          String?  @map("tender_number_format") @db.VarChar(64)
+  grnNumberFormat             String?  @map("grn_number_format") @db.VarChar(64)
+  invoiceNumberFormat         String?  @map("invoice_number_format") @db.VarChar(64)
+  quotationNumberFormat       String?  @map("quotation_number_format") @db.VarChar(64)
   /// §38 the currency consolidated figures are reported in (the default currency when empty), where rates come from, and how old a rate may be
-  reportingCurrencyCode      String?  @map("reporting_currency_code") @db.VarChar(8)
-  fxSource                   String   @default("TABLE") @map("fx_source") @db.VarChar(16)
-  fxSourceUrl                String?  @map("fx_source_url") @db.VarChar(255)
-  fxMaxAgeDays               Int      @default(30) @map("fx_max_age_days")
+  reportingCurrencyCode       String?  @map("reporting_currency_code") @db.VarChar(8)
+  fxSource                    String   @default("TABLE") @map("fx_source") @db.VarChar(16)
+  fxSourceUrl                 String?  @map("fx_source_url") @db.VarChar(255)
+  fxMaxAgeDays                Int      @default(30) @map("fx_max_age_days")
   /// §38 consolidation FX target currency
-  consolidationFxCurrencyId  String?  @map("consolidation_fx_currency_id")
+  consolidationFxCurrencyId   String?  @map("consolidation_fx_currency_id")
   /// §34 notification rules JSON
-  notificationRulesJson      Json?    @map("notification_rules_json")
+  notificationRulesJson       Json?    @map("notification_rules_json")
   /// §40 status vocabulary overlays
-  statusVocabularyJson       Json?    @map("status_vocabulary_json")
-  updatedAt                DateTime @updatedAt @map("updated_at")
-  suggestedVendorPolicy      String   @default("ALLOWED_APPROVED_ONLY") @map("suggested_vendor_policy") @db.VarChar(32)
-  budgetCheckMode            String   @default("ENFORCE") @map("budget_check_mode") @db.VarChar(16)
-  planLinkPolicy             String   @default("OPTIONAL") @map("plan_link_policy") @db.VarChar(16)
-  sealedBiddingDefault       Boolean  @default(true) @map("sealed_bidding_default")
-  minOpeningAttendees        Int      @default(2) @map("min_opening_attendees")
-  requireEvaluatorDeclaration Boolean @default(true) @map("require_evaluator_declaration")
-  defaultEvaluationCriteria  Json?    @map("default_evaluation_criteria")
+  statusVocabularyJson        Json?    @map("status_vocabulary_json")
+  updatedAt                   DateTime @updatedAt @map("updated_at")
+  suggestedVendorPolicy       String   @default("ALLOWED_APPROVED_ONLY") @map("suggested_vendor_policy") @db.VarChar(32)
+  budgetCheckMode             String   @default("ENFORCE") @map("budget_check_mode") @db.VarChar(16)
+  planLinkPolicy              String   @default("OPTIONAL") @map("plan_link_policy") @db.VarChar(16)
+  sealedBiddingDefault        Boolean  @default(true) @map("sealed_bidding_default")
+  minOpeningAttendees         Int      @default(2) @map("min_opening_attendees")
+  requireEvaluatorDeclaration Boolean  @default(true) @map("require_evaluator_declaration")
+  defaultEvaluationCriteria   Json?    @map("default_evaluation_criteria")
   /// §24 matching: value, tax and rounding tolerances; ENFORCE blocks approval of an invoice with open exceptions until overridden.
-  matchValueTolerancePct     Decimal  @default(2.00) @map("match_value_tolerance_pct") @db.Decimal(5, 2)
-  matchTaxTolerancePct       Decimal  @default(1.00) @map("match_tax_tolerance_pct") @db.Decimal(5, 2)
-  matchAmountToleranceAbs    Decimal  @default(0.50) @map("match_amount_tolerance_abs") @db.Decimal(15, 2)
-  matchEnforcement           String   @default("ENFORCE") @map("match_enforcement") @db.VarChar(8)
-  poApprovalRequired         Boolean  @default(false) @map("po_approval_required")
+  matchValueTolerancePct      Decimal  @default(2.00) @map("match_value_tolerance_pct") @db.Decimal(5, 2)
+  matchTaxTolerancePct        Decimal  @default(1.00) @map("match_tax_tolerance_pct") @db.Decimal(5, 2)
+  matchAmountToleranceAbs     Decimal  @default(0.50) @map("match_amount_tolerance_abs") @db.Decimal(15, 2)
+  matchEnforcement            String   @default("ENFORCE") @map("match_enforcement") @db.VarChar(8)
+  poApprovalRequired          Boolean  @default(false) @map("po_approval_required")
   /// §29-§31 the optional AI layer: switch, monthly limits, approved roles and permitted document types.
-  aiEnabled                  Boolean  @default(true) @map("ai_enabled")
-  aiMonthlyDocumentLimit     Int?     @map("ai_monthly_document_limit")
-  aiMonthlyCallLimit         Int?     @map("ai_monthly_call_limit")
-  aiAllowedRoleCodes         Json?    @map("ai_allowed_role_codes")
-  aiAllowedDocumentTypes     Json?    @map("ai_allowed_document_types")
+  aiEnabled                   Boolean  @default(true) @map("ai_enabled")
+  aiMonthlyDocumentLimit      Int?     @map("ai_monthly_document_limit")
+  aiMonthlyCallLimit          Int?     @map("ai_monthly_call_limit")
+  aiAllowedRoleCodes          Json?    @map("ai_allowed_role_codes")
+  aiAllowedDocumentTypes      Json?    @map("ai_allowed_document_types")
 
   @@map("procurement_settings")
 }
 
 /// §28 RPA job ledger (Phase 2 ops without SmartStream).
 model ProcurementRpaJob {
-  id            String    @id
-  jobType       String    @map("job_type") @db.VarChar(64)
-  status        String    @default("QUEUED") @db.VarChar(32)
-  payloadJson   Json?     @map("payload_json")
-  resultJson    Json?     @map("result_json")
-  errorMessage  String?   @map("error_message") @db.Text
-  createdById   String?   @map("created_by_id")
-  startedAt     DateTime? @map("started_at")
-  finishedAt    DateTime? @map("finished_at")
-  createdAt     DateTime  @default(now()) @map("created_at")
-  updatedAt     DateTime  @updatedAt @map("updated_at")
+  id           String    @id
+  jobType      String    @map("job_type") @db.VarChar(64)
+  status       String    @default("QUEUED") @db.VarChar(32)
+  payloadJson  Json?     @map("payload_json")
+  resultJson   Json?     @map("result_json")
+  errorMessage String?   @map("error_message") @db.Text
+  createdById  String?   @map("created_by_id")
+  startedAt    DateTime? @map("started_at")
+  finishedAt   DateTime? @map("finished_at")
+  createdAt    DateTime  @default(now()) @map("created_at")
+  updatedAt    DateTime  @updatedAt @map("updated_at")
 
   @@index([status], map: "procurement_rpa_jobs_status_idx")
   @@index([jobType], map: "procurement_rpa_jobs_type_idx")
@@ -3569,21 +3705,21 @@ model ProcurementRpaJob {
 
 /// §31 AI usage monitoring.
 model ProcurementAiUsage {
-  id        String   @id
-  userId    String?  @map("user_id")
-  feature   String   @db.VarChar(64)
-  units     Int      @default(1)
-  metaJson  Json?    @map("meta_json")
-  createdAt DateTime @default(now()) @map("created_at")
-  documentType String? @map("document_type") @db.VarChar(48)
+  id           String   @id
+  userId       String?  @map("user_id")
+  feature      String   @db.VarChar(64)
+  units        Int      @default(1)
+  metaJson     Json?    @map("meta_json")
+  createdAt    DateTime @default(now()) @map("created_at")
+  documentType String?  @map("document_type") @db.VarChar(48)
   /// SUCCESS | FAILED | BLOCKED
-  status       String  @default("SUCCESS") @db.VarChar(16)
-  model        String? @db.VarChar(96)
-  entityType   String? @map("entity_type") @db.VarChar(48)
-  entityId     String? @map("entity_id") @db.VarChar(191)
-  documentName String? @map("document_name") @db.VarChar(255)
-  durationMs   Int?    @map("duration_ms")
-  errorMessage String? @map("error_message") @db.VarChar(500)
+  status       String   @default("SUCCESS") @db.VarChar(16)
+  model        String?  @db.VarChar(96)
+  entityType   String?  @map("entity_type") @db.VarChar(48)
+  entityId     String?  @map("entity_id") @db.VarChar(191)
+  documentName String?  @map("document_name") @db.VarChar(255)
+  durationMs   Int?     @map("duration_ms")
+  errorMessage String?  @map("error_message") @db.VarChar(500)
 
   @@index([userId], map: "procurement_ai_usage_user_idx")
   @@index([feature], map: "procurement_ai_usage_feature_idx")
@@ -3768,33 +3904,33 @@ model ProcurementInvoiceItem {
 /// Record links are plain ids and references (no Prisma relations), so the vault never blocks a
 /// delete elsewhere.
 model ProcurementDocument {
-  id             String   @id @default(cuid())
-  name           String   @db.VarChar(255)
-  folder         String   @default("General") @db.VarChar(64)
-  documentType   String?  @map("document_type") @db.VarChar(64)
+  id                String                       @id @default(cuid())
+  name              String                       @db.VarChar(255)
+  folder            String                       @default("General") @db.VarChar(64)
+  documentType      String?                      @map("document_type") @db.VarChar(64)
   /// Free reference to the record it belongs to: a PO, RFQ, contract or plan number, or a vendor.
-  relatedRecord  String?  @map("related_record") @db.VarChar(128)
-  classification String   @default("Internal") @db.VarChar(32)
-  source         String   @default("Internal upload") @db.VarChar(32)
-  version        String   @default("v1.0") @db.VarChar(16)
+  relatedRecord     String?                      @map("related_record") @db.VarChar(128)
+  classification    String                       @default("Internal") @db.VarChar(32)
+  source            String                       @default("Internal upload") @db.VarChar(32)
+  version           String                       @default("v1.0") @db.VarChar(16)
   /// under_review | approved | archived
-  status         String   @default("under_review") @db.VarChar(24)
-  description    String?  @db.Text
-  fileUrl        String   @map("file_url") @db.Text
-  storagePath    String?  @map("storage_path") @db.VarChar(512)
-  mimeType       String?  @map("mime_type") @db.VarChar(128)
-  fileSizeBytes  Int?     @map("file_size_bytes")
-  uploadedById   String?  @map("uploaded_by_id")
-  originalName      String? @map("original_name") @db.VarChar(255)
-  extension         String? @db.VarChar(16)
+  status            String                       @default("under_review") @db.VarChar(24)
+  description       String?                      @db.Text
+  fileUrl           String                       @map("file_url") @db.Text
+  storagePath       String?                      @map("storage_path") @db.VarChar(512)
+  mimeType          String?                      @map("mime_type") @db.VarChar(128)
+  fileSizeBytes     Int?                         @map("file_size_bytes")
+  uploadedById      String?                      @map("uploaded_by_id")
+  originalName      String?                      @map("original_name") @db.VarChar(255)
+  extension         String?                      @db.VarChar(16)
   /// The record the document belongs to, resolved from the reference typed or supplied at upload.
-  relatedRecordType String? @map("related_record_type") @db.VarChar(32)
-  relatedRecordId   String? @map("related_record_id") @db.VarChar(64)
-  currentVersionNo  Int     @default(1) @map("current_version_no")
-  checksum          String? @db.VarChar(64)
-  createdAt      DateTime @default(now()) @map("created_at")
-  updatedAt      DateTime @updatedAt @map("updated_at")
-  versions       ProcurementDocumentVersion[]
+  relatedRecordType String?                      @map("related_record_type") @db.VarChar(32)
+  relatedRecordId   String?                      @map("related_record_id") @db.VarChar(64)
+  currentVersionNo  Int                          @default(1) @map("current_version_no")
+  checksum          String?                      @db.VarChar(64)
+  createdAt         DateTime                     @default(now()) @map("created_at")
+  updatedAt         DateTime                     @updatedAt @map("updated_at")
+  versions          ProcurementDocumentVersion[]
 
   @@index([relatedRecordType, relatedRecordId], map: "procurement_documents_related_idx")
   @@index([folder], map: "procurement_documents_folder_idx")
@@ -3804,19 +3940,19 @@ model ProcurementDocument {
 
 /// Every stored file of a vault document, oldest to newest: a new version adds a row, the earlier ones stay retrievable.
 model ProcurementDocumentVersion {
-  id            String   @id @default(cuid())
-  documentId    String   @map("document_id")
-  versionNo     Int      @map("version_no")
-  versionLabel  String   @map("version_label") @db.VarChar(16)
-  originalName  String?  @map("original_name") @db.VarChar(255)
-  fileUrl       String   @map("file_url") @db.Text
-  storagePath   String?  @map("storage_path") @db.VarChar(512)
-  mimeType      String?  @map("mime_type") @db.VarChar(128)
-  fileSizeBytes BigInt?  @map("file_size_bytes")
-  checksum      String?  @db.VarChar(64)
-  changeNote    String?  @map("change_note") @db.Text
-  uploadedById  String?  @map("uploaded_by_id") @db.VarChar(191)
-  uploadedAt    DateTime @default(now()) @map("uploaded_at")
+  id            String              @id @default(cuid())
+  documentId    String              @map("document_id")
+  versionNo     Int                 @map("version_no")
+  versionLabel  String              @map("version_label") @db.VarChar(16)
+  originalName  String?             @map("original_name") @db.VarChar(255)
+  fileUrl       String              @map("file_url") @db.Text
+  storagePath   String?             @map("storage_path") @db.VarChar(512)
+  mimeType      String?             @map("mime_type") @db.VarChar(128)
+  fileSizeBytes BigInt?             @map("file_size_bytes")
+  checksum      String?             @db.VarChar(64)
+  changeNote    String?             @map("change_note") @db.Text
+  uploadedById  String?             @map("uploaded_by_id") @db.VarChar(191)
+  uploadedAt    DateTime            @default(now()) @map("uploaded_at")
   document      ProcurementDocument @relation(fields: [documentId], references: [id], onDelete: Cascade)
 
   @@unique([documentId, versionNo], map: "procurement_document_versions_doc_no_key")
@@ -3881,19 +4017,19 @@ model ProcurementPlan {
 }
 
 model ProcurementPlanItem {
-  id             String          @id @default(cuid())
-  planId         String          @map("plan_id")
-  description    String          @db.VarChar(255)
-  category       String?         @db.VarChar(64)
-  quarter        String?         @db.VarChar(8)
-  method         String?         @db.VarChar(64)
-  estimatedValue Decimal         @default(0.00) @map("estimated_value") @db.Decimal(15, 2)
-  department     String?         @db.VarChar(191)
+  id                   String          @id @default(cuid())
+  planId               String          @map("plan_id")
+  description          String          @db.VarChar(255)
+  category             String?         @db.VarChar(64)
+  quarter              String?         @db.VarChar(8)
+  method               String?         @db.VarChar(64)
+  estimatedValue       Decimal         @default(0.00) @map("estimated_value") @db.Decimal(15, 2)
+  department           String?         @db.VarChar(191)
   /// PLANNED | IN_PROGRESS | COMPLETED | CANCELLED
-  status         String          @default("PLANNED") @db.VarChar(24)
-  createdAt      DateTime        @default(now()) @map("created_at")
-  updatedAt      DateTime        @updatedAt @map("updated_at")
-  plan           ProcurementPlan @relation(fields: [planId], references: [id], onDelete: Cascade)
+  status               String          @default("PLANNED") @db.VarChar(24)
+  createdAt            DateTime        @default(now()) @map("created_at")
+  updatedAt            DateTime        @updatedAt @map("updated_at")
+  plan                 ProcurementPlan @relation(fields: [planId], references: [id], onDelete: Cascade)
   /// SRD §10 plan fields (db:migrate:planning-requisitions)
   requirement          String?         @db.VarChar(255)
   businessUnit         String?         @map("business_unit") @db.VarChar(128)
@@ -4006,7 +4142,7 @@ model GoodsReceivedNote {
   grnNumber                   String                  @unique
   purchaseOrderId             String
   /// §38 the receipt carries its own currency (that of its purchase order)
-  currencyId                  String?  @map("currency_id") @db.VarChar(191)
+  currencyId                  String?                 @map("currency_id") @db.VarChar(191)
   status                      String                  @default("DRAFT")
   receivedDate                DateTime                @default(now())
   receivedById                String
@@ -4244,6 +4380,7 @@ model DepreciationRecord {
   id                      String    @id @default(cuid())
   assetId                 String
   period                  String
+  depreciationDate        DateTime? @map("depreciation_date") @db.Date
   depreciationAmount      Decimal   @db.Decimal(15, 2)
   accumulatedDepreciation Decimal   @db.Decimal(15, 2)
   bookValue               Decimal   @db.Decimal(15, 2)
@@ -4527,6 +4664,9 @@ model PerformanceReview {
   lockedAt             DateTime?
   finalizedAt          DateTime?
   finalizedById        String?
+  reviewMeetingAt      DateTime?
+  employeeSignedOffAt  DateTime?
+  managerSignedOffAt   DateTime?
   createdAt            DateTime                    @default(now())
   updatedAt            DateTime                    @updatedAt
   cycleId              String?
@@ -4535,6 +4675,7 @@ model PerformanceReview {
   reviewer             User                        @relation("PerformanceReviewReviewer", fields: [reviewerId], references: [id])
   stakeholder          Stakeholder?                @relation(fields: [stakeholderId], references: [id])
   reviewFeedback       PerformanceReviewFeedback[]
+  peerNominations      PerformanceReviewNomination[]
 
   @@map("performance_reviews")
 }
@@ -4607,6 +4748,26 @@ model PerformanceReviewFeedback {
   feedbackProvider     User              @relation("PerformanceReviewFeedbackProvider", fields: [feedbackProviderId], references: [id])
 
   @@map("performance_review_feedback")
+}
+
+model PerformanceReviewNomination {
+  id                 String            @id @default(cuid())
+  reviewId           String
+  nominatedById      String
+  nomineeUserId      String
+  status             String            @default("PENDING_APPROVAL")
+  decisionById       String?
+  decisionAt         DateTime?
+  createdAt          DateTime          @default(now())
+  updatedAt          DateTime          @updatedAt
+  review             PerformanceReview @relation(fields: [reviewId], references: [id], onDelete: Cascade)
+  nominator          User              @relation("PerformanceReviewNominationNominator", fields: [nominatedById], references: [id], onDelete: Cascade)
+  nominee            User              @relation("PerformanceReviewNominationNominee", fields: [nomineeUserId], references: [id], onDelete: Cascade)
+  decisionMaker      User?             @relation("PerformanceReviewNominationDecider", fields: [decisionById], references: [id], onDelete: SetNull)
+
+  @@unique([reviewId, nomineeUserId])
+  @@index([nomineeUserId, status])
+  @@map("performance_review_nominations")
 }
 
 model ReportTemplate {
@@ -4938,17 +5099,17 @@ model LpPortalIdempotencyKey {
 /// derived. Rows here are the only source, and the endpoint reports "not configured" when a
 /// benchmark has none rather than inventing one.
 model LpBenchmarkSeriesPoint {
-  id          String   @id @default(cuid())
-  benchmarkId String   @map("benchmark_id") @db.VarChar(64)
-  metric      String   @map("metric") @db.VarChar(32)
-  asOfDate    DateTime @map("as_of_date") @db.Date
-  value       Decimal  @map("value") @db.Decimal(18, 6)
-  label       String?  @map("label") @db.VarChar(64)
-  source      String?  @map("source") @db.VarChar(255)
-  approvedBy  String?  @map("approved_by") @db.VarChar(191)
+  id          String    @id @default(cuid())
+  benchmarkId String    @map("benchmark_id") @db.VarChar(64)
+  metric      String    @map("metric") @db.VarChar(32)
+  asOfDate    DateTime  @map("as_of_date") @db.Date
+  value       Decimal   @map("value") @db.Decimal(18, 6)
+  label       String?   @map("label") @db.VarChar(64)
+  source      String?   @map("source") @db.VarChar(255)
+  approvedBy  String?   @map("approved_by") @db.VarChar(191)
   approvedAt  DateTime? @map("approved_at")
-  createdAt   DateTime @default(now()) @map("created_at")
-  updatedAt   DateTime @updatedAt @map("updated_at")
+  createdAt   DateTime  @default(now()) @map("created_at")
+  updatedAt   DateTime  @updatedAt @map("updated_at")
 
   @@unique([benchmarkId, metric, asOfDate])
   @@index([benchmarkId, metric])
@@ -5168,26 +5329,25 @@ model LpNoticeReceipt {
 }
 
 model LpServiceRequest {
-  id          String                    @id @default(cuid())
-  reference   String                    @unique @db.VarChar(32)
-  clientId    String                    @map("client_id")
-  fundId      String?                   @map("fund_id")
-  requestType String                    @map("request_type") @db.VarChar(64)
-  status      String                    @default("OPEN") @db.VarChar(32)
-  priority    String                    @default("NORMAL") @db.VarChar(16)
-  subject     String                    @db.VarChar(512)
-  body        String                    @db.Text
-  createdById String?                   @map("created_by_id")
+  id           String                    @id @default(cuid())
+  reference    String                    @unique @db.VarChar(32)
+  clientId     String                    @map("client_id")
+  fundId       String?                   @map("fund_id")
+  requestType  String                    @map("request_type") @db.VarChar(64)
+  status       String                    @default("OPEN") @db.VarChar(32)
+  priority     String                    @default("NORMAL") @db.VarChar(16)
+  subject      String                    @db.VarChar(512)
+  body         String                    @db.Text
+  createdById  String?                   @map("created_by_id")
   /// Internal owner of the request (SRD section 21 ASSIGNED state). Null until triaged.
-  assignedToId String?                  @map("assigned_to_id")
-  createdAt   DateTime                  @default(now()) @map("created_at")
-  updatedAt   DateTime                  @updatedAt @map("updated_at")
-  client      Client                    @relation(fields: [clientId], references: [id], onDelete: Cascade)
-  fund        Fund?                     @relation(fields: [fundId], references: [id], onDelete: SetNull)
-  messages    LpServiceRequestMessage[]
+  assignedToId String?                   @map("assigned_to_id")
+  createdAt    DateTime                  @default(now()) @map("created_at")
+  updatedAt    DateTime                  @updatedAt @map("updated_at")
+  client       Client                    @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  fund         Fund?                     @relation(fields: [fundId], references: [id], onDelete: SetNull)
+  messages     LpServiceRequestMessage[]
 
   @@index([assignedToId])
-
   @@index([clientId], map: "lp_service_requests_client_idx")
   @@map("lp_service_requests")
 }
@@ -5273,6 +5433,7 @@ model LpPortalAttachment {
   requestId     String?  @map("request_id")
   messageId     String?  @map("message_id")
   uploadedById  String?  @map("uploaded_by_id")
+  expenseId     String?  @map("expense_id")
   createdAt     DateTime @default(now()) @map("created_at")
 
   @@index([clientId], map: "lp_portal_attachments_client_idx")
@@ -5766,20 +5927,20 @@ model Employee {
 /// Added because no model existed: the Inputs & Validation screen was entirely fixture-rendered,
 /// and the Command Centre's "1,247 of 1,284 valid" had nothing behind it.
 model PayrollInputBatch {
-  id             String              @id @default(cuid())
-  reference      String              @unique @db.VarChar(64)
-  periodLabel    String              @map("period_label") @db.VarChar(64)
-  payrollRunId   String?             @map("payroll_run_id")
-  sourceFileName String?             @map("source_file_name") @db.VarChar(255)
+  id             String            @id @default(cuid())
+  reference      String            @unique @db.VarChar(64)
+  periodLabel    String            @map("period_label") @db.VarChar(64)
+  payrollRunId   String?           @map("payroll_run_id")
+  sourceFileName String?           @map("source_file_name") @db.VarChar(255)
   /// DRAFT | VALIDATED | COMMITTED | REJECTED
-  status         String              @default("DRAFT") @db.VarChar(24)
-  totalRows      Int                 @default(0) @map("total_rows")
-  validRows      Int                 @default(0) @map("valid_rows")
-  errorRows      Int                 @default(0) @map("error_rows")
-  uploadedById   String?             @map("uploaded_by_id")
-  committedAt    DateTime?           @map("committed_at")
-  createdAt      DateTime            @default(now()) @map("created_at")
-  updatedAt      DateTime            @updatedAt @map("updated_at")
+  status         String            @default("DRAFT") @db.VarChar(24)
+  totalRows      Int               @default(0) @map("total_rows")
+  validRows      Int               @default(0) @map("valid_rows")
+  errorRows      Int               @default(0) @map("error_rows")
+  uploadedById   String?           @map("uploaded_by_id")
+  committedAt    DateTime?         @map("committed_at")
+  createdAt      DateTime          @default(now()) @map("created_at")
+  updatedAt      DateTime          @updatedAt @map("updated_at")
   rows           PayrollInputRow[]
 
   @@index([status])
@@ -5812,19 +5973,33 @@ model PayrollInputRow {
 /// A population of employees paid on the same cycle. Runs had no concept of one, which is why the
 /// runs list reported a single hardcoded "Monthly Staff" group.
 model PayrollPayGroup {
-  id           String                   @id @default(cuid())
-  name         String                   @db.VarChar(128)
-  code         String                   @unique @db.VarChar(32)
+  id            String                    @id @default(cuid())
+  name          String                    @db.VarChar(128)
+  code          String                    @unique @db.VarChar(32)
   /// MONTHLY | FORTNIGHTLY | WEEKLY
-  frequency    String                   @default("MONTHLY") @db.VarChar(24)
-  payDayOfMonth Int?                    @map("pay_day_of_month")
-  currencyCode String                   @default("USD") @map("currency_code") @db.VarChar(8)
-  isActive     Boolean                  @default(true) @map("is_active")
-  createdAt    DateTime                 @default(now()) @map("created_at")
-  updatedAt    DateTime                 @updatedAt @map("updated_at")
-  periods      PayrollCalendarPeriod[]
+  frequency     String                    @default("MONTHLY") @db.VarChar(24)
+  payDayOfMonth Int?                      @map("pay_day_of_month")
+  currencyCode  String                    @default("USD") @map("currency_code") @db.VarChar(8)
+  isActive      Boolean                   @default(true) @map("is_active")
+  createdAt     DateTime                  @default(now()) @map("created_at")
+  updatedAt     DateTime                  @updatedAt @map("updated_at")
+  periods       PayrollCalendarPeriod[]
+  currencies    PayrollPayGroupCurrency[]
 
   @@map("payroll_pay_groups")
+}
+
+/// Currency legs enabled for salary components in a pay group.
+model PayrollPayGroupCurrency {
+  id           String          @id @default(cuid())
+  payGroupId   String          @map("pay_group_id")
+  currencyCode String          @map("currency_code") @db.VarChar(8)
+  createdAt    DateTime        @default(now()) @map("created_at")
+  payGroup     PayrollPayGroup @relation(fields: [payGroupId], references: [id], onDelete: Cascade)
+
+  @@unique([payGroupId, currencyCode])
+  @@index([currencyCode])
+  @@map("payroll_pay_group_currencies")
 }
 
 /// One dated period on a pay group's calendar: cut-off, pay date and where it has got to.
@@ -5850,23 +6025,23 @@ model PayrollCalendarPeriod {
 /// A joiner being taken through payroll onboarding. Separate from `Employee`: the record exists
 /// before there is an employee to create.
 model PayrollOnboardingCandidate {
-  id           String    @id @default(cuid())
-  firstName    String    @map("first_name") @db.VarChar(128)
-  lastName     String    @map("last_name") @db.VarChar(128)
-  email        String?   @db.VarChar(255)
-  position     String?   @db.VarChar(128)
-  department   String?   @db.VarChar(128)
-  startDate    DateTime? @map("start_date") @db.Date
-  payGroupId   String?   @map("pay_group_id")
+  id          String    @id @default(cuid())
+  firstName   String    @map("first_name") @db.VarChar(128)
+  lastName    String    @map("last_name") @db.VarChar(128)
+  email       String?   @db.VarChar(255)
+  position    String?   @db.VarChar(128)
+  department  String?   @db.VarChar(128)
+  startDate   DateTime? @map("start_date") @db.Date
+  payGroupId  String?   @map("pay_group_id")
   /// INVITED | DOCUMENTS | CONTRACT | PAYROLL_SETUP | COMPLETE | WITHDRAWN
-  status       String    @default("INVITED") @db.VarChar(24)
+  status      String    @default("INVITED") @db.VarChar(24)
   /// Per-step completion, so the pipeline can show progress without a table per step.
-  checklist    Json?
-  employeeId   String?   @map("employee_id")
-  completedAt  DateTime? @map("completed_at")
-  createdById  String?   @map("created_by_id")
-  createdAt    DateTime  @default(now()) @map("created_at")
-  updatedAt    DateTime  @updatedAt @map("updated_at")
+  checklist   Json?
+  employeeId  String?   @map("employee_id")
+  completedAt DateTime? @map("completed_at")
+  createdById String?   @map("created_by_id")
+  createdAt   DateTime  @default(now()) @map("created_at")
+  updatedAt   DateTime  @updatedAt @map("updated_at")
 
   @@index([status])
   @@map("payroll_onboarding_candidates")
@@ -5874,19 +6049,19 @@ model PayrollOnboardingCandidate {
 
 /// A sourcing event issued to vendors from the payroll module.
 model PayrollRfq {
-  id          String          @id @default(cuid())
-  reference   String          @unique @db.VarChar(64)
-  title       String          @db.VarChar(255)
-  category    String?         @db.VarChar(128)
+  id           String          @id @default(cuid())
+  reference    String          @unique @db.VarChar(64)
+  title        String          @db.VarChar(255)
+  category     String?         @db.VarChar(128)
   /// DRAFT | OPEN | EVALUATING | AWARDED | CANCELLED
-  status      String          @default("DRAFT") @db.VarChar(24)
-  issueDate   DateTime?       @map("issue_date") @db.Date
-  closingDate DateTime?       @map("closing_date") @db.Date
-  awardedBidId String?        @map("awarded_bid_id")
-  createdById String?         @map("created_by_id")
-  createdAt   DateTime        @default(now()) @map("created_at")
-  updatedAt   DateTime        @updatedAt @map("updated_at")
-  bids        PayrollRfqBid[]
+  status       String          @default("DRAFT") @db.VarChar(24)
+  issueDate    DateTime?       @map("issue_date") @db.Date
+  closingDate  DateTime?       @map("closing_date") @db.Date
+  awardedBidId String?         @map("awarded_bid_id")
+  createdById  String?         @map("created_by_id")
+  createdAt    DateTime        @default(now()) @map("created_at")
+  updatedAt    DateTime        @updatedAt @map("updated_at")
+  bids         PayrollRfqBid[]
 
   @@index([status])
   @@map("payroll_rfqs")
@@ -5894,21 +6069,21 @@ model PayrollRfq {
 
 /// A vendor's response to an RFQ, with the three evaluation scores the comparison matrix shows.
 model PayrollRfqBid {
-  id               String     @id @default(cuid())
-  rfqId            String     @map("rfq_id")
-  vendorId         String?    @map("vendor_id")
-  vendorName       String     @map("vendor_name") @db.VarChar(255)
-  amount           Decimal?   @db.Decimal(15, 2)
-  currencyCode     String     @default("USD") @map("currency_code") @db.VarChar(8)
-  technicalScore   Decimal?   @map("technical_score") @db.Decimal(5, 2)
-  commercialScore  Decimal?   @map("commercial_score") @db.Decimal(5, 2)
-  complianceScore  Decimal?   @map("compliance_score") @db.Decimal(5, 2)
+  id              String     @id @default(cuid())
+  rfqId           String     @map("rfq_id")
+  vendorId        String?    @map("vendor_id")
+  vendorName      String     @map("vendor_name") @db.VarChar(255)
+  amount          Decimal?   @db.Decimal(15, 2)
+  currencyCode    String     @default("USD") @map("currency_code") @db.VarChar(8)
+  technicalScore  Decimal?   @map("technical_score") @db.Decimal(5, 2)
+  commercialScore Decimal?   @map("commercial_score") @db.Decimal(5, 2)
+  complianceScore Decimal?   @map("compliance_score") @db.Decimal(5, 2)
   /// INVITED | SUBMITTED | WITHDRAWN | AWARDED | REJECTED
-  status           String     @default("INVITED") @db.VarChar(24)
-  submittedAt      DateTime?  @map("submitted_at")
-  createdAt        DateTime   @default(now()) @map("created_at")
-  updatedAt        DateTime   @updatedAt @map("updated_at")
-  rfq              PayrollRfq @relation(fields: [rfqId], references: [id], onDelete: Cascade)
+  status          String     @default("INVITED") @db.VarChar(24)
+  submittedAt     DateTime?  @map("submitted_at")
+  createdAt       DateTime   @default(now()) @map("created_at")
+  updatedAt       DateTime   @updatedAt @map("updated_at")
+  rfq             PayrollRfq @relation(fields: [rfqId], references: [id], onDelete: Cascade)
 
   @@index([rfqId, status])
   @@map("payroll_rfq_bids")
@@ -5947,6 +6122,79 @@ model PayrollRun {
   documents              PayrollDocument[]
 
   @@map("payroll_runs")
+}
+
+/// Immutable, permission-scoped snapshots generated by the Payroll Compliance Report Studio.
+model PayrollReportRun {
+  id            String   @id @default(cuid())
+  reportType    String   @map("report_type") @db.VarChar(48)
+  reportName    String   @map("report_name") @db.VarChar(191)
+  periodStart   DateTime @map("period_start") @db.Date
+  periodEnd     DateTime @map("period_end") @db.Date
+  currencyCode  String?  @map("currency_code") @db.VarChar(8)
+  filters       Json
+  columns       Json
+  rows          Json
+  generatedById String   @map("generated_by_id")
+  generatedAt   DateTime @default(now()) @map("generated_at")
+  generatedBy   User     @relation("PayrollReportGeneratedBy", fields: [generatedById], references: [id], onDelete: Restrict)
+
+  @@index([generatedById, generatedAt])
+  @@index([reportType, periodStart, periodEnd])
+  @@map("payroll_report_runs")
+}
+
+/// Payroll-only access policy. It overlays a user's global Role for payroll.*
+/// permissions without changing their access to any other module.
+model PayrollAccessRole {
+  id              String                        @id @default(cuid())
+  name            String                        @unique @db.VarChar(100)
+  description     String?                       @db.VarChar(500)
+  status          String                        @default("draft") @db.VarChar(24)
+  revision        Int                           @default(0)
+  activeVersionId String?                       @unique @map("active_version_id")
+  draftVersionId  String?                       @unique @map("draft_version_id")
+  createdById     String                        @map("created_by_id")
+  createdAt       DateTime                      @default(now()) @map("created_at")
+  updatedAt       DateTime                      @updatedAt @map("updated_at")
+  activeVersion   PayrollAccessRoleVersion?     @relation("PayrollAccessRoleActiveVersion", fields: [activeVersionId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  draftVersion    PayrollAccessRoleVersion?     @relation("PayrollAccessRoleDraftVersion", fields: [draftVersionId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  versions        PayrollAccessRoleVersion[]    @relation("PayrollAccessRoleVersions")
+  assignments     PayrollAccessRoleAssignment[]
+
+  @@map("payroll_access_roles")
+}
+
+model PayrollAccessRoleVersion {
+  id          String             @id @default(cuid())
+  roleId      String             @map("role_id")
+  version     Int
+  permissions Json
+  state       String             @default("draft") @db.VarChar(16)
+  createdById String             @map("created_by_id")
+  createdAt   DateTime           @default(now()) @map("created_at")
+  role        PayrollAccessRole  @relation("PayrollAccessRoleVersions", fields: [roleId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  activeFor   PayrollAccessRole? @relation("PayrollAccessRoleActiveVersion")
+  draftFor    PayrollAccessRole? @relation("PayrollAccessRoleDraftVersion")
+
+  @@unique([roleId, version])
+  @@index([roleId, state])
+  @@map("payroll_access_role_versions")
+}
+
+model PayrollAccessRoleAssignment {
+  id           String            @id @default(cuid())
+  userId       String            @unique @map("user_id")
+  roleId       String            @map("role_id")
+  assignedById String            @map("assigned_by_id")
+  revision     Int               @default(0)
+  createdAt    DateTime          @default(now()) @map("created_at")
+  updatedAt    DateTime          @updatedAt @map("updated_at")
+  user         User              @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  role         PayrollAccessRole @relation(fields: [roleId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([roleId])
+  @@map("payroll_access_role_assignments")
 }
 
 model EmployeePayroll {
@@ -5993,18 +6241,21 @@ model TaxRules {
 }
 
 model AllowanceTypes {
-  id               String             @id @default(cuid())
-  name             String
-  code             String             @unique
-  description      String?
-  isTaxable        Boolean            @default(true)
-  isActive         Boolean            @default(true)
-  createdById      String
-  createdAt        DateTime           @default(now())
-  updatedAt        DateTime           @updatedAt
-  createdBy        User               @relation(fields: [createdById], references: [id])
-  allowances       PayrollAllowance[]
-  salaryStructures SalaryStructure[]
+  id                String             @id @default(cuid())
+  name              String
+  code              String             @unique
+  description       String?
+  glAccountId       String?            @map("gl_account_id")
+  calculationMethod String             @default("FIXED") @map("calculation_method") @db.VarChar(24)
+  calculationRate   Decimal?           @map("calculation_rate") @db.Decimal(8, 4)
+  isTaxable         Boolean            @default(true)
+  isActive          Boolean            @default(true)
+  createdById       String
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
+  createdBy         User               @relation(fields: [createdById], references: [id])
+  allowances        PayrollAllowance[]
+  salaryStructures  SalaryStructure[]
 
   @@map("allowance_types")
 }
@@ -6014,6 +6265,7 @@ model DeductionTypes {
   name               String
   code               String              @unique
   description        String?
+  glAccountId        String?             @map("gl_account_id")
   isStatutory        Boolean             @default(false)
   isActive           Boolean             @default(true)
   createdById        String
@@ -6285,24 +6537,24 @@ model BankFileTemplate {
 /// store. Company-wide rather than run-scoped, with an optional link to the run or
 /// period a document belongs to so a control pack can be traced to what it evidences.
 model PayrollDocument {
-  id             String    @id @default(cuid())
-  name           String    @db.VarChar(255)
+  id             String   @id @default(cuid())
+  name           String   @db.VarChar(255)
   /// Free string, matching the accounting vault's approach: "Payroll control packs",
   /// "Statutory returns", "Bank files", "Payslip archives", ...
-  category       String    @default("General") @db.VarChar(64)
+  category       String   @default("General") @db.VarChar(64)
   /// INTERNAL | CONFIDENTIAL | RESTRICTED | HIGHLY_RESTRICTED. A label only: access to every
   /// document is governed by payroll.vault.view / payroll.vault.manage, not by this field.
-  classification String    @default("INTERNAL") @db.VarChar(24)
-  reference      String?   @db.VarChar(64)
-  periodLabel    String?   @map("period_label") @db.VarChar(64)
-  payrollRunId   String?   @map("payroll_run_id")
-  fileUrl        String    @map("file_url") @db.Text
-  storagePath    String?   @map("storage_path") @db.VarChar(512)
-  mimeType       String?   @map("mime_type") @db.VarChar(128)
-  fileSizeBytes  Int?      @map("file_size_bytes")
-  uploadedById   String?   @map("uploaded_by_id")
-  createdAt      DateTime  @default(now()) @map("created_at")
-  updatedAt      DateTime  @updatedAt @map("updated_at")
+  classification String   @default("INTERNAL") @db.VarChar(24)
+  reference      String?  @db.VarChar(64)
+  periodLabel    String?  @map("period_label") @db.VarChar(64)
+  payrollRunId   String?  @map("payroll_run_id")
+  fileUrl        String   @map("file_url") @db.Text
+  storagePath    String?  @map("storage_path") @db.VarChar(512)
+  mimeType       String?  @map("mime_type") @db.VarChar(128)
+  fileSizeBytes  Int?     @map("file_size_bytes")
+  uploadedById   String?  @map("uploaded_by_id")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
 
   uploadedBy User?       @relation(fields: [uploadedById], references: [id], onDelete: SetNull)
   payrollRun PayrollRun? @relation(fields: [payrollRunId], references: [id], onDelete: SetNull)
@@ -6347,9 +6599,9 @@ model ProcurementApprovalStage {
   requiredUserDepartment String?
   roleCode               String?
   /// §12 multi-dimension filters: { departments?, costCentres?, categories?, branches?, methods?, riskLevels? }
-  matchRules             Json?                      @map("match_rules")
+  matchRules             Json?                     @map("match_rules")
   /// Approvers on this step must hold at least this User.approvalLevel (db:migrate:user-master)
-  minApprovalLevel       Int?                       @map("min_approval_level")
+  minApprovalLevel       Int?                      @map("min_approval_level")
   config                 ProcurementApprovalConfig @relation(fields: [configId], references: [id], onDelete: Cascade)
   user                   User?                     @relation("ApprovalStageUser", fields: [userId], references: [id])
   role                   Role?                     @relation("ApprovalStageRole", fields: [roleId], references: [id])
@@ -8255,12 +8507,15 @@ model AccountingDocument {
   mimeType      String?  @map("mime_type") @db.VarChar(128)
   fileSizeBytes Int?     @map("file_size_bytes")
   uploadedById  String?  @map("uploaded_by_id")
+  expenseId     String?  @map("expense_id")
   createdAt     DateTime @default(now()) @map("created_at")
   updatedAt     DateTime @updatedAt @map("updated_at")
 
-  uploadedBy User? @relation(fields: [uploadedById], references: [id], onDelete: SetNull)
+  uploadedBy User?    @relation(fields: [uploadedById], references: [id], onDelete: SetNull)
+  expense    Expense? @relation("ExpenseAttachments", fields: [expenseId], references: [id], onDelete: Cascade)
 
   @@index([category], map: "accounting_documents_category_idx")
+  @@index([expenseId], map: "accounting_documents_expense_idx")
   @@map("accounting_documents")
 }
 
@@ -10737,11 +10992,72 @@ model FundraisingKycCase {
   createdAt        DateTime  @default(now()) @map("created_at")
   updatedAt        DateTime  @updatedAt @map("updated_at")
 
-  investor InvestorOrganisation @relation(fields: [investorId], references: [id], onDelete: Restrict)
+  investor          InvestorOrganisation             @relation(fields: [investorId], references: [id], onDelete: Restrict)
+  invitations       FundraisingKycInvitation[]
+  livenessSessions  FundraisingKycLivenessSession[]
+  externalAuditLogs FundraisingKycExternalAuditLog[]
 
   @@index([investorId], map: "fundraising_kyc_cases_investor_idx")
   @@index([status], map: "fundraising_kyc_cases_status_idx")
   @@map("fundraising_kyc_cases")
+}
+
+/// External KYC invitation/session credentials. Store only a hash of the raw token.
+model FundraisingKycInvitation {
+  id        String    @id @default(cuid())
+  caseId    String    @map("case_id")
+  tokenHash String    @unique @map("token_hash") @db.VarChar(128)
+  expiresAt DateTime  @map("expires_at")
+  revokedAt DateTime? @map("revoked_at")
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+
+  kycCase           FundraisingKycCase               @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  externalAuditLogs FundraisingKycExternalAuditLog[]
+  uploadedDocuments FundraisingDocument[]
+  livenessSessions  FundraisingKycLivenessSession[]
+
+  @@index([caseId], map: "fundraising_kyc_invitations_case_idx")
+  @@index([expiresAt], map: "fundraising_kyc_invitations_expires_idx")
+  @@map("fundraising_kyc_invitations")
+}
+
+model FundraisingKycExternalAuditLog {
+  id           String   @id @default(cuid())
+  caseId       String   @map("case_id")
+  invitationId String   @map("invitation_id")
+  action       String   @db.VarChar(128)
+  objectType   String   @map("object_type") @db.VarChar(64)
+  objectId     String   @map("object_id")
+  metadataJson Json?    @map("metadata_json")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  kycCase    FundraisingKycCase       @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  invitation FundraisingKycInvitation @relation(fields: [invitationId], references: [id], onDelete: Cascade)
+
+  @@index([caseId, createdAt], map: "fundraising_kyc_external_audit_case_idx")
+  @@index([invitationId, createdAt], map: "fundraising_kyc_external_audit_invitation_idx")
+  @@map("fundraising_kyc_external_audit_logs")
+}
+
+model FundraisingKycLivenessSession {
+  id             String   @id @default(cuid())
+  caseId         String   @map("case_id")
+  invitationId   String   @map("invitation_id")
+  challenge      String   @db.VarChar(128)
+  status         String   @default("PENDING") @db.VarChar(32)
+  evidenceRef    String?  @map("evidence_ref") @db.VarChar(512)
+  resultMetadata Json?    @map("result_metadata")
+  expiresAt      DateTime @map("expires_at")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  kycCase    FundraisingKycCase       @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  invitation FundraisingKycInvitation @relation(fields: [invitationId], references: [id], onDelete: Cascade)
+
+  @@index([caseId, createdAt], map: "fundraising_kyc_liveness_case_idx")
+  @@index([invitationId, expiresAt], map: "fundraising_kyc_liveness_invitation_idx")
+  @@map("fundraising_kyc_liveness_sessions")
 }
 
 model FundraisingDataRoom {
@@ -11150,17 +11466,20 @@ model FundraisingDocument {
   sha256               String?  @db.VarChar(64)
   currentVersionNumber Int?     @map("current_version_number")
   createdById          String   @map("created_by_id")
+  externalInvitationId String?  @map("external_invitation_id")
   createdAt            DateTime @default(now()) @map("created_at")
   updatedAt            DateTime @updatedAt @map("updated_at")
 
-  campaign FundraisingCampaign?         @relation(fields: [campaignId], references: [id], onDelete: SetNull)
-  investor InvestorOrganisation?        @relation(fields: [investorId], references: [id], onDelete: SetNull)
-  versions FundraisingDocumentVersion[]
+  campaign           FundraisingCampaign?         @relation(fields: [campaignId], references: [id], onDelete: SetNull)
+  investor           InvestorOrganisation?        @relation(fields: [investorId], references: [id], onDelete: SetNull)
+  externalInvitation FundraisingKycInvitation?    @relation(fields: [externalInvitationId], references: [id], onDelete: SetNull)
+  versions           FundraisingDocumentVersion[]
 
   @@index([campaignId], map: "fundraising_documents_campaign_idx")
   @@index([investorId], map: "fundraising_documents_investor_idx")
   @@index([category], map: "fundraising_documents_category_idx")
   @@index([sourceType], map: "fundraising_documents_source_type_idx")
+  @@index([externalInvitationId], map: "fundraising_documents_external_invitation_idx")
   @@map("fundraising_documents")
 }
 
@@ -12638,22 +12957,22 @@ model SpCashBreakComment {
 /// investment Fund model — entries here mix real fund names with plain internal work items
 /// (e.g. "Corporate Close", "Workshop ERP"), so this is its own catalog, not fund-domain data.
 model Project {
-  id          String   @id @default(cuid())
-  name        String   @db.VarChar(255)
-  clientName  String?  @map("client_name") @db.VarChar(255)
-  projectType String?  @map("project_type") @db.VarChar(64)
-  budget      Decimal? @db.Decimal(14, 2)
-  status      String   @default("ACTIVE") @db.VarChar(32)
-  isActive    Boolean  @default(true) @map("is_active")
+  id             String    @id @default(cuid())
+  name           String    @db.VarChar(255)
+  clientName     String?   @map("client_name") @db.VarChar(255)
+  projectType    String?   @map("project_type") @db.VarChar(64)
+  budget         Decimal?  @db.Decimal(14, 2)
+  status         String    @default("ACTIVE") @db.VarChar(32)
+  isActive       Boolean   @default(true) @map("is_active")
   ownerId        String?   @map("owner_id")
   goalId         String?   @map("goal_id")
   departmentName String?   @map("department_name") @db.VarChar(120)
   startDate      DateTime? @map("start_date") @db.Date
   endDate        DateTime? @map("end_date") @db.Date
   description    String?   @db.Text
-  createdById String?  @map("created_by_id")
-  createdAt   DateTime @default(now()) @map("created_at")
-  updatedAt   DateTime @updatedAt @map("updated_at")
+  createdById    String?   @map("created_by_id")
+  createdAt      DateTime  @default(now()) @map("created_at")
+  updatedAt      DateTime  @updatedAt @map("updated_at")
 
   createdBy User?            @relation(fields: [createdById], references: [id], onDelete: SetNull)
   entries   TimesheetEntry[]
@@ -12679,6 +12998,7 @@ model Timesheet {
   user       User             @relation("TimesheetUser", fields: [userId], references: [id], onDelete: Cascade)
   approvedBy User?            @relation("TimesheetApprover", fields: [approvedById], references: [id], onDelete: SetNull)
   entries    TimesheetEntry[]
+  auditEvents TimesheetAuditEvent[]
 
   @@unique([userId, weekEnding])
   @@map("timesheets")
@@ -12695,6 +13015,7 @@ model TimesheetEntry {
   billable    Boolean  @default(false)
   notes       String?  @db.VarChar(500)
   taskId      String?  @map("task_id")
+  entrySource String   @default("MANUAL") @map("entry_source") @db.VarChar(16)
   createdAt   DateTime @default(now()) @map("created_at")
 
   timesheet Timesheet @relation(fields: [timesheetId], references: [id], onDelete: Cascade)
@@ -12703,33 +13024,52 @@ model TimesheetEntry {
   @@map("timesheet_entries")
 }
 
+/// Append-only history for timesheet edits, submission, approval, returns and messages.
+model TimesheetAuditEvent {
+  id          String   @id @default(cuid()) @db.VarChar(191)
+  timesheetId String   @map("timesheet_id") @db.VarChar(191)
+  actorId     String?  @map("actor_id") @db.VarChar(191)
+  actorName   String   @map("actor_name") @db.VarChar(191)
+  action      String   @db.VarChar(32)
+  description String   @db.VarChar(500)
+  details     Json?
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  timesheet Timesheet @relation(fields: [timesheetId], references: [id], onDelete: Cascade)
+  actor     User?     @relation("TimesheetAuditActor", fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([timesheetId, createdAt], map: "timesheet_audit_events_sheet_created_idx")
+  @@index([actorId, createdAt], map: "timesheet_audit_events_actor_created_idx")
+  @@map("timesheet_audit_events")
+}
+
 /// Performance module corrective-action register (ID / Action / Trigger / Owner / Severity / Progress / Target).
 /// Table created by scripts/run-performance-corrective-actions-migration.ts.
 model PerformanceCorrectiveAction {
-  id           String    @id @default(cuid())
+  id              String    @id @default(cuid())
   /// Short human code, e.g. CA-001. Auto-allocated by CorrectiveActionService when not supplied.
-  reference    String    @unique @db.VarChar(32)
-  title        String    @db.VarChar(255)
-  description  String?   @db.Text
+  reference       String    @unique @db.VarChar(32)
+  title           String    @db.VarChar(255)
+  description     String?   @db.Text
   /// What raised the action. Column is `trigger_source` - TRIGGER is a MySQL reserved word.
-  trigger      String?   @map("trigger_source") @db.Text
-  ownerId      String?   @map("owner_id")
-  departmentId String?   @map("department_id")
+  trigger         String?   @map("trigger_source") @db.Text
+  ownerId         String?   @map("owner_id")
+  departmentId    String?   @map("department_id")
   /// low | medium | high | critical - plain string (not a Prisma enum) for flexibility.
-  severity     String    @default("medium") @db.VarChar(16)
+  severity        String    @default("medium") @db.VarChar(16)
   /// open | in_progress | blocked | closed - plain string (not a Prisma enum) for flexibility.
-  status       String    @default("open") @db.VarChar(32)
+  status          String    @default("open") @db.VarChar(32)
   /// 0-100. NULL means progress has not been reported.
-  progress     Int?
-  targetDate   DateTime? @map("target_date")
-  closedAt     DateTime? @map("closed_at")
+  progress        Int?
+  targetDate      DateTime? @map("target_date")
+  closedAt        DateTime? @map("closed_at")
   rootCause       String?   @map("root_cause") @db.VarChar(120)
   resolutionNotes String?   @map("resolution_notes") @db.Text
   sourceType      String?   @map("source_type") @db.VarChar(32)
   sourceId        String?   @map("source_id") @db.VarChar(64)
-  createdById  String    @map("created_by_id")
-  createdAt    DateTime  @default(now()) @map("created_at")
-  updatedAt    DateTime  @updatedAt @map("updated_at")
+  createdById     String    @map("created_by_id")
+  createdAt       DateTime  @default(now()) @map("created_at")
+  updatedAt       DateTime  @updatedAt @map("updated_at")
 
   owner      User?       @relation("PerformanceCorrectiveActionOwner", fields: [ownerId], references: [id], onDelete: SetNull)
   department Department? @relation(fields: [departmentId], references: [id], onDelete: SetNull)
@@ -12802,24 +13142,24 @@ model PerformanceAlert {
 /// separate tables - mirrors how the scorecard UI already treats these as one activity stream.
 /// Table created by scripts/run-performance-scorecard-entries-migration.ts.
 model PerformanceScorecardEntry {
-  id       String @id @default(cuid())
+  id            String   @id @default(cuid())
   /// The employee (User) whose scorecard this entry is attached to - not necessarily the actor.
-  employeeId String @map("employee_id")
+  employeeId    String   @map("employee_id")
   /// Free-text scorecard period label, matching the UI's own periods (e.g. "Q3 FY2026").
-  period   String @db.VarChar(64)
+  period        String   @db.VarChar(64)
   /// note | evidence | history | publish
-  kind     String @db.VarChar(16)
+  kind          String   @db.VarChar(16)
   /// note only: the note's category (e.g. "Manager note", "Employee response").
-  noteType String? @map("note_type") @db.VarChar(64)
+  noteType      String?  @map("note_type") @db.VarChar(64)
   /// note/history: free text body.
-  text     String? @db.Text
+  text          String?  @db.Text
   /// evidence only: Firebase Storage URL/path/mime/size, same shape as PerformanceDocument.
-  fileUrl       String? @map("file_url") @db.VarChar(1024)
-  storagePath   String? @map("storage_path") @db.VarChar(1024)
-  mimeType      String? @map("mime_type") @db.VarChar(191)
-  fileSizeBytes Int?    @map("file_size_bytes")
-  actorId  String   @map("actor_id")
-  createdAt DateTime @default(now()) @map("created_at")
+  fileUrl       String?  @map("file_url") @db.VarChar(1024)
+  storagePath   String?  @map("storage_path") @db.VarChar(1024)
+  mimeType      String?  @map("mime_type") @db.VarChar(191)
+  fileSizeBytes Int?     @map("file_size_bytes")
+  actorId       String   @map("actor_id")
+  createdAt     DateTime @default(now()) @map("created_at")
 
   employee User @relation("PerformanceScorecardEntryEmployee", fields: [employeeId], references: [id], onDelete: Cascade)
   actor    User @relation("PerformanceScorecardEntryActor", fields: [actorId], references: [id], onDelete: Restrict)
@@ -12835,28 +13175,28 @@ model PerformanceScorecardEntry {
 /// folder bar: Contracts, Reviews, Evidence, Policies) with a versioned lifecycle (version +
 /// status) and an optional retention date.
 model PerformanceDocument {
-  id             String    @id @default(cuid())
-  name           String    @db.VarChar(255)
-  folder         String    @default("General") @db.VarChar(64)
-  category       String?   @db.VarChar(64)
-  version        String    @default("v1") @db.VarChar(32)
+  id               String    @id @default(cuid())
+  name             String    @db.VarChar(255)
+  folder           String    @default("General") @db.VarChar(64)
+  category         String?   @db.VarChar(64)
+  version          String    @default("v1") @db.VarChar(32)
   /// draft | in_review | approved | archived
-  status         String    @default("draft") @db.VarChar(24)
-  fileUrl        String    @map("file_url") @db.Text
-  storagePath    String?   @map("storage_path") @db.VarChar(512)
-  mimeType       String?   @map("mime_type") @db.VarChar(128)
-  fileSizeBytes  Int?      @map("file_size_bytes")
-  ownerId        String?   @map("owner_id")
-  departmentId   String?   @map("department_id")
-  retentionUntil DateTime? @map("retention_until")
-  retentionClass String?   @map("retention_class") @db.VarChar(48)
-  audience       String?   @db.VarChar(64)
-  approvedById   String?   @map("approved_by_id")
-  approvedAt     DateTime? @map("approved_at")
-  currentVersionNo Int     @default(1) @map("current_version_no")
-  uploadedById   String?   @map("uploaded_by_id")
-  createdAt      DateTime  @default(now()) @map("created_at")
-  updatedAt      DateTime  @updatedAt @map("updated_at")
+  status           String    @default("draft") @db.VarChar(24)
+  fileUrl          String    @map("file_url") @db.Text
+  storagePath      String?   @map("storage_path") @db.VarChar(512)
+  mimeType         String?   @map("mime_type") @db.VarChar(128)
+  fileSizeBytes    Int?      @map("file_size_bytes")
+  ownerId          String?   @map("owner_id")
+  departmentId     String?   @map("department_id")
+  retentionUntil   DateTime? @map("retention_until")
+  retentionClass   String?   @map("retention_class") @db.VarChar(48)
+  audience         String?   @db.VarChar(64)
+  approvedById     String?   @map("approved_by_id")
+  approvedAt       DateTime? @map("approved_at")
+  currentVersionNo Int       @default(1) @map("current_version_no")
+  uploadedById     String?   @map("uploaded_by_id")
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @updatedAt @map("updated_at")
 
   owner      User?       @relation("PerformanceDocumentOwner", fields: [ownerId], references: [id], onDelete: SetNull)
   department Department? @relation("PerformanceDocumentDepartment", fields: [departmentId], references: [id], onDelete: SetNull)
@@ -12890,15 +13230,15 @@ model PerformanceSetting {
 
 /// Every formal reopen of a sourcing event after its deadline (SRD §9 submission lock). Never deleted.
 model RfqReopenEvent {
-  id                String   @id @default(cuid())
-  procurementRfqId  String   @map("procurement_rfq_id")
-  reopenedById      String   @map("reopened_by_id")
-  reason            String   @db.Text
-  previousStatus    String?  @map("previous_status") @db.VarChar(32)
+  id                String    @id @default(cuid())
+  procurementRfqId  String    @map("procurement_rfq_id")
+  reopenedById      String    @map("reopened_by_id")
+  reason            String    @db.Text
+  previousStatus    String?   @map("previous_status") @db.VarChar(32)
   previousClosingAt DateTime? @map("previous_closing_at")
-  newClosingAt      DateTime @map("new_closing_at")
-  vendorIds         Json?    @map("vendor_ids")
-  createdAt         DateTime @default(now()) @map("created_at")
+  newClosingAt      DateTime  @map("new_closing_at")
+  vendorIds         Json?     @map("vendor_ids")
+  createdAt         DateTime  @default(now()) @map("created_at")
 
   @@index([procurementRfqId], map: "rfq_reopen_events_rfq_idx")
   @@map("rfq_reopen_events")
@@ -13036,18 +13376,18 @@ model RfqEvaluationCriterion {
 }
 
 model RfqEvaluationMember {
-  id                    String    @id @default(cuid())
-  rfqId                 String    @map("rfq_id")
-  userId                String    @map("user_id")
-  role                  String    @default("MEMBER") @db.VarChar(16)
-  addedById             String?   @map("added_by_id")
-  declarationCode       String?   @map("declaration_code") @db.VarChar(32)
-  declarationStatement  String?   @map("declaration_statement") @db.Text
-  declarationDetails    String?   @map("declaration_details") @db.Text
-  declaredAt            DateTime? @map("declared_at")
-  recused               Boolean   @default(false)
-  scorecardSubmittedAt  DateTime? @map("scorecard_submitted_at")
-  createdAt             DateTime  @default(now()) @map("created_at")
+  id                   String    @id @default(cuid())
+  rfqId                String    @map("rfq_id")
+  userId               String    @map("user_id")
+  role                 String    @default("MEMBER") @db.VarChar(16)
+  addedById            String?   @map("added_by_id")
+  declarationCode      String?   @map("declaration_code") @db.VarChar(32)
+  declarationStatement String?   @map("declaration_statement") @db.Text
+  declarationDetails   String?   @map("declaration_details") @db.Text
+  declaredAt           DateTime? @map("declared_at")
+  recused              Boolean   @default(false)
+  scorecardSubmittedAt DateTime? @map("scorecard_submitted_at")
+  createdAt            DateTime  @default(now()) @map("created_at")
 
   @@unique([rfqId, userId], map: "rfq_evaluation_committee_member")
   @@map("rfq_evaluation_committee")
@@ -13126,29 +13466,28 @@ model ProcurementInvoiceHandoffEvent {
 
 /// §29: an AI reading of a document, held for a person to review. Nothing here is official until it is confirmed and applied.
 model ProcurementAiExtraction {
-  id            String   @id @default(cuid())
-  documentType  String   @map("document_type") @db.VarChar(48)
-  sourceType    String   @map("source_type") @db.VarChar(32)
-  sourceRef     String?  @map("source_ref") @db.VarChar(191)
-  fileName      String?  @map("file_name") @db.VarChar(255)
-  filePath      String?  @map("file_path") @db.VarChar(500)
-  requestedById String   @map("requested_by_id") @db.VarChar(191)
+  id              String   @id @default(cuid())
+  documentType    String   @map("document_type") @db.VarChar(48)
+  sourceType      String   @map("source_type") @db.VarChar(32)
+  sourceRef       String?  @map("source_ref") @db.VarChar(191)
+  fileName        String?  @map("file_name") @db.VarChar(255)
+  filePath        String?  @map("file_path") @db.VarChar(500)
+  requestedById   String   @map("requested_by_id") @db.VarChar(191)
   /// PENDING_REVIEW | REVIEWED | DISCARDED
-  status        String   @default("PENDING_REVIEW") @db.VarChar(24)
-  fields        Json?
-  missing       Json?
+  status          String   @default("PENDING_REVIEW") @db.VarChar(24)
+  fields          Json?
+  missing         Json?
   inconsistencies Json?
-  summary       String?  @db.Text
-  model         String?  @db.VarChar(96)
-  appliedTo     Json?    @map("applied_to")
-  createdAt     DateTime @default(now()) @map("created_at")
-  updatedAt     DateTime @default(now()) @updatedAt @map("updated_at")
+  summary         String?  @db.Text
+  model           String?  @db.VarChar(96)
+  appliedTo       Json?    @map("applied_to")
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @default(now()) @updatedAt @map("updated_at")
 
   @@index([requestedById, createdAt], map: "pae_requester_idx")
   @@index([sourceType, sourceRef], map: "pae_source_idx")
   @@map("procurement_ai_extractions")
 }
-
 
 /// Enterprise risk register (created by run-performance-sweep-migration.ts, step S3).
 model PerformanceRisk {
@@ -13211,7 +13550,6 @@ model PerformanceRiskHistory {
   @@map("performance_risk_history")
 }
 
-
 /// Alert rules (created by run-performance-sweep-migration.ts, step S4).
 model PerformanceAlertRule {
   id                   String   @id @default(cuid())
@@ -13246,7 +13584,6 @@ model PerformanceAlertEvent {
   @@map("performance_alert_events")
 }
 
-
 /// Vault version history and event log (created by run-performance-sweep-migration.ts, step S5).
 model PerformanceDocumentVersion {
   id            String   @id @default(cuid())
@@ -13277,7 +13614,6 @@ model PerformanceDocumentEvent {
   @@map("performance_document_events")
 }
 
-
 /// Weight change proposals for the four BSC perspectives (created by run-performance-sweep-migration.ts, step S8).
 model PerformancePillarProposal {
   id              String    @id @default(cuid())
@@ -13295,7 +13631,6 @@ model PerformancePillarProposal {
   @@index([status], map: "performance_pillar_proposals_status_idx")
   @@map("performance_pillar_proposals")
 }
-
 
 /// Contract sign-off per version and event log (created by run-performance-sweep-migration.ts, step S9).
 model PerformanceContractSignature {
@@ -13322,7 +13657,6 @@ model PerformanceContractEvent {
   @@index([contractId], map: "performance_contract_events_contract_idx")
   @@map("performance_contract_events")
 }
-
 
 /// Reports, runs, schedules and compliance controls (created by run-performance-sweep-migration.ts, step S12).
 model PerformanceReportDefinition {
@@ -13394,31 +13728,30 @@ model PerformanceComplianceControl {
 }
 
 model PerformanceComplianceTest {
-  id           String   @id @default(cuid())
-  controlId    String   @map("control_id")
-  result       String   @db.VarChar(8)
-  exceptions   Int      @default(0)
-  detail       String?  @db.Text
-  testedById   String?  @map("tested_by_id")
-  testedAt     DateTime @default(now()) @map("tested_at")
+  id         String   @id @default(cuid())
+  controlId  String   @map("control_id")
+  result     String   @db.VarChar(8)
+  exceptions Int      @default(0)
+  detail     String?  @db.Text
+  testedById String?  @map("tested_by_id")
+  testedAt   DateTime @default(now()) @map("tested_at")
 
   @@index([controlId], map: "performance_compliance_tests_control_idx")
   @@map("performance_compliance_tests")
 }
 
-
 /// Strategy hub records (created by run-performance-sweep-migration.ts, step S13).
 model PerformanceStrategyReview {
-  id          String    @id @default(cuid())
-  strategyId  String?   @map("strategy_id")
-  title       String    @db.VarChar(200)
-  scope       String?   @db.VarChar(500)
-  scheduledFor DateTime @map("scheduled_for")
-  heldAt      DateTime? @map("held_at")
-  status      String    @default("planned") @db.VarChar(16)
-  outcome     String?   @db.Text
-  createdById String?   @map("created_by_id")
-  createdAt   DateTime  @default(now()) @map("created_at")
+  id           String    @id @default(cuid())
+  strategyId   String?   @map("strategy_id")
+  title        String    @db.VarChar(200)
+  scope        String?   @db.VarChar(500)
+  scheduledFor DateTime  @map("scheduled_for")
+  heldAt       DateTime? @map("held_at")
+  status       String    @default("planned") @db.VarChar(16)
+  outcome      String?   @db.Text
+  createdById  String?   @map("created_by_id")
+  createdAt    DateTime  @default(now()) @map("created_at")
 
   @@map("performance_strategy_reviews")
 }

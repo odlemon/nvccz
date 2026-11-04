@@ -4,6 +4,7 @@ import { prisma } from "../utils/database";
 import { EmployeeChangeRequestService } from "../services/payroll/EmployeeChangeRequestService";
 import { PayrollRunApprovalService } from "../services/payroll/PayrollRunApprovalService";
 import { PayslipDocumentService } from "../services/payroll/PayslipDocumentService";
+import { safePayslipPdfFileBaseName } from "../utils/payslipPdf";
 import { PayrollComplianceService } from "../services/payroll/PayrollComplianceService";
 import { ComplianceExpiryCronService } from "../services/payroll/ComplianceExpiryCronService";
 import { assertPayrollHrAccess } from "../services/payroll/payrollAccessHelpers";
@@ -142,6 +143,7 @@ export class PayrollExtendedController {
         entityLabel: (data as any)?.name ?? null,
         detail: `Submitted ${(data as any)?.payPeriod ?? payrollRunId} for independent approval`,
         actor: (req as any).user,
+        request: req,
       });
       res.json({ success: true, data });
     } catch (e: any) {
@@ -162,6 +164,7 @@ export class PayrollExtendedController {
         entityLabel: (data as any)?.name ?? null,
         detail: `Approved ${(data as any)?.payPeriod ?? payrollRunId} by an independent checker`,
         actor: (req as any).user,
+        request: req,
       });
       res.json({ success: true, data });
     } catch (e: any) {
@@ -187,6 +190,7 @@ export class PayrollExtendedController {
         entityLabel: (data as any)?.name ?? null,
         detail: reason ? `Returned for correction: ${reason}` : 'Returned for correction',
         actor: (req as any).user,
+        request: req,
       });
       res.json({ success: true, data });
     } catch (e: any) {
@@ -318,13 +322,17 @@ export class PayrollExtendedController {
       if (!employee) {
         return res.status(404).json({ success: false, message: "Employee record not found" });
       }
-      const payslip = await prisma.payslip.findUnique({ where: { id: req.params.payslipId } });
+      const payslip = await prisma.payslip.findUnique({
+        where: { id: req.params.payslipId },
+        include: { payrollRun: { select: { payPeriod: true } } },
+      });
       if (!payslip || payslip.employeeId !== employee.id) {
         return res.status(403).json({ success: false, message: "Access denied" });
       }
       const buffer = await PayslipDocumentService.getPdfBuffer(payslip.id);
       res.setHeader("Content-Type", "application/pdf");
-      res.setHeader("Content-Disposition", `attachment; filename="payslip-${payslip.id}.pdf"`);
+      const filename = `Payslip-${safePayslipPdfFileBaseName(employee.employeeNumber || "Employee")}-${safePayslipPdfFileBaseName(payslip.payrollRun?.payPeriod || "Period")}.pdf`;
+      res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
       res.send(buffer);
     } catch (e: any) {
       res.status(404).json({ success: false, message: e.message });
@@ -406,6 +414,15 @@ export class PayrollComplianceController {
         courseId: req.query.courseId ? String(req.query.courseId) : undefined,
         scopeType: req.query.scopeType ? String(req.query.scopeType) : undefined,
       });
+      res.json({ success: true, data });
+    } catch (e: any) {
+      res.status(400).json({ success: false, message: e.message });
+    }
+  }
+
+  static async listAssignmentAudienceOptions(req: Request, res: Response) {
+    try {
+      const data = await PayrollComplianceService.listAssignmentAudienceOptions();
       res.json({ success: true, data });
     } catch (e: any) {
       res.status(400).json({ success: false, message: e.message });

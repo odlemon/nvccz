@@ -398,8 +398,10 @@ Replace flat PAYE `TaxRules` for ZIMRA compliance; keep `TaxRules` for legacy/cu
 | Field | Notes |
 |-------|-------|
 | `courseId` | FK |
-| `scopeType` | ROLE \| DEPARTMENT \| ALL |
-| `scopeValue` | role code or department code |
+| `scopeType` | ROLE \| DEPARTMENT \| EMPLOYEE \| ALL |
+| `scopeValue` | role code, department name, employee id for a named-user assignment, or null for ALL |
+
+Assignment forms load current active departments, roles and employees from `GET /payroll/compliance/assignments/audience-options`; values must be chosen from these lists. The endpoint is limited to payroll training view/manage roles. A named-user assignment is stored as `EMPLOYEE` and references `Employee.id`; this extends the role/department/all SRD scopes at the client's request without adding a schema column.
 
 **`EmployeeCertification`**
 

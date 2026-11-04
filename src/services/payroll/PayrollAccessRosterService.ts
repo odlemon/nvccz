@@ -9,7 +9,9 @@
  * an auditor opens to check maker-checker, and it showed a Payroll Manager and an
  * Approver / CFO as two different people while System Administrator held both sides.
  *
- * Nothing here is stored or configured; every value is derived at request time:
+ * Account state, platform-role grants, MFA and approval exceptions are resolved from their
+ * live sources at request time. Payroll-only role policies and assignments are persisted
+ * separately and overlay payroll.* grants without changing a user's global role:
  *
  *   payroll grants   userHasEffectivePermission() — the call requireAnyPermission uses
  *   role matrix      roleHasPermissionInJson() against each role's stored grants
@@ -42,6 +44,10 @@ function initialsOf(first?: string | null, last?: string | null): string {
  * exists to catch, so it must not be reported as merely "Active".
  */
 function statusOf(u: any): string {
+  const accountStatus = String(u.status || "").trim().toUpperCase()
+  if (accountStatus === "DEACTIVATED") return "Deactivated"
+  if (accountStatus === "SUSPENDED") return "Suspended"
+  if (accountStatus === "LOCKED") return "Locked"
   if (u.employee?.terminated) return "Terminated"
   if (u.employee && u.employee.isActive === false) return "Suspended"
   if (u.mustChangePassword) return "Awaiting first sign-in"
@@ -50,7 +56,7 @@ function statusOf(u: any): string {
 
 export class PayrollAccessRosterService {
   static async roster() {
-    const [users, roles] = await Promise.all([
+    const [users, roles, payrollRoles] = await Promise.all([
       prisma.user.findMany({
         select: {
           id: true,
@@ -58,9 +64,11 @@ export class PayrollAccessRosterService {
           lastName: true,
           email: true,
           roleCode: true,
+          status: true,
           mustChangePassword: true,
           userDepartment: true,
           role: { select: { id: true, name: true, permissions: true } },
+          payrollAccessRoleAssignment: { include: { role: { include: { activeVersion: true } } } },
           userMfaTotp: { select: { enabledAt: true } },
           employee: {
             select: {
@@ -77,6 +85,10 @@ export class PayrollAccessRosterService {
         select: { id: true, name: true, permissions: true },
         orderBy: { name: "asc" },
       }),
+      prisma.payrollAccessRole.findMany({
+        include: { activeVersion: true, draftVersion: true, _count: { select: { assignments: true } } },
+        orderBy: { name: "asc" },
+      }),
     ])
 
     const rows = []
@@ -84,7 +96,9 @@ export class PayrollAccessRosterService {
       const permissions = ALL_PAYROLL_PERMISSIONS.filter((p) => userHasEffectivePermission(u, p))
       // Holding no payroll grant means not being on a payroll access register. My Pay is
       // authenticated-only and scoped to the caller, so it is not a grant to review.
-      if (permissions.length === 0) continue
+      // Keep assigned users visible even when the active role grants nothing, so an
+      // administrator can still review and remove that restrictive assignment.
+      if (permissions.length === 0 && !u.payrollAccessRoleAssignment) continue
 
       const has = (p: string) => permissions.includes(p)
       const canPrepare = has(P.runsManage)
@@ -102,6 +116,9 @@ export class PayrollAccessRosterService {
         initials: initialsOf(u.firstName, u.lastName),
         email: u.email,
         roleName: u.role?.name ?? null,
+        payrollRoleId: u.payrollAccessRoleAssignment?.roleId ?? null,
+        payrollRoleName: u.payrollAccessRoleAssignment?.role?.name ?? null,
+        payrollRoleStatus: u.payrollAccessRoleAssignment?.role?.status ?? null,
         roleCode: u.roleCode ?? null,
         department: u.employee?.departmentCode ?? u.userDepartment ?? null,
         employeeNumber: u.employee?.employeeNumber ?? null,
@@ -137,6 +154,19 @@ export class PayrollAccessRosterService {
     return {
       users: rows,
       roles: matrixRoles,
+      payrollRoles: payrollRoles.map((role) => ({
+        id: role.id,
+        name: role.name,
+        description: role.description,
+        status: role.status,
+        stateLabel: role.status === "disabled" ? "Disabled" : role.activeVersion ? (role.draftVersion ? "Changes pending" : "Active") : "Draft",
+        revision: role.revision,
+        activeVersion: role.activeVersion,
+        draftVersion: role.draftVersion,
+        permissions: role.draftVersion?.permissions || role.activeVersion?.permissions || {},
+        activePermissions: role.activeVersion?.permissions || {},
+        userCount: role._count.assignments,
+      })),
       permissions: ALL_PAYROLL_PERMISSIONS,
       // The one segregation rule the backend enforces, stated with its real exception.
       segregation: {
@@ -158,6 +188,8 @@ export class PayrollAccessRosterService {
         selfApprovalConflicts: rows.filter((r) => r.selfApproval).length,
         terminatedWithAccess: rows.filter((r) => r.status === "Terminated").length,
         awaitingFirstSignIn: rows.filter((r) => r.status === "Awaiting first sign-in").length,
+        configuredPayrollRoles: payrollRoles.length,
+        payrollRoleAssignments: payrollRoles.reduce((total, role) => total + role._count.assignments, 0),
       },
       generatedAt: new Date().toISOString(),
     }

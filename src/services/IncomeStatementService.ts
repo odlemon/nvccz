@@ -3,6 +3,10 @@ import { PrismaClient, ChartOfAccounts, JournalEntryLine } from "@prisma/client"
 import { prisma } from "../utils/database";
 import { Decimal } from "decimal.js";
 import { baseContext, isBaseReport, toBaseAmounts, journalsToBase, baseCurrencyRow } from "../utils/baseCurrencyAmounts";
+import { configuredChartOfAccountsNumber, COA_KEYS } from "../config/chartOfAccountsMapping";
+
+const INCOME_VAT_INPUT_NO = configuredChartOfAccountsNumber(COA_KEYS.VAT_INPUT, "1101");
+const INCOME_VAT_OUTPUT_NO = configuredChartOfAccountsNumber(COA_KEYS.VAT_OUTPUT, "2100");
 
 export interface IncomeStatementParams {
   startDate: Date;
@@ -535,13 +539,24 @@ export class IncomeStatementService {
       // already reduce it through its net amount.
       const isIncomeType = account.accountType === "Revenue" || account.accountType === "Income";
       const isTaxExpense = account.accountType === "Expense" && /(corporate|income) tax/i.test(account.accountName || "");
-      if (isIncomeType && !(accountNoValue >= 6200 && accountNoValue <= 6999)) {
+      if (accountNoValue >= 6000 && accountNoValue <= 6999) {
+        // Other income and expense items from the Arcus chart of accounts.
+        const line: IncomeStatementLine = {
+          ...baseLine,
+          amount: account.accountType === "Expense" ? baseLine.amount : -baseLine.amount
+        };
+        belowTheLineSection.accounts.push(line);
+        belowTheLineSection.total += line.amount;
+        continue;
+      }
+
+      if (isIncomeType) {
         revenueSection.accounts.push(baseLine);
         revenueSection.total += baseLine.amount;
         continue;
       }
 
-      if (isTaxExpense || (accountNoValue >= 6100 && accountNoValue <= 6199)) {
+      if (isTaxExpense) {
         incomeTaxSection.accounts.push(baseLine);
         incomeTaxSection.total += baseLine.amount;
         continue;
@@ -551,25 +566,6 @@ export class IncomeStatementService {
         // Operating expenses (debits positive)
         operatingExpensesSection.accounts.push(baseLine);
         operatingExpensesSection.total += baseLine.amount;
-        continue;
-      }
-
-      if (accountNoValue >= 6100 && accountNoValue <= 6199) {
-        // Income tax
-        incomeTaxSection.accounts.push(baseLine);
-        incomeTaxSection.total += baseLine.amount;
-        continue;
-      }
-
-      if (accountNoValue >= 6200 && accountNoValue <= 6999) {
-        // Below-the-line items
-        const line: IncomeStatementLine = {
-          ...baseLine,
-          amount:
-            account.accountType === "Expense" ? baseLine.amount * -1 : baseLine.amount
-        };
-        belowTheLineSection.accounts.push(line);
-        belowTheLineSection.total += line.amount;
         continue;
       }
 
@@ -620,7 +616,7 @@ export class IncomeStatementService {
         OR: [
           { accountName: { contains: 'VAT Input' } },
           { accountName: { contains: 'VAT Output' } },
-          { accountNo: { in: ['2100', '2110'] } }, // Common VAT account numbers
+          { accountNo: { in: [INCOME_VAT_INPUT_NO, INCOME_VAT_OUTPUT_NO, '2110'] } }, // Legacy VAT fallback retained
           { 
             accountName: { contains: 'VAT' },
             accountType: { in: ['Current Liability', 'Current Asset'] }
@@ -1515,4 +1511,4 @@ export class IncomeStatementService {
   }
 }
 
-export default IncomeStatementService; 
+export default IncomeStatementService;

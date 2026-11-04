@@ -1,6 +1,7 @@
 // @ts-nocheck
 import { prisma } from "../utils/database";
 import AuditService from "./AuditService";
+import { computeAchievementPercent } from "./performanceGoalRollupUtils";
 
 export const UPDATE_METHODS = ["manual", "workflow", "integrated"];
 export const FREQUENCIES = ["daily", "weekly", "monthly", "quarterly", "annually"];
@@ -92,13 +93,13 @@ export class PerformanceKpiRegistryService {
    */
   static async analytics(period: string | undefined, department: string | undefined, pillar: string | undefined) {
     const now = new Date();
-    const [y, m] = /^d{4}-d{2}$/.test(period || "") ? period!.split("-").map(Number) : [now.getFullYear(), now.getMonth() + 1];
+    const [y, m] = /^\d{4}-\d{2}$/.test(period || "") ? period!.split("-").map(Number) : [now.getFullYear(), now.getMonth() + 1];
     const monthEnd = (yy: number, mm: number) => new Date(Date.UTC(yy, mm, 0, 23, 59, 59, 999));
     const where: any = { kpiId: { not: null }, status: { notIn: ["cancelled"] } };
     if (department) where.departmentName = department;
     if (pillar) where.scorecardPillar = pillar;
     const [goals, kpis] = await Promise.all([
-      prisma.performanceGoal.findMany({ where, select: { id: true, kpiId: true, title: true, departmentName: true, scorecardPillar: true, progressPercentage: true, targetValue: true, monetaryValue: true, percentValue: true, startDate: true, endDate: true, lastCheckDate: true, isReverseKpi: true, status: true } }),
+      prisma.performanceGoal.findMany({ where, select: { id: true, kpiId: true, title: true, departmentName: true, scorecardPillar: true, progressPercentage: true, currentValue: true, targetValue: true, targetOperator: true, monetaryValue: true, percentValue: true, startDate: true, endDate: true, lastCheckDate: true, isReverseKpi: true, status: true } }),
       prisma.kPI.findMany({ select: { id: true, code: true, name: true, scorecardPillar: true, amberThreshold: true, redThreshold: true, isActive: true } })
     ]);
     const events = goals.length ? await prisma.performanceGoalProgressEvent.findMany({ where: { goalId: { in: goals.map((g) => g.id) } }, select: { goalId: true, amount: true, recordedAt: true } }) : [];
@@ -111,9 +112,12 @@ export class PerformanceKpiRegistryService {
     const targetOf = (g) => Number(g.targetValue ?? g.monetaryValue ?? g.percentValue ?? 0) || 0;
     const attainmentAt = (g, at: Date) => {
       const t = targetOf(g);
-      if (!t || g.isReverseKpi) return null;
-      const sum = events.filter((e) => e.goalId === g.id && +new Date(e.recordedAt) <= +at).reduce((a, e) => a + Number(e.amount), 0);
-      return Math.max(0, Math.min(150, (sum / t) * 100));
+      if (!t) return null;
+      const rows = events.filter((e) => e.goalId === g.id && +new Date(e.recordedAt) <= +at);
+      const isCurrentMonth = at.getUTCFullYear() === now.getUTCFullYear() && at.getUTCMonth() === now.getUTCMonth();
+      if (!rows.length && !isCurrentMonth) return null;
+      const sum = rows.length ? rows.reduce((a, e) => a + Number(e.amount), 0) : Number(g.currentValue || 0);
+      return Math.round(computeAchievementPercent({ currentValue: sum, targetValue: t, targetOperator: g.targetOperator, isReverseKpi: g.isReverseKpi }) * 10) / 10;
     };
     const trajectoryAt = (g, at: Date) => {
       const a = +new Date(g.startDate), b = +new Date(g.endDate);
@@ -169,9 +173,19 @@ export class PerformanceKpiRegistryService {
     }
     if (input.sourceSystem !== undefined) d.sourceSystem = txt(input.sourceSystem, 64, "Source");
     if (input.evidenceRule !== undefined) d.evidenceRule = txt(input.evidenceRule, 255, "Evidence rule");
+    if (input.catalogDepartmentName !== undefined) d.catalogDepartmentName = txt(input.catalogDepartmentName, 120, "Department");
+    if (input.performanceMetadata !== undefined) {
+      if (input.performanceMetadata != null && (typeof input.performanceMetadata !== "object" || Array.isArray(input.performanceMetadata))) throw new KpiError("KPI definition metadata must be an object.");
+      const serialized = JSON.stringify(input.performanceMetadata ?? null);
+      if (serialized.length > 24000) throw new KpiError("KPI definition metadata is too large.");
+      d.performanceMetadata = input.performanceMetadata ?? null;
+    }
     if (input.targetValue !== undefined) d.targetValue = dec(input.targetValue, "Target");
     if (input.amberThreshold !== undefined) d.amberThreshold = dec(input.amberThreshold, "Amber threshold");
     if (input.redThreshold !== undefined) d.redThreshold = dec(input.redThreshold, "Red threshold");
+    const amber = d.amberThreshold !== undefined ? d.amberThreshold : undefined;
+    const red = d.redThreshold !== undefined ? d.redThreshold : undefined;
+    if (amber !== undefined && amber !== null && red !== undefined && red !== null && red > amber) throw new KpiError("The critical threshold must not exceed the warning threshold.");
     if (input.ownerId !== undefined) d.ownerId = input.ownerId ? String(input.ownerId) : null;
     if (input.isReverseKpi !== undefined) d.isReverseKpi = !!input.isReverseKpi;
     // where the KPI's progress posts in Accounting: a GL account and its side, or nothing (checked in assertRefs)
@@ -194,6 +208,9 @@ export class PerformanceKpiRegistryService {
   }
 
   private static async assertRefs(d, cur?: any) {
+    const warning = d.amberThreshold !== undefined ? d.amberThreshold : cur?.amberThreshold == null ? null : Number(cur.amberThreshold);
+    const critical = d.redThreshold !== undefined ? d.redThreshold : cur?.redThreshold == null ? null : Number(cur.redThreshold);
+    if (warning != null && critical != null && critical > warning) throw new KpiError("The critical threshold must not exceed the warning threshold.");
     const acctNo = d.accountNumber !== undefined ? d.accountNumber : cur?.accountNumber;
     if (d.accountNumber) {
       const a = await prisma.chartOfAccounts.findFirst({ where: { accountNo: d.accountNumber }, select: { accountNo: true, accountType: true, isActive: true } });
@@ -205,6 +222,12 @@ export class PerformanceKpiRegistryService {
     if (acctNo && !side) throw new KpiError("Choose which side of the general ledger account the progress posts to.");
     if (d.ownerId && !(await prisma.user.findUnique({ where: { id: d.ownerId }, select: { id: true } }))) throw new KpiError("The chosen owner does not exist.");
     if (d.scorecardPillar && !(await prisma.scorecardPillar.findFirst({ where: { canonicalName: d.scorecardPillar } }))) throw new KpiError("The chosen perspective does not exist.");
+    const metadata = d.performanceMetadata !== undefined ? d.performanceMetadata : cur?.performanceMetadata;
+    if (metadata && typeof metadata === "object") {
+      const userIds = [metadata.dataStewardId, metadata.approverId, ...(Array.isArray(metadata.contributorIds) ? metadata.contributorIds : [])].filter((id) => typeof id === "string" && id.trim());
+      for (const userId of userIds) if (!(await prisma.user.findUnique({ where: { id: userId }, select: { id: true } }))) throw new KpiError("A KPI steward, approver, or contributor does not exist.");
+      if (metadata.linkedObjectiveId && !(await prisma.performanceGoal.findUnique({ where: { id: String(metadata.linkedObjectiveId) }, select: { id: true } }))) throw new KpiError("The linked objective does not exist.");
+    }
   }
 
   static async create(input: any, actor: any) {
@@ -239,7 +262,7 @@ export class PerformanceKpiRegistryService {
     if (!Object.keys(d).length) throw new KpiError("Nothing to update.");
     await PerformanceKpiRegistryService.assertRefs(d, cur);
     // an approved definition that changes its measurement (or where it posts in Accounting) goes back through approval
-    const material = ["targetValue", "frequency", "updateMethod", "sourceSystem", "isReverseKpi", "unit", "amberThreshold", "redThreshold", "accountNumber", "journalEntryType"].some((k) => d[k] !== undefined && String(d[k]) !== String(cur[k]));
+    const material = ["targetValue", "frequency", "updateMethod", "sourceSystem", "isReverseKpi", "unit", "amberThreshold", "redThreshold", "accountNumber", "journalEntryType", "performanceMetadata", "catalogDepartmentName"].some((k) => d[k] !== undefined && JSON.stringify(d[k]) !== JSON.stringify(cur[k]));
     if (cur.approvalStatus === "approved" && material) Object.assign(d, { approvalStatus: "draft", isActive: false, approvedById: null, approvedAt: null });
     const row = await prisma.kPI.update({ where: { id }, data: d });
     await AuditService.log({ userId: actor.id, action: "UPDATE", entityType: "PerformanceKpi", entityId: id, oldValues: cur, newValues: row });

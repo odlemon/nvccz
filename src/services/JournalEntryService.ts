@@ -26,6 +26,7 @@ import FiscalCalendarService from "./FiscalCalendarService";
 import { getYmdInTimeZone } from "./fiscalPeriodLockTypes";
 import { userHasEffectivePermission, isModulePrivilegedUser } from "../config/cfoModulePermissions";
 import { vatInputAccount as resolveVatInput, vatOutputAccount as resolveVatOutput } from "../utils/vatAccounts";
+import { configuredChartOfAccountsNumber, reportingBucketAccountNo, resolveChartOfAccountsKey, COA_KEYS } from "../config/chartOfAccountsMapping";
 
 export interface CreateExpenseJournalEntryParams {
   vendorId: string;
@@ -58,7 +59,9 @@ export interface CreateManualJournalEntryParams {
     currencyId?: string;
   }>;
   createdById: string;
-  /** Marks this journal as a Group Consolidation elimination entry (see ConsolidatedReportService.getConsolidationSummary). Manual tagging only — no automated matching engine exists. */
+  /** Group Consolidation import: post source balances into a specific legal entity. */
+  forecastEntityId?: string;
+  /** Marks this journal as a Group Consolidation elimination entry. Set by the governed consolidation workflow only. */
   isEliminationEntry?: boolean;
   /** Optional: for system audit log (user and IP) */
   ipAddress?: string | null;
@@ -234,7 +237,7 @@ export class JournalEntryService {
     });
     const off = await prisma.chartOfAccounts.findFirst({ where: { id: { in: ids }, isActive: false }, select: { accountNo: true, accountName: true } });
     if (off) throw new Error(`${context}: ${off.accountNo} ${off.accountName} is switched off and cannot be posted to.`);
-    const bad = accounts.filter((a) => a.accountNo === "1000");
+    const bad = accounts.filter((a) => a.accountNo === reportingBucketAccountNo());
     if (bad.length > 0) {
       const a = bad[0];
       throw new Error(
@@ -393,6 +396,7 @@ export class JournalEntryService {
         currencyId,
         journalEntryLines,
         createdById,
+        forecastEntityId,
         isEliminationEntry,
         ipAddress,
         userAgent,
@@ -419,6 +423,7 @@ export class JournalEntryService {
           currencyId,
           status: "PENDING",
           createdById,
+          ...(forecastEntityId ? { forecastEntityId } : {}),
           ...(isEliminationEntry ? { isEliminationEntry: true } : {}),
         });
 
@@ -1007,7 +1012,9 @@ export class JournalEntryService {
       "Operations": "5090",                 // Account 5090: Other Operating Expenses
       "Branding and Marketing": "5060",     // Account 5060: Marketing Expense
       "Marketing": "5060",                  // Account 5060: Marketing Expense (alias)
-      "Office Equipment": "1100"            // Account 1100: Office Equipment (Fixed Asset)
+      // Small office equipment recorded as an expense must use an Expense account. Capital assets are
+      // created through Asset Management, whose acquisition flow debits a fixed-asset account.
+      "Office Equipment": "5010"            // Account 5010: Office Supplies Expense
     };
 
     // Get the account number for this category
@@ -1050,7 +1057,14 @@ export class JournalEntryService {
    * Get the VAT Input account
    */
   private static async getVATInputAccount(): Promise<ChartOfAccounts> {
-    const vatInputAccount = await resolveVatInput();
+    let vatInputAccount: ChartOfAccounts | null = null;
+    try {
+      vatInputAccount = await resolveVatInput();
+    } catch (_error) {
+      // Preserve the service-level error contract while allowing the resolver
+      // to use semantic COA mappings and configured IDs/numbers.
+      vatInputAccount = null;
+    }
 
     if (!vatInputAccount) {
       throw new Error("No VAT Input account found in chart of accounts");
@@ -1082,13 +1096,13 @@ export class JournalEntryService {
     // Prefer explicit petty cash / cash-on-hand accounts and NEVER auto-select 1000 (reporting bucket).
     const cashAccount =
       (await prisma.chartOfAccounts.findFirst({
-        where: { accountNo: { in: ["1010", "1030", "CASH-001"] }, isActive: true },
+        where: { accountNo: { in: [configuredChartOfAccountsNumber(COA_KEYS.CASH_AND_CASH_EQUIVALENTS, "1010"), "1030", "CASH-001"] }, isActive: true },
         orderBy: { accountNo: "asc" },
       })) ??
       (await prisma.chartOfAccounts.findFirst({
         where: {
           isActive: true,
-          accountNo: { not: "1000" },
+          accountNo: { not: reportingBucketAccountNo() },
           OR: [{ accountName: { contains: "Petty" } }, { accountName: { contains: "Cash" } }],
         },
         orderBy: { accountNo: "asc" },
@@ -1137,9 +1151,9 @@ export class JournalEntryService {
 
     const fallback = await prisma.chartOfAccounts.findFirst({
       where: {
-        accountNo: { not: "1000" },
+        accountNo: { not: reportingBucketAccountNo() },
         OR: [
-          { accountNo: "1100" },
+          { accountNo: configuredChartOfAccountsNumber(COA_KEYS.CASH_AND_CASH_EQUIVALENTS, "1100") },
           { accountName: { contains: "Bank" } },
           { accountName: { contains: "Cash" } }
         ],
@@ -2453,12 +2467,7 @@ export class JournalEntryService {
    */
   private static async getAccountsReceivableAccount(): Promise<ChartOfAccounts> {
     try {
-      const by1200 = await prisma.chartOfAccounts.findFirst({
-        where: { accountNo: "1200", isActive: true },
-      });
-      if (by1200) {
-        return by1200;
-      }
+      try { return await resolveChartOfAccountsKey(prisma, COA_KEYS.ACCOUNTS_RECEIVABLE) as ChartOfAccounts; } catch (_) { /* use legacy semantic fallbacks below */ }
 
       const debtorsControl = await prisma.chartOfAccounts.findFirst({
         where: {
@@ -2648,4 +2657,4 @@ export class JournalEntryService {
 
 }
 
-export default JournalEntryService; 
+export default JournalEntryService;

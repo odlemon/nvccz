@@ -130,21 +130,16 @@ export async function resolveUsdZwgWithSource(client: PrismaClient): Promise<Usd
   try {
     const full = await fetchZimrateRates();
     const row = pickUsdZwg(full);
-    if (row && typeof row.avg === 'number' && !Number.isNaN(row.avg)) {
+    if (row && typeof row.ask === 'number' && Number.isFinite(row.ask) && row.ask > 0) {
       return { source: 'zimrate', row, meta: full.meta };
     }
-    console.warn('[UsdZwgRateResolver] Zimrate response missing USD/ZWG; trying stored rate');
+    console.warn('[UsdZwgRateResolver] Zimrate response missing an ask quote for USD/ZWG');
   } catch (e) {
-    console.warn('[UsdZwgRateResolver] Zimrate unavailable:', e);
+    console.warn('[UsdZwgRateResolver] Zimrate unavailable for ask quote:', e);
   }
-
-  const stored = await getLastStoredUsdZwgFromDb(client);
-  if (stored) {
-    console.warn(
-      `[UsdZwgRateResolver] using last transaction snapshot rate ${stored.rate} from ${stored.usedAt.toISOString()}`
-    );
-    return { source: 'stored', rate: stored.rate, usedAt: stored.usedAt };
-  }
+  // Existing scalar snapshots have no rate-basis metadata. Reusing one here could silently
+  // apply the historic mid/average quote after the client asked for ask. Fail closed until
+  // an ask quote is available instead of mispricing newly captured transactions.
   return null;
 }
 
@@ -163,14 +158,10 @@ export async function resolveUsdZwgAvgForSnapshot(client: PrismaClient): Promise
   if (_cachedAvg && Date.now() < _cachedAvg.expiresAt) {
     return _cachedAvg.value;
   }
-  const fromDb = await getLastStoredUsdZwgFromDb(client);
-  if (fromDb && Number.isFinite(fromDb.rate) && fromDb.rate > 0) {
-    _cachedAvg = { value: fromDb.rate, expiresAt: Date.now() + RATE_CACHE_TTL_MS };
-    return fromDb.rate;
-  }
   const r = await resolveUsdZwgWithSource(client);
   if (!r) return null;
-  const value = r.source === 'zimrate' ? r.row.avg : r.rate;
+  const value = r.source === 'zimrate' ? Number(r.row.ask) : r.rate;
+  if (!Number.isFinite(value) || value <= 0) return null;
   _cachedAvg = { value, expiresAt: Date.now() + RATE_CACHE_TTL_MS };
   return value;
 }
@@ -186,7 +177,7 @@ export async function resolveUsdZwgAvgForConsolidatedReport(client: PrismaClient
   }
   const r = await resolveUsdZwgWithSource(client);
   if (!r) return null;
-  const value = r.source === 'zimrate' ? r.row.avg : r.rate;
+  const value = r.source === 'zimrate' ? Number(r.row.ask) : r.rate;
   if (!Number.isFinite(value) || value <= 0) return null;
   _cachedConsolidatedUsdZwg = { value, expiresAt: Date.now() + RATE_CACHE_TTL_MS };
   return value;

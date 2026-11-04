@@ -825,19 +825,30 @@ export class FpaGridService {
     if (!cell) throw new FpaError(404, "NOT_FOUND", "Cell not found");
     let allowLockedPublished = false;
     if (input.cycleId) {
+      // A budget cycle can legitimately accept owner input while its source
+      // model version remains LOCKED. Resolve both cycle families before
+      // applying the cycle status guard; approved/closed cycles stay blocked.
+      const cycleId = String(input.cycleId);
       const mpc = await prisma.modelPlanningCycle.findUnique({
-        where: { id: String(input.cycleId) },
+        where: { id: cycleId },
         select: { status: true },
       });
-      if (mpc) {
-        const mpcStatus = String(mpc.status).toUpperCase();
-        if (["LOCKED", "APPROVED", "CLOSED"].includes(mpcStatus)) {
+      const budgetCycle = mpc
+        ? null
+        : await prisma.planningBudgetCycle.findUnique({
+            where: { id: cycleId },
+            select: { status: true },
+          });
+      const cycleStatus = mpc?.status ?? budgetCycle?.status;
+      if (cycleStatus) {
+        const normalizedCycleStatus = String(cycleStatus).toUpperCase();
+        if (["LOCKED", "APPROVED", "CLOSED"].includes(normalizedCycleStatus)) {
           await FpaAuditService.log("CELL_EDIT_BLOCKED_LOCKED", userId, {
             modelId: cell.modelId,
             versionId: cell.versionId,
             cellId: cell.id,
             entityType: "CELL",
-            reason: `Model planning cycle ${mpcStatus}`,
+            reason: `Planning cycle ${normalizedCycleStatus}`,
             ip,
           });
           throw new FpaError(
@@ -846,7 +857,7 @@ export class FpaGridService {
             "Planning cycle is locked or approved; cell edits are blocked."
           );
         }
-        if (["DRAFT", "OPEN", "IN_REVIEW", "RETURNED_FOR_CORRECTION"].includes(mpcStatus)) {
+        if (["DRAFT", "OPEN", "OPEN_FOR_INPUT", "IN_REVIEW", "RETURNED_FOR_CORRECTION", "PENDING_VALIDATION"].includes(normalizedCycleStatus)) {
           allowLockedPublished = true;
         }
       }

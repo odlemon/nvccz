@@ -3,6 +3,7 @@ import { Router } from "express";
 import { BalanceSheetController } from "../controllers/BalanceSheetController";
 import { authenticate } from "../middleware/authenticate";
 import { authorize } from "../middleware/permissionAuth";
+import { ConsolidationWorkflowController } from "../controllers/ConsolidationWorkflowController";
 
 // Who may use these routes is decided by the Accounting access guard in front of every accounting router
 // (src/middleware/accountingAccessGuard.ts); the role-name lists that stood here refused the Finance Manager and auditors.
@@ -67,5 +68,12 @@ const router = Router();
  *         description: Internal server error
  */
 router.get("/summary", authenticate, BalanceSheetController.getConsolidationSummary);
+router.get("/intercompany-matches", authenticate, ConsolidationWorkflowController.matches);
+router.patch("/intercompany-matches/:id", authenticate, ConsolidationWorkflowController.updateMatch);
+router.post("/entities", authenticate, ConsolidationWorkflowController.createPortfolioEntity);
+router.post("/trial-balance/import", authenticate, ConsolidationWorkflowController.importTrialBalance);
+router.get("/eliminations", authenticate, ConsolidationWorkflowController.eliminations);
+router.post("/eliminations", authenticate, ConsolidationWorkflowController.submitElimination);
+router.patch("/eliminations/:id/review", authenticate, ConsolidationWorkflowController.reviewElimination);
 
 export default router;

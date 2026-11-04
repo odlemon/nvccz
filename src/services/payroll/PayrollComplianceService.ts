@@ -66,7 +66,27 @@ export class PayrollComplianceService {
     scopeType: string;
     scopeValue?: string;
   }) {
-    return prisma.trainingAssignment.create({ data });
+    const scopeType = String(data.scopeType || "").toUpperCase();
+    const scopeValue = String(data.scopeValue || "").trim();
+    if (!["ALL", "DEPARTMENT", "ROLE", "EMPLOYEE"].includes(scopeType)) {
+      throw new Error("Choose all employees, a department, a role, or an employee.");
+    }
+    if (scopeType === "ALL") {
+      return prisma.trainingAssignment.create({ data: { courseId: data.courseId, scopeType, scopeValue: null } });
+    }
+    if (!scopeValue) throw new Error("Choose a value for the selected training population.");
+
+    if (scopeType === "DEPARTMENT") {
+      const department = await prisma.department.findFirst({ where: { name: scopeValue, isActive: true }, select: { id: true } });
+      if (!department) throw new Error("Choose an active department from the list.");
+    } else if (scopeType === "ROLE") {
+      const role = await prisma.role.findFirst({ where: { OR: [{ code: scopeValue }, { name: scopeValue }] }, select: { id: true } });
+      if (!role) throw new Error("Choose a role from the list.");
+    } else {
+      const employee = await prisma.employee.findFirst({ where: { id: scopeValue, isActive: true, terminated: false }, select: { id: true } });
+      if (!employee) throw new Error("Choose an active employee from the list.");
+    }
+    return prisma.trainingAssignment.create({ data: { courseId: data.courseId, scopeType, scopeValue } });
   }
 
   static async listAssignments(filters?: { courseId?: string; scopeType?: string }) {
@@ -85,6 +105,50 @@ export class PayrollComplianceService {
       where: { id },
       data: { isActive: false },
     });
+  }
+
+  static async listAssignmentAudienceOptions() {
+    const [departments, roles, employees] = await Promise.all([
+      prisma.department.findMany({
+        where: { isActive: true },
+        select: { id: true, name: true },
+        orderBy: { name: "asc" },
+      }),
+      prisma.role.findMany({
+        select: { id: true, name: true, code: true, department: true },
+        orderBy: { name: "asc" },
+      }),
+      prisma.employee.findMany({
+        where: { isActive: true, terminated: false },
+        select: {
+          id: true,
+          employeeNumber: true,
+          user: {
+            select: {
+              firstName: true,
+              lastName: true,
+              email: true,
+              department: { select: { name: true } },
+              role: { select: { name: true, code: true } },
+            },
+          },
+        },
+        orderBy: { employeeNumber: "asc" },
+      }),
+    ]);
+    return {
+      departments,
+      roles: roles.map((role) => ({ ...role, value: role.code || role.name })),
+      employees: employees.map((employee) => ({
+        id: employee.id,
+        employeeNumber: employee.employeeNumber,
+        firstName: employee.user.firstName,
+        lastName: employee.user.lastName,
+        email: employee.user.email,
+        department: employee.user.department?.name || null,
+        role: employee.user.role?.name || null,
+      })),
+    };
   }
 
   // --- Certifications ---
@@ -108,6 +172,8 @@ export class PayrollComplianceService {
       if (upload.success && upload.files?.[0]) {
         storagePath = upload.files[0].filename || null;
         fileUrl = upload.files[0].url || null;
+      } else {
+        throw new Error('Certificate evidence could not be uploaded. The certification was not saved.');
       }
     }
 
@@ -125,6 +191,8 @@ export class PayrollComplianceService {
 
     if (status === "VALID" || status === "EXPIRING") {
       await CompliancePermissionService.restoreForCertification(cert.id);
+    } else {
+      await CompliancePermissionService.revokeForCertification(cert.id);
     }
 
     return cert;
@@ -171,6 +239,8 @@ export class PayrollComplianceService {
       if (upload.success && upload.files?.[0]) {
         storagePath = upload.files[0].filename;
         fileUrl = upload.files[0].url;
+      } else {
+        throw new Error('Certificate evidence could not be uploaded. The certification was not renewed.');
       }
     }
 
@@ -189,7 +259,8 @@ export class PayrollComplianceService {
       include: { course: true },
     });
 
-    await CompliancePermissionService.restoreForCertification(cert.id);
+    if (status === "VALID" || status === "EXPIRING") await CompliancePermissionService.restoreForCertification(cert.id);
+    else await CompliancePermissionService.revokeForCertification(cert.id);
     return cert;
   }
 

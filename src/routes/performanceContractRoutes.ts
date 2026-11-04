@@ -36,6 +36,8 @@ const crun = (fn) => async (req: any, res: any) => {
 router.get("/registry", authenticate, guard, crun(async (req) => PerformanceContractLifecycleService.registry(await perfActor(req.user))));
 router.get("/:id/detail", authenticate, guard, contractRule("view"), crun((req) => PerformanceContractLifecycleService.detail(req.params.id)));
 router.put("/:id/amend", authenticate, guard, contractRule("write"), crun((req) => PerformanceContractLifecycleService.amend(req.params.id, req.body || {}, req.user)));
+router.put("/:id/objectives", authenticate, guard, contractRule("write"), crun((req) => PerformanceContractLifecycleService.saveObjectives(req.params.id, req.body || {}, req.user)));
+router.post("/:id/request-signatures", authenticate, guard, contractRule("write"), crun((req) => PerformanceContractLifecycleService.requestSignatures(req.params.id, req.user)));
 router.post("/:id/sign", authenticate, readGuard, contractRule("view"), crun((req) => PerformanceContractLifecycleService.sign(req.params.id, req.body?.note, req.user)));
 router.post("/:id/close", authenticate, guard, contractRule("write"), crun((req) => PerformanceContractLifecycleService.close(req.params.id, req.body?.note, req.user)));
 router.post("/:id/reopen", authenticate, guard, contractRule("write"), crun((req) => PerformanceContractLifecycleService.reopen(req.params.id, req.body?.note, req.user)));

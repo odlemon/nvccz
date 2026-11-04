@@ -55,7 +55,8 @@ export default class FiscalCalendarController {
     try {
       const take = Math.min(Number(req.query.take) || 100, 500);
       const skip = Number(req.query.skip) || 0;
-      const rows = await PeriodLockService.listAuditLogs({ take, skip });
+      const fiscalPeriodId = typeof req.query.fiscalPeriodId === 'string' ? req.query.fiscalPeriodId.trim() : '';
+      const rows = await PeriodLockService.listAuditLogs({ take, skip, ...(fiscalPeriodId ? { fiscalPeriodId } : {}) });
       res.json({ success: true, data: rows });
     } catch (e: any) {
       res.status(500).json({ success: false, message: e?.message ?? "Failed to load audit" });

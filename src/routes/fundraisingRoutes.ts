@@ -6,7 +6,7 @@
 import { Router, Response, NextFunction } from "express";
 import multer from "multer";
 import { authenticate } from "../middleware/authenticate";
-import { requireInternalStaffUser } from "../middleware/permissionAuth";
+import { requireInternalStaffUser, requirePortfolioPermission } from "../middleware/permissionAuth";
 import {
   FundraisingRequest,
   requireFundraisingView,
@@ -20,6 +20,7 @@ import { FundraisingController } from "../controllers/FundraisingController";
 import { FundraisingIrController } from "../controllers/FundraisingIrController";
 import { FundraisingSrdController } from "../controllers/FundraisingSrdController";
 import { prisma } from "../utils/database";
+import AuditService from "../services/AuditService";
 
 const router = Router();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 * 1024 * 1024 } });
@@ -33,6 +34,7 @@ router.use(authenticate);
 // External portal accounts are refused the whole module rather than route by
 // route, so a new unguarded route cannot reopen the hole.
 router.use(requireInternalStaffUser());
+router.use(requirePortfolioPermission("deals", "view"));
 
 async function requireIrOpportunityView(req: FundraisingRequest, res: Response, next: NextFunction) {
   try {
@@ -342,6 +344,52 @@ router.get("/kyc-cases", FundraisingSrdController.listKycCases);
 router.post("/kyc-cases", requireFundraisingEdit, FundraisingSrdController.createKycCase);
 router.get("/kyc-cases/:caseId", FundraisingSrdController.getKycCase);
 router.patch("/kyc-cases/:caseId", requireFundraisingEdit, FundraisingSrdController.patchKycCase);
+router.get("/kyc-cases/:caseId/liveness", async (req: any, res: any, next: any) => {
+  try {
+    const sessions = await prisma.fundraisingKycLivenessSession.findMany({
+      where: { caseId: String(req.params.caseId) },
+      orderBy: { createdAt: "desc" },
+      select: { id: true, status: true, evidenceRef: true, resultMetadata: true, expiresAt: true, createdAt: true, updatedAt: true },
+    });
+    return res.json({ success: true, data: sessions });
+  } catch (error) { return next(error); }
+});
+router.patch(
+  "/kyc-cases/:caseId/liveness/:sessionId/decision",
+  requireFundraisingEdit,
+  async (req: any, res: any, next: any) => {
+    try {
+      const decision = String(req.body?.decision || "").trim().toUpperCase();
+      if (!["ACCEPTED", "REJECTED"].includes(decision)) {
+        return res.status(400).json({ success: false, message: "decision must be ACCEPTED or REJECTED" });
+      }
+      const session = await prisma.fundraisingKycLivenessSession.findFirst({
+        where: { id: String(req.params.sessionId), caseId: String(req.params.caseId) },
+        select: { id: true, status: true, resultMetadata: true },
+      });
+      if (!session) return res.status(404).json({ success: false, message: "Liveness session not found" });
+      if (session.status !== "ASSISTED_REVIEW") {
+        return res.status(409).json({ success: false, message: "Only assisted-review sessions can receive a staff decision" });
+      }
+      const note = String(req.body?.note || "").trim().slice(0, 1000);
+      const metadata = { ...(session.resultMetadata as any || {}), mode: "LOCAL_ASSISTED", automatedVerification: false, staffDecision: decision, staffNote: note || undefined };
+      const updated = await prisma.fundraisingKycLivenessSession.update({
+        where: { id: session.id },
+        data: { status: decision, resultMetadata: metadata },
+        select: { id: true, status: true, resultMetadata: true, updatedAt: true },
+      });
+      await AuditService.log({
+        userId: req.user?.id,
+        action: "KYC_LIVENESS_DECISION",
+        entityType: "FundraisingKycLivenessSession",
+        entityId: updated.id,
+        oldValues: { status: session.status },
+        newValues: { status: updated.status, note: note || undefined, automatedVerification: false },
+      });
+      return res.json({ success: true, data: updated });
+    } catch (error) { return next(error); }
+  },
+);
 
 // ── Data rooms ──────────────────────────────────────────────────
 router.get(

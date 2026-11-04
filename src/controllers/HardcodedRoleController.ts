@@ -1,13 +1,20 @@
 // @ts-nocheck
 import { Request, Response, NextFunction } from "express";
-import {
-  getAllRoles,
-  getRolesByDepartment,
-  getRoleByCode,
-  getAllDepartmentsWithRoles,
-  getDepartmentWithRoles,
-  DEPARTMENTS
-} from "../config/hardcodedRoles";
+import { prisma } from "../utils/database";
+import { DEPARTMENTS, getRoleByCode } from "../config/hardcodedRoles";
+
+const roleDto = (role: any) => {
+  const legacy = role.code ? getRoleByCode(role.code) : undefined;
+  return {
+    id: role.id,
+    code: role.code || legacy?.code || String(role.name).toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_|_$/g, ""),
+    name: role.name,
+    level: Number(role.level ?? legacy?.level ?? 1),
+    department: role.department || legacy?.department || "General",
+    description: role.description || legacy?.description || "",
+    userCount: role._count?.users ?? 0,
+  };
+};
 
 export class HardcodedRoleController {
   /**
@@ -15,7 +22,8 @@ export class HardcodedRoleController {
    */
   async getAllRoles(req: Request, res: Response, next: NextFunction) {
     try {
-      const roles = getAllRoles();
+      const rows = await prisma.role.findMany({ include: { _count: { select: { users: true } } }, orderBy: [{ department: "asc" }, { level: "desc" }, { name: "asc" }] });
+      const roles = rows.map(roleDto);
 
       res.status(200).json({
         success: true,
@@ -35,15 +43,9 @@ export class HardcodedRoleController {
     try {
       const { department } = req.params;
 
-      if (!DEPARTMENTS.includes(department as any)) {
-        res.status(404).json({
-          success: false,
-          message: `Department '${department}' not found. Valid departments: ${DEPARTMENTS.join(', ')}`
-        });
-        return;
-      }
-
-      const roles = getRolesByDepartment(department);
+      const rows = await prisma.role.findMany({ where: { department: { equals: department } }, include: { _count: { select: { users: true } } }, orderBy: [{ level: "desc" }, { name: "asc" }] });
+      if (!rows.length && !DEPARTMENTS.includes(department as any)) return res.status(404).json({ success: false, message: `Department '${department}' not found.` });
+      const roles = rows.map(roleDto);
 
       res.status(200).json({
         success: true,
@@ -66,7 +68,8 @@ export class HardcodedRoleController {
     try {
       const { code } = req.params;
 
-      const role = getRoleByCode(code);
+      const row = await prisma.role.findFirst({ where: { code } , include: { _count: { select: { users: true } } } });
+      const role = row ? roleDto(row) : undefined;
 
       if (!role) {
         res.status(404).json({
@@ -91,7 +94,14 @@ export class HardcodedRoleController {
    */
   async getAllDepartmentsWithRoles(req: Request, res: Response, next: NextFunction) {
     try {
-      const departmentsWithRoles = getAllDepartmentsWithRoles();
+      const rows = await prisma.role.findMany({ include: { _count: { select: { users: true } } }, orderBy: [{ department: "asc" }, { level: "desc" }, { name: "asc" }] });
+      const grouped = new Map<string, any[]>();
+      for (const row of rows) {
+        const dto = roleDto(row);
+        const key = dto.department || "General";
+        grouped.set(key, [...(grouped.get(key) || []), dto]);
+      }
+      const departmentsWithRoles = [...grouped.entries()].map(([department, roles]) => ({ department, departmentCode: department.toUpperCase().replace(/\\s+/g, "_"), description: `${department} Department`, roles }));
 
       res.status(200).json({
         success: true,
@@ -111,7 +121,8 @@ export class HardcodedRoleController {
     try {
       const { department } = req.params;
 
-      const departmentWithRoles = getDepartmentWithRoles(department);
+      const rows = await prisma.role.findMany({ where: { department: { equals: department } }, include: { _count: { select: { users: true } } }, orderBy: [{ level: "desc" }, { name: "asc" }] });
+      const departmentWithRoles = rows.length ? { department, departmentCode: department.toUpperCase().replace(/\\s+/g, "_"), description: `${department} Department`, roles: rows.map(roleDto) } : null;
 
       if (!departmentWithRoles) {
         res.status(404).json({
@@ -136,11 +147,9 @@ export class HardcodedRoleController {
    */
   async getAllDepartments(req: Request, res: Response, next: NextFunction) {
     try {
-      const departments = DEPARTMENTS.map(dept => ({
-        name: dept,
-        code: dept.toUpperCase().replace(/\s+/g, '_'),
-        description: `${dept} Department`
-      }));
+      const rows = await prisma.role.findMany({ where: { department: { not: null } }, select: { department: true }, distinct: ["department"], orderBy: { department: "asc" } });
+      const values = [...new Set([...DEPARTMENTS, ...rows.map((row: any) => row.department).filter(Boolean)])];
+      const departments = values.map(dept => ({ name: dept, code: dept.toUpperCase().replace(/\s+/g, '_'), description: `${dept} Department` }));
 
       res.status(200).json({
         success: true,

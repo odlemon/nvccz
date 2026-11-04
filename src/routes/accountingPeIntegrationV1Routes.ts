@@ -2,7 +2,8 @@
 import { Router } from "express";
 import { AccountingPeIntegrationController } from "../controllers/AccountingPeIntegrationController";
 import { authenticate } from "../middleware/authenticate";
-import { authorize } from "../middleware/permissionAuth";
+import { requirePermission } from "../middleware/permissionAuth";
+import { ACC } from "../config/accountingAccess";
 
 const router = Router();
 
@@ -49,7 +50,7 @@ const router = Router();
 router.get(
   "/pe/portfolio-irr",
   authenticate,
-  authorize(["admin", "ceo", "fund_manager", "investments_manager", "finance_manager", "cfo"]),
+  requirePermission(ACC.REPORTS),
   AccountingPeIntegrationController.getPortfolioIrr
 );
 
@@ -59,7 +60,7 @@ router.get(
 router.get(
   "/kpis/portfolio-irr",
   authenticate,
-  authorize(["admin", "ceo", "fund_manager", "investments_manager", "finance_manager", "cfo"]),
+  requirePermission(ACC.REPORTS),
   AccountingPeIntegrationController.getPortfolioIrr
 );
 
@@ -78,7 +79,7 @@ router.get(
 router.get(
   "/pe/portfolio-total-revenue",
   authenticate,
-  authorize(["admin", "ceo", "fund_manager", "investments_manager", "finance_manager", "cfo"]),
+  requirePermission(ACC.REPORTS),
   AccountingPeIntegrationController.getPortfolioTotalRevenue
 );
 

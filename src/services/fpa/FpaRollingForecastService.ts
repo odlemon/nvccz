@@ -128,10 +128,20 @@ export class FpaRollingForecastService {
     }
     if (!forecastStart) forecastStart = addMonths(actualsCutoff, 1);
 
-    const lineItems = await prisma.planningLineItem.findMany({
-      where: { modelId, code: { in: ["REVENUE", "EBITDA", "CLOSING_CASH", "OPEX", "EXPENSE"] } },
-    });
-    const byCode = Object.fromEntries(lineItems.map((l) => [l.id, l.code]));
+    // Rolling forecast must use the model's actual line-item population. Synthetic/local
+    // UAT models commonly use descriptive codes (for example SYNTHETIC_REVENUE_20261017)
+    // rather than the five canonical codes below. Filtering in the query by exact code
+    // silently produced an empty trend even though the linked worksheet had periods/cells.
+    const lineItems = await prisma.planningLineItem.findMany({ where: { modelId } });
+    const classifyLineItem = (code: unknown, name: unknown) => {
+      const value = `${code || ""} ${name || ""}`.toUpperCase();
+      if (value.includes("CLOSING_CASH") || value.includes("CLOSING CASH")) return "CLOSING_CASH";
+      if (value.includes("EBITDA")) return "EBITDA";
+      if (value.includes("REVENUE")) return "REVENUE";
+      if (value.includes("OPEX") || value.includes("OPERATING EXPENSE") || value.includes("EXPENSE")) return "OPEX";
+      return null;
+    };
+    const byCode = Object.fromEntries(lineItems.map((l) => [l.id, classifyLineItem(l.code, l.name)]));
     const cellWhere: any = { modelId, lineItemId: { in: lineItems.map((l) => l.id) } };
     if (versionId) cellWhere.versionId = versionId;
     if (scenarioId) cellWhere.scenarioId = scenarioId;

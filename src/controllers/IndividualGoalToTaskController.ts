@@ -27,7 +27,7 @@ export class IndividualGoalToTaskController {
       console.error("Error converting individual goal to tasks:", error);
       res.status(500).json({ 
         success: false, 
-        message: "Failed to convert individual goal to tasks" 
+        message: "Failed to convert individual goal to tasks"
       });
     }
   }

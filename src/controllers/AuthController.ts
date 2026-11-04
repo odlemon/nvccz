@@ -21,6 +21,24 @@ import {
 } from "../utils/portalAuth";
 const JWT_SECRET = process.env.JWT_SECRET || "your_jwt_secret";
 
+// MySQL may close an idle pooled connection between the API health check and
+// the first query in a login request. Login lookup is read-only, so retry that
+// lookup once for Prisma's transient connection-closed errors.
+async function retryLoginLookup<T>(lookup: () => Promise<T>): Promise<T> {
+  try {
+    return await lookup();
+  } catch (error: any) {
+    const message = String(error?.message || "");
+    const isTransientConnectionClose =
+      error?.code === "P1017" ||
+      error?.code === "P1001" ||
+      /server has closed the connection|can't reach database server/i.test(message);
+    if (!isTransientConnectionClose) throw error;
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    return lookup();
+  }
+}
+
 function signUserJwt(
   user: any,
   roleDisplay: string | null,
@@ -61,7 +79,7 @@ export class AuthController {
       let normalizedEmail = email.trim().toLowerCase();
       
       // Work email, or the Network/SSO username from the User Master when no "@" is given.
-      const user = await prisma.user.findFirst({
+      const user = await retryLoginLookup(() => prisma.user.findFirst({
         where: normalizedEmail.includes("@") ? { email: normalizedEmail } : { ssoUsername: email.trim() },
         select: {
           id: true,
@@ -83,7 +101,7 @@ export class AuthController {
             }
           }
         }
-      });
+      }));
 
       if (!user) {
         return res.status(401).json({

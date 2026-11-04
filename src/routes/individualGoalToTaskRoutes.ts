@@ -51,7 +51,7 @@ const deptRule = scoped(async (req, a) => (departmentInScope(a, req.params.depar
  *       500:
  *         description: Internal server error
  */
-router.post("/individual-goals/:individualGoalId/convert-to-tasks", goalRule("individualGoalId", "write"), IndividualGoalToTaskController.convertIndividualGoalToTasks);
+router.post("/:individualGoalId/convert-to-tasks", goalRule("individualGoalId", "write"), IndividualGoalToTaskController.convertIndividualGoalToTasks);
 
 /**
  * @swagger

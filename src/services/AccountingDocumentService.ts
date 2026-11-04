@@ -6,8 +6,9 @@ import { prisma } from '../utils/database';
  * fund or any other parent record. Mirrors FundService's listFundDocuments/createFundDocument.
  */
 export class AccountingDocumentService {
-  static async listAccountingDocuments() {
+  static async listAccountingDocuments(expenseId?: string) {
     return prisma.accountingDocument.findMany({
+      where: expenseId ? { expenseId } : undefined,
       orderBy: { createdAt: 'desc' },
       include: { uploadedBy: { select: { id: true, firstName: true, lastName: true } } },
     });
@@ -24,6 +25,7 @@ export class AccountingDocumentService {
     mimeType?: string;
     fileSizeBytes?: number;
     uploadedById?: string;
+    expenseId?: string;
   }) {
     return prisma.accountingDocument.create({
       data: {
@@ -34,6 +36,7 @@ export class AccountingDocumentService {
         mimeType: params.mimeType,
         fileSizeBytes: params.fileSizeBytes,
         uploadedById: params.uploadedById,
+        expenseId: params.expenseId,
       },
     });
   }

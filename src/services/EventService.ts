@@ -31,6 +31,7 @@ export interface EventCreationData {
 export interface GuestData {
   email: string;
   name: string;
+  salutation?: string;
   phone?: string;
   company?: string;
   title?: string;
@@ -52,6 +53,7 @@ export interface BudgetItemData {
   notes?: string;
 }
 
+// Invitation delivery/open tracking is persisted on EventGuest.
 export class EventService {
   /**
    * Create a new event with enhanced features
@@ -226,6 +228,8 @@ export class EventService {
    */
   static async addGuests(eventId: string, guests: GuestData[]): Promise<any> {
     try {
+      const invalidSalutation = guests.find((guest) => !["mr", "mrs"].includes(String(guest.salutation || "").trim().toLowerCase()));
+      if (invalidSalutation) throw new Error(`Choose Mr or Mrs for ${invalidSalutation.name || invalidSalutation.email}`);
       const event = await prisma.event.findUnique({
         where: { id: eventId },
       });
@@ -258,8 +262,7 @@ export class EventService {
         console.log(`[EventGuests] Skipping existing guests: ${skippedExisting}`);
       }
 
-      const guestRecords: any[] = [];
-      for (const guest of toCreate) {
+      const createdResults = await Promise.all(toCreate.map(async (guest) => {
         const invitationToken = crypto.randomBytes(32).toString('hex');
         try {
           const created = await prisma.eventGuest.create({
@@ -267,6 +270,7 @@ export class EventService {
               eventId,
               email: guest.email,
               name: guest.name,
+              salutation: guest.salutation,
               phone: guest.phone,
               company: guest.company,
               title: guest.title,
@@ -277,32 +281,27 @@ export class EventService {
               emergencyPhone: guest.emergencyPhone,
             },
           });
-          guestRecords.push(created);
+          return created;
         } catch (e: any) {
           // Defensive: still skip duplicates if a race happens.
           if (e?.code === "P2002") {
             console.log(`[EventGuests] Duplicate skipped at create: ${guest.email}`);
-            continue;
+            return null;
           }
           throw e;
         }
-      }
+      }));
+      const guestRecords = createdResults.filter((guest): guest is NonNullable<typeof guest> => guest !== null);
+      const delivery = guestRecords.map((guest) => ({ guestId: guest.id, email: guest.email, status: "QUEUED" as const }));
 
-      // Send invitation emails
-      for (const guest of guestRecords) {
-        try {
-          await EmailNotificationService.sendEventInvitationEmail({
-            guestName: guest.name,
-            guestEmail: guest.email,
-            eventTitle: event.title,
-            eventDate: event.startDate,
-            eventLocation: event.location,
-            invitationToken: guest.invitationToken,
-            rsvpDeadline: event.rsvpDeadline,
+      // Persist the guests first; SMTP can take tens of seconds. Run announcements
+      // after the API response so the organizer can continue working immediately.
+      if (guestRecords.length) {
+        setImmediate(() => {
+          void this.sendAnnouncementEmails(guestRecords, event).catch((error) => {
+            console.error(`[EventGuests] Background announcement batch failed for event ${eventId}:`, error);
           });
-        } catch (emailError) {
-          console.error(`Failed to send invitation to ${guest.email}:`, emailError);
-        }
+        });
       }
 
       // Sync attendees to Google Calendar (if event is already linked)
@@ -328,11 +327,139 @@ export class EventService {
       }
 
       // Return created records (callers can compute effective/skipped from request vs result if needed)
-      return guestRecords;
+      return { guests: guestRecords, skippedExisting, delivery };
     } catch (error) {
       console.error('Error adding guests:', error);
       throw error;
     }
+  }
+
+  /** Send invitations for guests already on an event, or all guests when no ids are supplied. */
+  static async resendInvitations(eventId: string, guestIds?: string[], emails?: string[]): Promise<any> {
+    const event = await prisma.event.findUnique({ where: { id: eventId } });
+    if (!event) throw new Error("Event not found");
+
+    const normalizedEmails = (emails || []).map((e) => String(e || "").trim().toLowerCase()).filter(Boolean);
+    const guests = await prisma.eventGuest.findMany({
+      where: {
+        eventId,
+        ...(guestIds?.length ? { id: { in: guestIds } } : {}),
+        ...(normalizedEmails.length ? { email: { in: normalizedEmails } } : {}),
+      },
+      orderBy: { createdAt: "asc" },
+    });
+    if (!guests.length) throw new Error("No matching guests found");
+
+    return { guests, delivery: await this.sendInvitationEmails(event, guests) };
+  }
+
+  /** Send official RSVP invitations to guests who have not received one successfully. */
+  static async sendOfficialInvitations(eventId: string): Promise<any> {
+    const event = await prisma.event.findUnique({ where: { id: eventId } });
+    if (!event) throw new Error("Event not found");
+
+    const guests = await prisma.eventGuest.findMany({
+      where: { eventId, invitationSentAt: null, deliveryStatus: { not: "SENDING" } },
+      orderBy: { createdAt: "asc" },
+    });
+
+    return { guests, delivery: await this.sendInvitationEmails(event, guests, true) };
+  }
+
+  /** Retry failed or pending Save the Date announcements for selected guests. */
+  static async resendAnnouncements(eventId: string, guestIds?: string[]): Promise<any> {
+    const guests = await prisma.eventGuest.findMany({
+      where: {
+        eventId,
+        announcementSentAt: null,
+        announcementDeliveryStatus: { in: ["PENDING", "FAILED"] },
+        ...(guestIds?.length ? { id: { in: guestIds } } : {}),
+      },
+      orderBy: { createdAt: "asc" },
+    });
+    if (!guests.length) throw new Error("No pending announcements found");
+    return { guests, delivery: await this.sendAnnouncementEmails(guests) };
+  }
+
+  private static async sendAnnouncementEmails(guests: any[], eventContext?: any) {
+    const results: Array<{ guestId: string; email: string; status: "SENT" | "FAILED"; error?: string }> = [];
+    await Promise.all(guests.map(async (guest) => {
+      const claim = await prisma.eventGuest.updateMany({
+        where: { id: guest.id, announcementSentAt: null, announcementDeliveryStatus: { not: "SENDING" } },
+        data: { announcementDeliveryStatus: "SENDING", announcementDeliveryError: null },
+      });
+      if (!claim.count) return;
+
+      try {
+        const event = eventContext || guest.event || await prisma.event.findUnique({ where: { id: guest.eventId } });
+        if (!event) throw new Error("Event not found");
+        await EmailNotificationService.sendEventAnnouncementEmail({
+          guestName: guest.name,
+          guestSalutation: guest.salutation,
+          guestEmail: guest.email,
+          eventTitle: event.title,
+        });
+        await prisma.eventGuest.update({
+          where: { id: guest.id },
+          data: { announcementSentAt: new Date(), announcementDeliveryStatus: "ACCEPTED", announcementDeliveryError: null },
+        });
+        results.push({ guestId: guest.id, email: guest.email, status: "SENT" });
+      } catch (emailError: any) {
+        const message = emailError?.message || "Announcement email failed";
+        await prisma.eventGuest.update({
+          where: { id: guest.id },
+          data: { announcementDeliveryStatus: "FAILED", announcementDeliveryError: message },
+        }).catch((updateError) => console.error(`Failed to record announcement status for ${guest.email}:`, updateError));
+        results.push({ guestId: guest.id, email: guest.email, status: "FAILED", error: message });
+      }
+    }));
+    return results.sort((a, b) => a.email.localeCompare(b.email));
+  }
+
+  private static async sendInvitationEmails(event: any, guests: any[], onlyUnsent = false) {
+    const results: Array<{ guestId: string; email: string; status: "SENT" | "FAILED"; error?: string }> = [];
+    // Send independently so one provider failure cannot prevent the remaining recipients.
+    await Promise.all(guests.map(async (guest) => {
+      const claim = await prisma.eventGuest.updateMany({
+        where: {
+          id: guest.id,
+          deliveryStatus: { not: "SENDING" },
+          ...(onlyUnsent ? { invitationSentAt: null } : {}),
+        },
+        data: { deliveryStatus: "SENDING", deliveryError: null },
+      });
+      if (!claim.count) return;
+      try {
+        await EmailNotificationService.sendEventInvitationEmail({
+          guestName: guest.name,
+          guestSalutation: guest.salutation,
+          guestEmail: guest.email,
+          eventTitle: event.title,
+          eventDate: event.startDate,
+          eventLocation: event.location,
+          invitationToken: guest.invitationToken,
+          rsvpDeadline: event.rsvpDeadline,
+        });
+        await prisma.eventGuest.update({
+          where: { id: guest.id },
+          data: { invitationSentAt: new Date(), deliveryStatus: "ACCEPTED", deliveryError: null },
+        });
+        results.push({ guestId: guest.id, email: guest.email, status: "SENT" });
+      } catch (emailError: any) {
+        console.error(`Failed to send invitation to ${guest.email}:`, emailError);
+        await prisma.eventGuest.update({
+          where: { id: guest.id },
+          data: { deliveryStatus: "FAILED", deliveryError: emailError?.message || "Email delivery failed" },
+        }).catch((updateError) => console.error(`Failed to record delivery status for ${guest.email}:`, updateError));
+        results.push({
+          guestId: guest.id,
+          email: guest.email,
+          status: "FAILED",
+          error: emailError?.message || "Email delivery failed",
+        });
+      }
+    }));
+    return results.sort((a, b) => a.email.localeCompare(b.email));
   }
 
   /**
@@ -416,6 +543,73 @@ export class EventService {
       console.error('Error handling RSVP:', error);
       throw error;
     }
+  }
+
+  static async getPublicRSVPDetails(invitationToken: string): Promise<any> {
+    const guest = await prisma.eventGuest.findUnique({
+      where: { invitationToken },
+      select: {
+        id: true, name: true, salutation: true, email: true, phone: true, company: true,
+        dietaryRequirements: true, accessibilityNeeds: true, rsvpStatus: true, anniversaryVideoUrl: true, videoConsentAt: true,
+        event: { select: { title: true, startDate: true, endDate: true, location: true, rsvpDeadline: true } },
+      },
+    });
+    if (!guest) throw new Error('Invalid invitation token');
+    return guest;
+  }
+
+  static async submitPublicRegistration(invitationToken: string, data: any, video?: Express.Multer.File): Promise<any> {
+    const existing = await prisma.eventGuest.findUnique({ where: { invitationToken }, select: { id: true, event: { select: { rsvpDeadline: true } } } });
+    if (!existing) throw new Error('Invalid invitation token');
+    if (existing.event.rsvpDeadline && new Date() > existing.event.rsvpDeadline) throw new Error('Registration deadline has passed');
+    if (video && data.videoConsent !== true && data.videoConsent !== 'true') throw new Error('Video consent is required when uploading a video');
+    if (!String(data.name || '').trim() || !String(data.company || '').trim() || !String(data.email || '').trim() || !String(data.phone || '').trim()) {
+      throw new Error('Full name, organisation, email address and mobile number are required');
+    }
+
+    let videoUrl: string | undefined;
+    if (video) {
+      const { remoteUploadService } = await import('./RemoteUploadService');
+      const uploaded = await remoteUploadService.uploadFiles(video, 'event-anniversary-videos');
+      if (!uploaded.success || !uploaded.files?.[0]?.url) throw new Error(uploaded.error || 'Video upload failed');
+      videoUrl = uploaded.files[0].url;
+    }
+
+    await this.handleRSVP(invitationToken, 'ACCEPTED', String(data.videoMessage || '').trim() || undefined);
+
+    return prisma.eventGuest.update({
+      where: { id: existing.id },
+      data: {
+        name: String(data.name || '').trim(), email: String(data.email || '').trim().toLowerCase(),
+        phone: String(data.phone || '').trim() || null, company: String(data.company || '').trim() || null,
+        dietaryRequirements: String(data.dietaryRequirements || '').trim() || null,
+        accessibilityNeeds: String(data.accessibilityNeeds || '').trim() || null,
+        ...(videoUrl ? { anniversaryVideoUrl: videoUrl, videoConsentAt: new Date() } : {}),
+      },
+      select: { id: true, rsvpStatus: true, rsvpRespondedAt: true, anniversaryVideoUrl: true },
+    });
+  }
+
+  static async uploadPublicRegistrationVideo(invitationToken: string, data: any, video?: Express.Multer.File): Promise<any> {
+    if (!video) throw new Error('Choose a video to upload');
+    const guest = await prisma.eventGuest.findUnique({
+      where: { invitationToken },
+      select: { id: true, event: { select: { rsvpDeadline: true } } },
+    });
+    if (!guest) throw new Error('Invalid invitation token');
+    if (guest.event.rsvpDeadline && new Date() > guest.event.rsvpDeadline) throw new Error('Registration deadline has passed');
+    if (data.videoConsent !== true && data.videoConsent !== 'true') throw new Error('Video consent is required when uploading a video');
+
+    const { remoteUploadService } = await import('./RemoteUploadService');
+    const uploaded = await remoteUploadService.uploadFiles(video, 'event-anniversary-videos');
+    const videoUrl = uploaded.files?.[0]?.url;
+    if (!uploaded.success || !videoUrl) throw new Error(uploaded.error || 'Video upload failed');
+
+    return prisma.eventGuest.update({
+      where: { id: guest.id },
+      data: { anniversaryVideoUrl: videoUrl, videoConsentAt: new Date() },
+      select: { id: true, anniversaryVideoUrl: true, videoConsentAt: true },
+    });
   }
 
   /**

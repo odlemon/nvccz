@@ -72,9 +72,15 @@ export class PayrollAccessController {
    */
   static async listAudit(req: Request, res: Response) {
     try {
-      const { limit, entityType, entityId, action } = req.query as Record<string, string>
+      const { limit, page, search, actor, eventClass, from, to, entityType, entityId, action } = req.query as Record<string, string>
       const data = await PayrollAuditService.list({
         limit: limit ? Number(limit) : 100,
+        page: page ? Number(page) : 1,
+        search,
+        actor,
+        eventClass,
+        from,
+        to,
         entityType,
         entityId,
         action,

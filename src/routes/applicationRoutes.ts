@@ -3,6 +3,7 @@ import express from "express";
 import { ApplicationController } from "../controllers/ApplicationController";
 import { DueDiligenceController } from "../controllers/DueDiligenceController";
 import { authenticate } from "../middleware/authenticate";
+import { requirePortfolioPermission } from "../middleware/permissionAuth";
 import multer from "multer";
 
 const router = express.Router();
@@ -387,6 +388,7 @@ router.post("/:id/submit", ApplicationController.submitApplication);
 
 // Protected routes (require authentication)
 router.use(authenticate);
+router.use(requirePortfolioPermission("deals", "view"));
 
 /**
  * @swagger
@@ -523,7 +525,7 @@ router.get("/below-threshold", authenticate, ApplicationController.getBelowThres
  *       400:
  *         description: Bad request
  */
-router.patch("/:id/assigned-analyst", authenticate, ApplicationController.assignLeadAnalyst);
+router.patch("/:id/assigned-analyst", requirePortfolioPermission("deals", "edit"), authenticate, ApplicationController.assignLeadAnalyst);
 
 /**
  * @swagger
@@ -570,7 +572,7 @@ router.patch("/:id/assigned-analyst", authenticate, ApplicationController.assign
  *       400:
  *         description: Validation or wrong assignee/stage
  */
-router.post("/:id/analyst-screening", authenticate, ApplicationController.recordAnalystScreeningScore);
+router.post("/:id/analyst-screening", requirePortfolioPermission("deals", "edit"), authenticate, ApplicationController.recordAnalystScreeningScore);
 
 /**
  * @swagger
@@ -749,7 +751,7 @@ router.post(
  *       500:
  *         description: Internal server error
  */
-router.put("/:id", authenticate, ApplicationController.updateApplication);
+router.put("/:id", requirePortfolioPermission("deals", "edit"), authenticate, ApplicationController.updateApplication);
 
 /**
  * @swagger
@@ -795,7 +797,7 @@ router.put("/:id", authenticate, ApplicationController.updateApplication);
  *       500:
  *         description: Internal server error
  */
-router.post("/:id/change-stage", authenticate, ApplicationController.changeApplicationStage);
+router.post("/:id/change-stage", requirePortfolioPermission("deals", "approve"), authenticate, ApplicationController.changeApplicationStage);
 
 /**
  * @swagger
@@ -806,7 +808,7 @@ router.post("/:id/change-stage", authenticate, ApplicationController.changeAppli
  *     security:
  *       - bearerAuth: []
  */
-router.post("/:id/request-clarification", authenticate, ApplicationController.requestClarification);
+router.post("/:id/request-clarification", requirePortfolioPermission("deals", "edit"), authenticate, ApplicationController.requestClarification);
 
 /**
  * @swagger
@@ -895,9 +897,9 @@ router.post(
   ApplicationController.uploadRbzExchangeControlDocument
 );
 
-router.patch("/:id/statutory-compliance", authenticate, ApplicationController.updateStatutoryCompliance);
+router.patch("/:id/statutory-compliance", requirePortfolioPermission("deals", "edit"), authenticate, ApplicationController.updateStatutoryCompliance);
 
-router.post("/:id/trigger-shortlisting", authenticate, ApplicationController.triggerShortlisting);
+router.post("/:id/trigger-shortlisting", requirePortfolioPermission("deals", "approve"), authenticate, ApplicationController.triggerShortlisting);
 
 /**
  * @swagger
@@ -927,7 +929,7 @@ router.post("/:id/trigger-shortlisting", authenticate, ApplicationController.tri
  *       500:
  *         description: Internal server error
  */
-router.delete("/:id", authenticate, ApplicationController.deleteApplication);
+router.delete("/:id", requirePortfolioPermission("deals", "delete"), authenticate, ApplicationController.deleteApplication);
 
 /**
  * @swagger
@@ -998,7 +1000,7 @@ router.get("/:id", authenticate, ApplicationController.getApplicationById);
  *       500:
  *         description: Internal server error
  */
-router.post("/:id/due-diligence/initiate", authenticate, DueDiligenceController.initiateDueDiligence);
+router.post("/:id/due-diligence/initiate", requirePortfolioPermission("deals", "create"), authenticate, DueDiligenceController.initiateDueDiligence);
 
 /**
  * @swagger
@@ -1081,7 +1083,7 @@ router.post("/:id/due-diligence/initiate", authenticate, DueDiligenceController.
  *       500:
  *         description: Internal server error
  */
-router.put("/:id/due-diligence", authenticate, DueDiligenceController.updateDueDiligence);
+router.put("/:id/due-diligence", requirePortfolioPermission("deals", "edit"), authenticate, DueDiligenceController.updateDueDiligence);
 
 /**
  * @swagger
@@ -1139,7 +1141,7 @@ router.get("/:id/due-diligence", authenticate, DueDiligenceController.getDueDili
  *       500:
  *         description: Internal server error
  */
-router.post("/:id/due-diligence/complete", authenticate, DueDiligenceController.completeDueDiligence);
+router.post("/:id/due-diligence/complete", requirePortfolioPermission("deals", "approve"), authenticate, DueDiligenceController.completeDueDiligence);
 
 /**
  * @swagger
@@ -1250,6 +1252,6 @@ router.get("/due-diligence/investments-users", authenticate, DueDiligenceControl
  *       500:
  *         description: Internal server error
  */
-router.post("/:id/due-diligence/assign-task", authenticate, DueDiligenceController.assignDueDiligenceTask);
+router.post("/:id/due-diligence/assign-task", requirePortfolioPermission("deals", "edit"), authenticate, DueDiligenceController.assignDueDiligenceTask);
 
 export default router;

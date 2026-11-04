@@ -6,6 +6,7 @@ import { InvestmentOpsController } from "../controllers/InvestmentOpsController"
 import { StockPickerCashController } from "../controllers/StockPickerCashController";
 
 import { authenticate } from "../middleware/authenticate";
+import { requirePortfolioPermission } from "../middleware/permissionAuth";
 import {
   investmentOpsContract,
   requireExpectedVersion,
@@ -32,6 +33,7 @@ router.post(
 
 const access = (permission: string) => [
   authenticate,
+  requirePortfolioPermission(permission === "investments.read" ? "funds" : "funds", permission === "investments.read" ? "view" : permission === "investments.write" ? "edit" : "approve"),
   requireInvestmentPermission(permission),
 ];
 const read = access("investments.read");
@@ -39,6 +41,9 @@ const write = access("investments.write");
 const approve = access("investments.approve");
 const execute = access("investments.execute");
 const auth = read;
+const documentView = [authenticate, requirePortfolioPermission("documents_vault", "view"), requireInvestmentPermission("investments.read")];
+const documentWrite = [authenticate, requirePortfolioPermission("documents_vault", "edit"), requireInvestmentPermission("investments.write")];
+const documentApprove = [authenticate, requirePortfolioPermission("documents_vault", "approve"), requireInvestmentPermission("investments.approve")];
 const instrumentTransition = (status: string) => (req: any, res: any) => {
   req.body = { ...(req.body || {}), status };
   return InvestmentOpsController.transitionInstrument(req, res);
@@ -987,52 +992,52 @@ router.post(
 router.post("/files", ...write, InvestmentOpsController.uploadFile);
 router.post("/files/:fileId/complete", ...write, InvestmentOpsController.completeFile);
 router.get("/files/:fileId/status", ...auth, InvestmentOpsController.fileStatus);
-router.get("/documents", ...auth, InvestmentOpsController.listDocuments);
+router.get("/documents", ...documentView, InvestmentOpsController.listDocuments);
 router.post(
   "/documents",
-  ...write,
+  ...documentWrite,
   requireIdempotencyKey,
   InvestmentOpsController.uploadDocument
 );
-router.get("/documents/:id", ...auth, InvestmentOpsController.getDocument);
-router.patch("/documents/:id", ...write, InvestmentOpsController.patchDocument);
-router.get("/documents/:id/versions", ...auth, InvestmentOpsController.listDocumentVersions);
+router.get("/documents/:id", ...documentView, InvestmentOpsController.getDocument);
+router.patch("/documents/:id", ...documentWrite, InvestmentOpsController.patchDocument);
+router.get("/documents/:id/versions", ...documentView, InvestmentOpsController.listDocumentVersions);
 router.post(
   "/documents/:id/versions",
-  ...write,
+  ...documentWrite,
   requireIdempotencyKey,
   InvestmentOpsController.addDocumentVersion
 );
 router.get(
   "/documents/:id/versions/:versionId/preview",
-  ...auth,
+  ...documentView,
   InvestmentOpsController.previewDocumentVersion
 );
 router.get(
   "/documents/:id/versions/:versionId/download",
-  ...auth,
+  ...documentView,
   InvestmentOpsController.downloadDocumentVersion
 );
 router.post(
   "/documents/:id/versions/:versionId/approve",
-  ...approve,
+  ...documentApprove,
   InvestmentOpsController.approveDocumentVersion
 );
 router.post(
   "/documents/:id/versions/:versionId/request-changes",
-  ...write,
+  ...documentWrite,
   InvestmentOpsController.requestDocumentChanges
 );
 router.post(
   "/documents/:id/versions/:versionId/reject",
-  ...approve,
+  ...documentApprove,
   InvestmentOpsController.rejectDocumentVersion
 );
-router.get("/documents/:id/access", ...auth, InvestmentOpsController.getDocumentAccess);
-router.put("/documents/:id/access", ...approve, InvestmentOpsController.putDocumentAccess);
-router.get("/documents/:id/audit", ...auth, InvestmentOpsController.documentAudit);
-router.post("/documents/:id/archive", ...write, InvestmentOpsController.archiveDocument);
-router.get("/documents/:id/download", ...auth, InvestmentOpsController.downloadDocument);
+router.get("/documents/:id/access", ...documentView, InvestmentOpsController.getDocumentAccess);
+router.put("/documents/:id/access", ...documentApprove, InvestmentOpsController.putDocumentAccess);
+router.get("/documents/:id/audit", ...documentView, InvestmentOpsController.documentAudit);
+router.post("/documents/:id/archive", ...documentWrite, InvestmentOpsController.archiveDocument);
+router.get("/documents/:id/download", ...documentView, InvestmentOpsController.downloadDocument);
 
 
 
@@ -1158,6 +1163,10 @@ router.put("/setup/settings", ...write, InvestmentOpsController.updateSettings);
 // ---------------------------------------------------------------------------
 const spCash = (permission: string) => [
   authenticate,
+  requirePortfolioPermission(
+    permission.includes("ledger") ? "cash_ledger" : permission.includes("reservation") ? "reservations" : permission.includes("reconciliation") || permission.includes("exceptions") || permission.includes("close") || permission.includes("gl.") ? "period_close" : "cash_accounts",
+    permission.endsWith("view") || permission === "sp.cash.access" || permission.includes("position") ? "view" : permission.includes("approve") || permission.includes("execute") || permission.includes("release") || permission.includes("commit") || permission.includes("match") || permission.includes("close") ? "approve" : "edit",
+  ),
   requireInvestmentPermission(permission),
 ];
 const spView = spCash("sp.cash.access");

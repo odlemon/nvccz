@@ -1,6 +1,7 @@
 // @ts-nocheck
 import { prisma } from "../../utils/database";
 import { JournalEntryService } from "../JournalEntryService";
+import { configuredChartOfAccountsNumber, COA_KEYS } from "../../config/chartOfAccountsMapping";
 
 export class TaxReturnPackGlPostingService {
   private static async getDefaultCurrencyId(): Promise<string> {
@@ -23,7 +24,9 @@ export class TaxReturnPackGlPostingService {
       throw new Error("Tax liability must be positive to post GL entry");
     }
 
-    const accountNos = ["5500", "2210"];
+    const taxExpenseAccountNo = configuredChartOfAccountsNumber(COA_KEYS.CORPORATE_TAX_EXPENSE, "5500");
+    const zimraAccountNo = configuredChartOfAccountsNumber(COA_KEYS.ZIMRA_LIABILITY, "2210");
+    const accountNos = [taxExpenseAccountNo, zimraAccountNo];
     const accounts = await prisma.chartOfAccounts.findMany({
       where: { accountNo: { in: accountNos }, isActive: true },
       select: { id: true, accountNo: true },
@@ -44,13 +47,13 @@ export class TaxReturnPackGlPostingService {
       currencyId,
       journalEntryLines: [
         {
-          chartOfAccountId: byNo.get("5500")!,
+          chartOfAccountId: byNo.get(taxExpenseAccountNo)!,
           debitAmount: amt,
           creditAmount: 0,
           description: "Corporate tax expense",
         },
         {
-          chartOfAccountId: byNo.get("2210")!,
+          chartOfAccountId: byNo.get(zimraAccountNo)!,
           debitAmount: 0,
           creditAmount: amt,
           description: "Corporate tax liability — ZIMRA",

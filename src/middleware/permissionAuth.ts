@@ -1,8 +1,46 @@
 // @ts-nocheck
 import { Request, Response, NextFunction } from "express";
-import { userHasEffectivePermission } from "../config/cfoModulePermissions";
+import { isCeoOrPlatformAdministrator, isPlatformAdministrator, userHasEffectivePermission } from "../config/cfoModulePermissions";
 import { AuthRequest, authorize } from "./authenticate";
 import { isExternalPortalUser } from "../utils/portalAuth";
+import { RbacService } from "../services/RbacService";
+
+/**
+ * Portfolio feature gate. With no active Portfolio policy it deliberately
+ * delegates to the route's existing legacy role/data-scope checks. Once a
+ * policy is active, an explicit false is authoritative and cannot be rescued
+ * by a legacy role allowlist.
+ */
+export function requirePortfolioPermission(resource: string, action: string, legacyRoles?: string[]) {
+  return async (req: AuthRequest, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      const access = await RbacService.effectivePortfolio(req.user);
+      if (access.source === "configured") {
+        const allowed = access.permissions[`portfolio.${resource}.${action}`] === true || access.permissions[`portfolio.${resource}.manage`] === true;
+        if (!allowed) {
+          res.status(403).json({ success: false, code: "PORTFOLIO_PERMISSION_DENIED", message: "Portfolio permission denied." });
+          return;
+        }
+        next();
+        return;
+      }
+      if (access.source === "protected-admin") {
+        next();
+        return;
+      }
+      // Preserve the old role-code gate only for roles that have no configured
+      // Portfolio policy yet. Once a policy is configured, its grant is the
+      // authoritative check and legacy role names cannot override it.
+      if (legacyRoles?.length) {
+        authorize(legacyRoles)(req, res, next);
+        return;
+      }
+      next();
+    } catch (_error) {
+      res.status(503).json({ success: false, code: "PORTFOLIO_AUTHORIZATION_UNAVAILABLE", message: "Portfolio authorization is temporarily unavailable." });
+    }
+  };
+}
 
 export { authorize };
 
@@ -41,7 +79,7 @@ export function requireInternalStaffUser() {
  */
 export function requireFpaModuleAccess() {
   const allowedRoleCodes = new Set([
-    "CEO", "CFO", "FIN_MGR", "FIN_OFF", "ACCOUNTANT", "FIN_ASST",
+    "CEO", "CFO", "FIN_MGR", "FIN_OFF", "FINANCE_OWNER", "ACCOUNTANT", "FIN_ASST",
     "OPS_MGR", "HR_MGR", "SALES_MGR", "MKT_MGR", "BOARD_CHAIR",
     "BOARD_MEMBER", "LIMITED_PARTNER", "ADMIN", "ADMINISTRATOR", "SYSADMIN", "IT_MGR",
   ]);
@@ -50,7 +88,12 @@ export function requireFpaModuleAccess() {
       res.status(401).json({ success: false, message: "Unauthorized" });
       return;
     }
-    if (!allowedRoleCodes.has(String(req.user.roleCode || "").trim().toUpperCase())) {
+    const roleCode = String(req.user.roleCode || "").trim().toUpperCase();
+    const roleName = String((req.user as any).role?.name || "")
+      .trim()
+      .toUpperCase()
+      .replace(/\s+/g, "_");
+    if (!allowedRoleCodes.has(roleCode) && !allowedRoleCodes.has(roleName)) {
       res.status(403).json({ success: false, message: "This account is not authorized for FP&A." });
       return;
     }
@@ -70,6 +113,22 @@ export function requireInternalStaffUserOrSelf(param = "id") {
   };
 }
 
+/** User Master detail is visible to the subject, the CEO, or platform admins. */
+export function requireCeoOrAdminOrSelf(param = "id") {
+  const elevated = requireCeoOrAdmin();
+  return (req: AuthRequest, res: Response, next: NextFunction): void => {
+    if (!req.user) {
+      res.status(401).json({ success: false, message: "Unauthorized" });
+      return;
+    }
+    if (req.params[param] && req.params[param] === req.user.id) {
+      next();
+      return;
+    }
+    elevated(req, res, next);
+  };
+}
+
 /** Identity and access administration is restricted to the CEO and platform admins. */
 export function requireCeoOrAdmin() {
   return (req: AuthRequest, res: Response, next: NextFunction): void => {
@@ -77,9 +136,23 @@ export function requireCeoOrAdmin() {
       res.status(401).json({ success: false, message: "Unauthorized" });
       return;
     }
-    const roleCode = String(req.user.roleCode || "").trim().toUpperCase();
-    if (!["CEO", "ADMIN", "ADMINISTRATOR", "SYSADMIN"].includes(roleCode)) {
+    if (!isCeoOrPlatformAdministrator(req.user)) {
       res.status(403).json({ success: false, message: "Only the CEO or an administrator may view or manage user access." });
+      return;
+    }
+    next();
+  };
+}
+
+/** Platform-only administration for settings outside the CEO's Accounting scope. */
+export function requirePlatformAdministrator() {
+  return (req: AuthRequest, res: Response, next: NextFunction): void => {
+    if (!req.user) {
+      res.status(401).json({ success: false, message: "Unauthorized" });
+      return;
+    }
+    if (!isPlatformAdministrator(req.user)) {
+      res.status(403).json({ success: false, message: "Only a platform administrator may manage this setting." });
       return;
     }
     next();

@@ -386,6 +386,15 @@ export class PortfolioCompanyService {
               name: true,
               description: true
             }
+          },
+          investmentImplementation: {
+            include: {
+              fund: { select: { id: true, name: true, description: true } },
+              fundDisbursements: {
+                select: { id: true, amount: true, disbursementDate: true, disbursementType: true, status: true },
+                orderBy: { disbursementDate: 'desc' }
+              }
+            }
           }
         }
       });

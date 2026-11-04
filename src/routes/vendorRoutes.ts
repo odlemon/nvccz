@@ -47,6 +47,7 @@ router.get("/status-options", requireAnyPermission([PROC_PERMS.vendorsView]), Ve
 router.get("/document-settings", requireAnyPermission([PROC_PERMS.vendorsView]), VendorController.getDocumentSettings);
 router.put("/document-settings", requireAnyPermission([PROC_PERMS.vendorsManage]), VendorController.updateDocumentSettings);
 router.post("/compliance-cycle", requireAnyPermission([PROC_PERMS.vendorsManage]), VendorController.runComplianceCycle);
+router.get("/compliance-assessment", requireAnyPermission([PROC_PERMS.vendorsView]), VendorController.getComplianceAssessment);
 router.put("/kyc-documents/:documentId", requireAnyPermission([PROC_PERMS.vendorsManage]), VendorController.updateVendorKyc);
 // Every status change (submit, approve, suspend, block, reinstate, deactivate) goes through here: permission by move,
 // reason where required, segregation of duties on approval, audited.
@@ -606,4 +607,4 @@ router.delete("/:id", requireAnyPermission([PROC_PERMS.vendorsManage]), VendorCo
  */
 router.get("/:id/expenses", VendorController.getVendorExpenses);
 
-export default router; 
+export default router;

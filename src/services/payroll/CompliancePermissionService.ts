@@ -62,7 +62,25 @@ export class CompliancePermissionService {
       : [];
 
     const existing = await this.getBlockedPermissions(cert.employeeId);
-    const remaining = existing.filter((c) => !codes.includes(c));
+    // Another expired or revoked certificate may protect the same permission.
+    const otherCertificates = await prisma.employeeCertification.findMany({
+      where: {
+        employeeId: cert.employeeId,
+        id: { not: certificationId },
+        courseId: { not: cert.courseId },
+      },
+      include: { course: true },
+    });
+    const byCourse = new Map<string, typeof otherCertificates>();
+    for (const other of otherCertificates) byCourse.set(other.courseId, [...(byCourse.get(other.courseId) || []), other]);
+    const stillBlocked = new Set<string>();
+    for (const group of byCourse.values()) {
+      const hasCurrent = group.some((other) => ["VALID", "EXPIRING"].includes(other.status) && other.expirationDate >= new Date());
+      if (!hasCurrent && group.some((other) => ["EXPIRED", "REVOKED"].includes(other.status) || other.expirationDate < new Date())) {
+        for (const code of Array.isArray(group[0].course.requiredPermissionCodes) ? group[0].course.requiredPermissionCodes : []) stillBlocked.add(String(code));
+      }
+    }
+    const remaining = existing.filter((c) => !codes.includes(c) || stillBlocked.has(c));
 
     await prisma.employee.update({
       where: { id: cert.employeeId },

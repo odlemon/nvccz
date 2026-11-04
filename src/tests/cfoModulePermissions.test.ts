@@ -38,6 +38,98 @@ describe("cfoModulePermissions", () => {
     expect(userHasEffectivePermission(regularUser, "manage_accounting")).toBe(false);
   });
 
+  test("Payroll administration is limited to designated roles and platform admins", () => {
+    const payrollManager = {
+      roleCode: "PAYROLL_MGR",
+      role: {
+        name: "Payroll Manager",
+        permissions: [
+          { name: "payroll.runs.manage", value: true },
+          { name: "payroll.runs.approve", value: true },
+          { name: "payroll.components.manage", value: true },
+        ],
+      },
+    };
+    const hrManager = {
+      roleCode: "HR_MGR",
+      role: {
+        name: "HR Manager",
+        permissions: [
+          { name: "payroll.reports.view", value: true },
+          { name: "payroll.reports.manage", value: true },
+          { name: "payroll.runs.manage", value: true },
+        ],
+      },
+    };
+    const financeManager = {
+      roleCode: "FIN_MGR",
+      role: {
+        name: "Finance Manager",
+        permissions: [{ name: "payroll.runs.approve", value: true }],
+      },
+    };
+    const employee = {
+      roleCode: "OPS_MEM",
+      role: {
+        name: "Operations Member",
+        permissions: [{ name: "payroll.employees.view", value: true }],
+      },
+    };
+
+    expect(userHasEffectivePermission(payrollManager, "payroll.runs.manage")).toBe(true);
+    expect(userHasEffectivePermission(payrollManager, "payroll.runs.approve")).toBe(false);
+    expect(userHasEffectivePermission(payrollManager, "payroll.runs.release")).toBe(false);
+    expect(userHasEffectivePermission(payrollManager, "payroll.components.manage")).toBe(true);
+    expect(userHasEffectivePermission(payrollManager, "payroll.employees.manage")).toBe(false);
+    expect(userHasEffectivePermission(hrManager, "payroll.reports.view")).toBe(true);
+    expect(userHasEffectivePermission(hrManager, "payroll.reports.manage")).toBe(true);
+    expect(userHasEffectivePermission(hrManager, "payroll.employees.manage")).toBe(false);
+    expect(userHasEffectivePermission(hrManager, "payroll.runs.view")).toBe(false);
+    const payrollAdmin = {
+      roleCode: "PAYROLL_ADMIN",
+      role: {
+        name: "Payroll Administrator",
+        permissions: [
+          { name: "payroll.employees.manage", value: true },
+          { name: "payroll.runs.release", value: true },
+          { name: "payroll.runs.approve", value: true },
+        ],
+      },
+    };
+    expect(userHasEffectivePermission(payrollAdmin, "payroll.employees.manage")).toBe(true);
+    expect(userHasEffectivePermission(payrollAdmin, "payroll.runs.release")).toBe(true);
+    expect(userHasEffectivePermission(payrollAdmin, "payroll.runs.approve")).toBe(false);
+    expect(userHasEffectivePermission(payrollAdmin, "manage_accounting")).toBe(false);
+    expect(userHasEffectivePermission(payrollAdmin, "manage_users")).toBe(false);
+    expect(userHasEffectivePermission(financeManager, "payroll.runs.approve")).toBe(false);
+    expect(userHasEffectivePermission(employee, "payroll.employees.view")).toBe(false);
+    expect(userHasEffectivePermission({ roleCode: "SUPER_ADMIN", role: { name: "Super Admin" } }, "payroll.settings.manage")).toBe(true);
+  });
+
+  test("CEO receives the bounded full Accounting override, not global user administration", () => {
+    const ceo = { roleCode: "CEO", role: { name: "CEO", permissions: [] } };
+    expect(userHasEffectivePermission(ceo, "accounting.access.manage")).toBe(true);
+    expect(userHasEffectivePermission(ceo, "manage_ledger")).toBe(true);
+    expect(userHasEffectivePermission(ceo, "manage_users")).toBe(false);
+  });
+
+  test("platform administrator aliases receive Accounting grants without rows", () => {
+    for (const user of [
+      { roleCode: "SYSADMIN", role: { name: "System Administrator", permissions: [] } },
+      { roleCode: "SUPER_ADMIN", role: { name: "Super Admin", permissions: [] } },
+      { roleCode: "ADMIN", role: { name: "admin", permissions: [] } },
+    ]) {
+      expect(userHasEffectivePermission(user, "accounting.access.manage")).toBe(true);
+      expect(userHasEffectivePermission(user, "manage_ledger")).toBe(true);
+    }
+  });
+
+  test("a department or title containing admin does not grant Accounting access", () => {
+    const employee = { roleCode: "OPS_OFF", userDepartment: "Administration", departmentRole: "Admin assistant", role: { name: "Operations Officer", permissions: [] } };
+    expect(userHasEffectivePermission(employee, "view_accounting")).toBe(false);
+    expect(userHasEffectivePermission(employee, "accounting.timesheets.view")).toBe(false);
+  });
+
   test("isModulePrivilegedUser includes CFO but not regular finance user", () => {
     expect(isModulePrivilegedUser(cfoUser)).toBe(true);
     expect(isModulePrivilegedUser({ roleCode: "ADMIN", role: { name: "Admin" } })).toBe(true);

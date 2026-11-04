@@ -13,6 +13,7 @@ router.get("/settings", ShortTermInvestmentController.getSettings);
 router.patch("/settings", ShortTermInvestmentController.patchSettings);
 
 router.get("/dashboard", ShortTermInvestmentController.getDashboard);
+router.get("/daily-yield", ShortTermInvestmentController.getDailyYield);
 
 router.get("/instruments", ShortTermInvestmentController.listInstruments);
 router.post("/instruments", ShortTermInvestmentController.createInstrument);

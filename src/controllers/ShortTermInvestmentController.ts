@@ -493,4 +493,57 @@ export class ShortTermInvestmentController {
       res.status(500).json({ success: false, error: e?.message ?? String(e) });
     }
   }
+
+  /** Paginated instrument-level daily yield register for the selected date range and broker. */
+  static async getDailyYield(req: AuthRequest, res: Response): Promise<void> {
+    try {
+      const toIso = String(req.query.to || new Date().toISOString().slice(0, 10)).slice(0, 10);
+      const fromIso = String(req.query.from || `${toIso.slice(0, 7)}-01`).slice(0, 10);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(fromIso) || !/^\d{4}-\d{2}-\d{2}$/.test(toIso) || fromIso > toIso) {
+        res.status(400).json({ success: false, error: "from and to must be valid YYYY-MM-DD dates with from on or before to" });
+        return;
+      }
+      const page = Math.max(1, Math.trunc(Number(req.query.page) || 1));
+      const pageSize = Math.min(100, Math.max(1, Math.trunc(Number(req.query.pageSize) || 10)));
+      const broker = req.query.broker == null ? "" : String(req.query.broker).trim();
+      const where: Prisma.ShortTermInvestmentAccrualWhereInput = {
+        accrualDate: { gte: new Date(`${fromIso}T00:00:00.000Z`), lte: new Date(`${toIso}T23:59:59.999Z`) },
+        status: { in: ["PENDING_POST", "POSTED"] },
+        instrument: { status: { not: "VOIDED" }, ...(broker ? { broker } : {}) },
+      };
+      const [total, rows] = await Promise.all([
+        prisma.shortTermInvestmentAccrual.count({ where }),
+        prisma.shortTermInvestmentAccrual.findMany({
+          where,
+          orderBy: { accrualDate: "desc" },
+          skip: (page - 1) * pageSize,
+          take: pageSize,
+          include: {
+            instrument: { select: { name: true, broker: true, currency: { select: { code: true } } } },
+            apyRate: { select: { apy: true } },
+            functionalCurrency: { select: { code: true } },
+          },
+        }),
+      ]);
+      res.json({
+        success: true,
+        data: rows.map((row) => ({
+          date: row.accrualDate.toISOString().slice(0, 10),
+          investment: row.instrument.name,
+          broker: row.instrument.broker || "",
+          currency: row.instrument.currency.code,
+          interest: Number(row.amountInstrumentCcy),
+          accruedToDate: Number(row.runningAccruedBalance),
+          reportingAmount: row.reportingAmountFunctional == null ? null : Number(row.reportingAmountFunctional),
+          reportingCurrency: row.functionalCurrency?.code || null,
+          apy: row.apyRate?.apy == null ? null : Number(row.apyRate.apy),
+          status: row.status,
+        })),
+        pagination: { page, pageSize, total, totalPages: Math.max(1, Math.ceil(total / pageSize)) },
+        filters: { from: fromIso, to: toIso, broker: broker || null },
+      });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: e?.message ?? String(e) });
+    }
+  }
 }

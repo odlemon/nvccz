@@ -1,7 +1,7 @@
 // @ts-nocheck
 import { Request, Response } from "express";
 import { UserService } from "../services/UserService";
-import { userHasEffectivePermission } from "../config/cfoModulePermissions";
+import { isCeoOrPlatformAdministrator } from "../config/cfoModulePermissions";
 
 /** User Master fields accepted from the admin form (validated in UserService). */
 const MASTER_KEYS = [
@@ -180,7 +180,7 @@ export class UserController {
   static async getAllUsers(req: Request, res: Response) {
     try {
       const users = await UserService.getAllUsers();
-      const canManageUsers = userHasEffectivePermission((req as any).user, "manage_users");
+      const canManageUsers = isCeoOrPlatformAdministrator((req as any).user);
 
       const data = canManageUsers
         ? users

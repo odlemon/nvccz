@@ -108,7 +108,17 @@ export class RecurringJournalService {
       orderBy: { name: "asc" },
       include: {
         currency: { select: { id: true, code: true, symbol: true } },
+        createdBy: { select: { firstName: true, lastName: true, email: true } },
         _count: { select: { runs: true } },
+        runs: {
+          take: 12,
+          orderBy: { createdAt: "desc" },
+          select: {
+            yearMonth: true,
+            createdAt: true,
+            journalEntry: { select: { referenceNumber: true, transactionDate: true, status: true } },
+          },
+        },
       },
     });
   }

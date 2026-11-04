@@ -2,8 +2,10 @@
 import express from 'express';
 import { InventoryController } from '../controllers/InventoryController';
 import { authenticate } from '../middleware/authenticate';
+import multer from 'multer';
 
 const router = express.Router();
+const inventoryUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
 
 // Apply authentication middleware to all routes
 router.use(authenticate);
@@ -94,6 +96,8 @@ router.patch('/settings', InventoryController.updateInventorySettings);
  *         description: Unauthorized
  */
 router.post('/items', InventoryController.createInventoryItem);
+router.post('/items/bulk-import/preview', inventoryUpload.single('file'), InventoryController.previewBulkImport);
+router.post('/items/bulk-import', inventoryUpload.single('file'), InventoryController.bulkImport);
 
 /**
  * @swagger
@@ -342,11 +346,17 @@ router.get('/tie-out', async (_req: any, res: any) => {
 router.get('/movements', async (req: any, res: any) => {
   try {
     const { prisma } = await import('../utils/database');
-    const rows = await prisma.stockMovement.findMany({ where: req.query.itemId ? { itemId: String(req.query.itemId) } : {}, orderBy: { createdAt: 'desc' }, take: Math.min(500, Number(req.query.limit) || 200), include: { item: { select: { skuNumber: true, itemName: true, unitOfMeasure: true } }, createdBy: { select: { firstName: true, lastName: true, email: true } } } });
+    const page = Math.max(1, Number.parseInt(String(req.query.page || '1'), 10) || 1);
+    const limit = Math.min(100, Math.max(1, Number.parseInt(String(req.query.limit || '50'), 10) || 50));
+    const where = req.query.itemId ? { itemId: String(req.query.itemId) } : {};
+    const [rows, total] = await Promise.all([
+      prisma.stockMovement.findMany({ where, orderBy: { createdAt: 'desc' }, skip: (page - 1) * limit, take: limit, include: { item: { select: { skuNumber: true, itemName: true, unitOfMeasure: true } }, createdBy: { select: { firstName: true, lastName: true, email: true } } } }),
+      prisma.stockMovement.count({ where }),
+    ]);
     const refs = rows.map((m) => `STK-${m.id}`);
     const jes = await prisma.journalEntry.findMany({ where: { referenceNumber: { in: refs } }, select: { id: true, referenceNumber: true, status: true } });
     const byRef = new Map(jes.map((j) => [j.referenceNumber, j]));
-    res.json({ success: true, data: rows.map((m) => ({ ...m, journal: byRef.get(`STK-${m.id}`) || null })) });
+    res.json({ success: true, data: { items: rows.map((m) => ({ ...m, journal: byRef.get(`STK-${m.id}`) || null })), total, page, limit, totalPages: Math.ceil(total / limit) } });
   } catch (e: any) { res.status(500).json({ success: false, message: e?.message || 'Failed to list stock movements' }); }
 });
 /** Opening + receipts − issues ± adjustments = closing, per item, for ?from=&to= (tenant days). */

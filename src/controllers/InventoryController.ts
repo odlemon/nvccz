@@ -6,6 +6,7 @@ import { isNegativeStockConfirmationRequiredError } from '../errors/InventoryErr
 import { userHasEffectivePermission } from '../config/cfoModulePermissions';
 
 import { prisma } from '../utils/database';
+import { InventoryBulkImportService } from '../services/InventoryBulkImportService';
 
 interface AuthRequest extends Request {
   user?: {
@@ -16,6 +17,28 @@ interface AuthRequest extends Request {
 }
 
 export class InventoryController {
+  static async previewBulkImport(req: AuthRequest, res: Response): Promise<void> {
+    try {
+      if (!req.file?.buffer) { res.status(400).json({ success: false, message: 'Choose a CSV or Excel inventory file.' }); return; }
+      const data = await InventoryBulkImportService.preview(req.file.buffer, req.file.originalname);
+      res.json({ success: true, data });
+    } catch (error: any) {
+      res.status(400).json({ success: false, message: error?.message || 'Could not validate the inventory file.' });
+    }
+  }
+
+  static async bulkImport(req: AuthRequest, res: Response): Promise<void> {
+    try {
+      const userId = req.user?.id;
+      if (!userId) { res.status(401).json({ success: false, message: 'Unauthorized' }); return; }
+      if (!req.file?.buffer) { res.status(400).json({ success: false, message: 'Choose a CSV or Excel inventory file.' }); return; }
+      const data = await InventoryBulkImportService.import(req.file.buffer, req.file.originalname, userId);
+      res.status(data.failed ? 422 : 200).json({ success: !data.failed, data });
+    } catch (error: any) {
+      res.status(400).json({ success: false, message: error?.message || 'Could not import the inventory file.' });
+    }
+  }
+
   /** GET /api/accounting/inventory/settings */
   static async getInventorySettings(req: AuthRequest, res: Response): Promise<void> {
     try {

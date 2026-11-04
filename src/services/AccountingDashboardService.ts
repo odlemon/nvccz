@@ -3,6 +3,12 @@ import { Prisma } from "@prisma/client";
 import { prisma } from "../utils/database";
 import { Decimal } from "decimal.js";
 import { BalanceSheetService } from "./BalanceSheetService";
+import { configuredChartOfAccountsNumber, COA_KEYS } from "../config/chartOfAccountsMapping";
+
+const DASHBOARD_VAT_INPUT_NO = configuredChartOfAccountsNumber(COA_KEYS.VAT_INPUT, "1101");
+const DASHBOARD_VAT_OUTPUT_NO = configuredChartOfAccountsNumber(COA_KEYS.VAT_OUTPUT, "2100");
+const DASHBOARD_CASH_MIN = process.env.CASH_EQUIV_ACCOUNT_NO_MIN || "1100";
+const DASHBOARD_CASH_MAX = process.env.CASH_EQUIV_ACCOUNT_NO_MAX || "1199";
 
 export interface DashboardParams {
   period?: 'MTD' | 'YTD'; // Month to Date or Year to Date
@@ -518,7 +524,7 @@ export class AccountingDashboardService {
           OR: [
             { accountName: { contains: "VAT Input" } },
             { accountName: { contains: "VAT Output" } },
-            { accountNo: { in: ["2100", "2110"] } },
+            { accountNo: { in: [DASHBOARD_VAT_INPUT_NO, DASHBOARD_VAT_OUTPUT_NO] } },
             {
               accountName: { contains: "VAT" },
               accountType: { in: ["Current Liability", "Current Asset"] },
@@ -724,9 +730,7 @@ export class AccountingDashboardService {
         revenueDelta = credit - debit;
       } else if (accountNoValue >= 5000 && accountNoValue <= 5999) {
         opexDelta = debit - credit;
-      } else if (accountNoValue >= 6100 && accountNoValue <= 6199) {
-        taxDelta = debit - credit;
-      } else if (accountNoValue >= 6200 && accountNoValue <= 6999) {
+      } else if (accountNoValue >= 6000 && accountNoValue <= 6999) {
         if (meta.accountType === "Expense") {
           belowDelta = -(debit - credit);
         } else {
@@ -1035,9 +1039,8 @@ export class AccountingDashboardService {
       if (account.accountType !== "Current Asset") return false;
       if (bankGLAccountIds.has(account.id)) return true;
       const name = account.accountName.toLowerCase();
-      const inLegacy = account.accountNo >= "1000" && account.accountNo < "1100";
-      const inCash = account.accountNo >= "1100" && account.accountNo <= "1199";
-      if (!inLegacy && !inCash) return false;
+      const inCash = account.accountNo >= DASHBOARD_CASH_MIN && account.accountNo <= DASHBOARD_CASH_MAX;
+      if (!inCash) return false;
       return (
         name.includes("cash") ||
         name.includes("petty") ||
@@ -1148,7 +1151,8 @@ export class AccountingDashboardService {
       }
     }
 
-    const portfolio1500Idx = fixedAssets.findIndex((a) => a.accountNo === "1500");
+    const portfolioAccountNo = configuredChartOfAccountsNumber(COA_KEYS.PORTFOLIO_INVESTMENT, "1502");
+    const portfolio1500Idx = fixedAssets.findIndex((a) => a.accountNo === portfolioAccountNo);
     const portfolio1501Idx = fixedAssets.findIndex((a) => a.accountNo === "1501");
     if (portfolio1500Idx >= 0 || portfolio1501Idx >= 0) {
       const combinedBalance =

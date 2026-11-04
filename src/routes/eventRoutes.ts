@@ -6,6 +6,14 @@ import multer from "multer";
 
 const router = express.Router();
 const upload = multer({ storage: multer.memoryStorage() });
+const rsvpVideoUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 50 * 1024 * 1024, files: 1 },
+  fileFilter: (_req, file, cb) => {
+    const valid = /\.(mp4|mov)$/i.test(file.originalname) && ["video/mp4", "video/quicktime"].includes(file.mimetype);
+    cb(valid ? null : new Error("Video must be an MP4 or MOV file"), valid);
+  },
+});
 
 // PUBLIC ROUTES - Must be defined BEFORE authentication middleware
 
@@ -46,7 +54,13 @@ const upload = multer({ storage: multer.memoryStorage() });
  *       404:
  *         description: Invalid invitation token
  */
+router.get("/rsvp/:invitationToken", eventController.getPublicRSVPDetails);
 router.post("/rsvp/:invitationToken", eventController.handleRSVP);
+router.post("/rsvp/:invitationToken/register-video", rsvpVideoUpload.single("video"), eventController.uploadPublicRegistrationVideo);
+router.post("/rsvp/:invitationToken/register", rsvpVideoUpload.single("video"), eventController.submitPublicRegistration);
+router.get("/rsvp/:invitationToken/open.gif", eventController.trackInvitationOpen);
+router.get("/rsvp/:invitationToken/click", eventController.trackInvitationClick);
+router.post("/rsvp/:invitationToken/click", eventController.trackInvitationClick);
 
 /**
  * @swagger
@@ -492,7 +506,7 @@ router.delete("/:id", eventController.deleteEvent);
  * /events/{eventId}/guests:
  *   post:
  *     summary: Add guests to an event
- *     description: Add one or more guests to an event. Invitation emails with unique RSVP links are automatically sent to all guests.
+ *     description: Add guests to an event and automatically send the Save the Date announcement. Official RSVP invitations are sent separately.
  *     tags: ['Events — Guests & RSVP (EventSync)']
  *     security:
  *       - bearerAuth: []
@@ -537,14 +551,19 @@ router.delete("/:id", eventController.deleteEvent);
  *         description: Unauthorized
  */
 router.post("/:eventId/guests", eventController.addGuests);
+router.post("/:eventId/guests/resend-invitations", eventController.resendInvitations);
+/** Send official RSVP invitations to guests without a successful prior send. */
+router.post("/:eventId/guests/send-invitations", eventController.sendOfficialInvitations);
+/** Retry Save the Date announcements for failed or pending guests. */
+router.post("/:eventId/guests/resend-announcements", eventController.resendAnnouncements);
 router.delete("/:eventId/guests", eventController.removeGuests);
 
 /**
  * @swagger
  * /events/{eventId}/guests/bulk-upload:
  *   post:
- *     summary: Bulk upload guests (CSV/XLSX or multi-line text) and send invitations
- *     description: Upload a CSV/XLSX file (or provide multi-line text) to create guests for an event and automatically send invitation emails with unique RSVP links. Validates presence of **email** and **phone** per row. Duplicate emails within the payload are deduped; guests already on the event are skipped.
+ *     summary: Bulk upload guests and send Save the Date announcements
+ *     description: Upload a CSV/XLSX file (or provide multi-line text) to create guests and automatically send the event announcement. Official RSVP invitations are sent separately by the organizer. Duplicate emails are skipped.
  *     tags: ['Events — Guests & RSVP (EventSync)']
  *     security:
  *       - bearerAuth: []
@@ -956,4 +975,4 @@ router.get("/:eventId/analytics", eventController.getEventAnalytics);
  */
 router.post("/:eventId/reports", eventController.generateEventReport);
 
-export default router; 
+export default router;

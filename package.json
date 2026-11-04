@@ -501,6 +501,7 @@
     "db:migrate:portfolio-fund-schema": "ts-node --transpile-only scripts/run-portfolio-fund-schema-migration.ts",
     "db:migrate:board-review-votes-agreement-links": "ts-node --transpile-only scripts/run-board-review-votes-and-agreement-links-migration.ts",
     "db:migrate:accounting-documents": "ts-node --transpile-only scripts/run-accounting-documents-migration.ts",
+    "db:migrate:accounting-expense-attachments": "ts-node --transpile-only -r dotenv/config scripts/run-accounting-expense-attachments-migration.ts",
     "db:migrate:timesheets-projects": "ts-node scripts/run-timesheets-projects-migration.ts",
     "db:migrate:payroll-v6-permissions": "ts-node --transpile-only -r dotenv/config scripts/run-payroll-v6-permissions-migration.ts",
     "db:migrate:procurement-approval-orphans": "ts-node --transpile-only -r dotenv/config scripts/run-procurement-approval-orphans-migration.ts",
@@ -512,13 +513,16 @@
     "db:migrate:procurement-registers": "ts-node --transpile-only -r dotenv/config scripts/run-procurement-registers-migration.ts",
     "db:migrate:procurement-rfq-award-backfill": "ts-node --transpile-only -r dotenv/config scripts/run-procurement-rfq-award-backfill.ts",
     "db:migrate:payroll-documents": "ts-node --transpile-only -r dotenv/config scripts/run-payroll-documents-migration.ts",
+    "db:migrate:payroll-reports": "ts-node --transpile-only -r dotenv/config scripts/run-payroll-reports-migration.ts",
     "db:migrate:payroll-v6-missing-tables": "ts-node --transpile-only -r dotenv/config scripts/create-payroll-v6-missing-tables.ts",
     "db:seed:fundraising-demo": "ts-node --transpile-only -r dotenv/config scripts/seed-fundraising-demo-dataset.ts",
     "db:seed:payroll-v6-baseline": "ts-node --transpile-only -r dotenv/config scripts/seed-payroll-v6-baseline.ts",
     "e2e:payroll-v6-lifecycle": "ts-node --transpile-only -r dotenv/config scripts/e2e-payroll-v6-lifecycle.ts",
     "db:seed:payroll-v6-history": "ts-node --transpile-only -r dotenv/config scripts/seed-payroll-v6-history.ts",
     "db:cleanup:fundraising-test-artefacts": "ts-node --transpile-only -r dotenv/config scripts/cleanup-fundraising-test-artefacts.ts",
-    "db:migrate:payroll-v6-audit-table": "ts-node --transpile-only -r dotenv/config scripts/run-payroll-v6-audit-table-migration.ts"
+    "db:migrate:payroll-v6-audit-table": "ts-node --transpile-only -r dotenv/config scripts/run-payroll-v6-audit-table-migration.ts",
+    "db:migrate:payroll-access-policies": "ts-node --transpile-only -r dotenv/config scripts/run-payroll-access-policies-migration.ts",
+    "db:migrate:payroll-configuration": "ts-node --transpile-only -r dotenv/config scripts/run-payroll-configuration-migrations.ts"
   },
   "keywords": [
     "erp",
@@ -534,7 +538,7 @@
   "description": "ERP System with Express, TypeScript, Prisma and MySQL - Focused on Accounting",
   "dependencies": {
     "@aws-sdk/client-s3": "^3.859.0",
-    "@prisma/client": "^6.7.0",
+    "@prisma/client": "^6.19.3",
     "@sentry/integrations": "^7.114.0",
     "@sentry/node": "^10.5.0",
     "@types/multer": "^2.0.0",
@@ -589,7 +593,7 @@
     "jest": "^29.7.0",
     "pdfkit": "^0.17.2",
     "prettier": "^3.5.3",
-    "prisma": "^6.7.0",
+    "prisma": "^6.19.3",
     "socket.io-client": "^4.8.3",
     "supertest": "^7.1.4",
     "ts-jest": "^29.4.1",

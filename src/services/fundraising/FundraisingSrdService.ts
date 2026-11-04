@@ -6,6 +6,7 @@ import { FundraisingIrError } from "./FundraisingIrError";
 import {
   FundraisingIrOpportunityService,
 } from "./FundraisingIrOpportunityService";
+import { FundraisingRequirementsService } from "./FundraisingRequirementsService";
 
 const INTERNAL_CONFIDENTIALITY = ["INTERNAL", "INTERNAL_NOTE"];
 const VALID_OPPORTUNITY_STATUSES = [
@@ -388,6 +389,10 @@ export class FundraisingSrdService {
       byStatus,
       byStage,
       amounts,
+      // Backward-compatible top-level metric used by the fundraising board/API
+      // contract. Keep the structured `amounts.weightedPipeline` value as the
+      // source of truth while exposing the stable summary field to clients.
+      weightedPipelineValue: amounts.weightedPipeline,
       commitmentTotals,
     };
   }
@@ -1752,7 +1757,10 @@ export class FundraisingSrdService {
     if (filters.status) where.status = filters.status;
     return prisma.fundraisingDdqCase.findMany({
       where,
-      include: { items: true, investor: { select: { id: true, legalName: true } } },
+      include: {
+        items: { include: { evidence: { orderBy: { createdAt: "desc" } } } },
+        investor: { select: { id: true, legalName: true } },
+      },
       orderBy: { updatedAt: "desc" },
     });
   }
@@ -1820,7 +1828,11 @@ export class FundraisingSrdService {
   static async getDdqCase(caseId: string) {
     const row = await prisma.fundraisingDdqCase.findUnique({
       where: { id: caseId },
-      include: { items: true, investor: true, template: true },
+      include: {
+        items: { include: { evidence: { orderBy: { createdAt: "desc" } } } },
+        investor: true,
+        template: true,
+      },
     });
     if (!row) throw FundraisingIrError.notFound("DDQ case not found", "DDQ_CASE_NOT_FOUND");
     return row;
@@ -1948,7 +1960,24 @@ export class FundraisingSrdService {
       include: { investor: true },
     });
     if (!row) throw FundraisingIrError.notFound("KYC case not found", "KYC_CASE_NOT_FOUND");
-    return row;
+    const [documents, livenessSessions, externalAuditLogs] = await Promise.all([
+      prisma.fundraisingDocument.findMany({
+        where: { sourceType: "FUNDRAISING_KYC", sourceId: caseId },
+        select: { id: true, name: true, category: true, fileName: true, mimeType: true, sha256: true, status: true, confidential: true, externalInvitationId: true, createdAt: true, updatedAt: true },
+        orderBy: { createdAt: "desc" },
+      }),
+      prisma.fundraisingKycLivenessSession.findMany({
+        where: { caseId },
+        select: { id: true, invitationId: true, status: true, evidenceRef: true, resultMetadata: true, expiresAt: true, createdAt: true, updatedAt: true },
+        orderBy: { createdAt: "desc" },
+      }),
+      prisma.fundraisingKycExternalAuditLog.findMany({
+        where: { caseId },
+        select: { id: true, invitationId: true, action: true, objectType: true, objectId: true, metadataJson: true, createdAt: true },
+        orderBy: { createdAt: "desc" },
+      }),
+    ]);
+    return { ...row, documents, livenessSessions, externalAuditLogs };
   }
 
   static async patchKycCase(userId: string, caseId: string, body: any, req?: any) {
@@ -2886,6 +2915,19 @@ export class FundraisingSrdService {
         return FundraisingSrdService.analyticsOwnerPerformance(filters);
       case "stage-ageing":
         return FundraisingSrdService.analyticsStageAgeing(filters);
+      case "ddq-export": {
+        const ddqCase = await prisma.fundraisingDdqCase.findFirst({
+          where: filters?.caseId ? { id: filters.caseId } : undefined,
+          orderBy: { updatedAt: "desc" },
+          select: { id: true },
+        });
+        if (!ddqCase) return { headers: [], rows: [], csv: "" };
+        return FundraisingRequirementsService.exportDdqCaseData(ddqCase.id);
+      }
+      case "documents-export":
+        return FundraisingRequirementsService.buildDocumentsCsvRows(filters);
+      case "audit-export":
+        return FundraisingRequirementsService.exportAuditLogData(filters);
       case "pipeline-summary":
       case "campaign-metrics":
         if (!filters.campaignId) {

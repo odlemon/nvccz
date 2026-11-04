@@ -10,6 +10,7 @@ import {
   assignNextAuditIdAndCreateJournal,
   createJournalEntryWithAuditSequence,
 } from './AuditTrailSequenceService';
+import { resolveChartOfAccountsKey, COA_KEYS } from '../config/chartOfAccountsMapping';
 
 export interface CreateCreditNoteParams {
   customerId?: string;
@@ -344,15 +345,17 @@ export class CreditNoteService {
     revenue: { id: string };
     vatOutput: { id: string } | null;
   }> {
-    const ar = await db.chartOfAccounts.findFirst({
+    const ar = await (async () => {
+      try { return await resolveChartOfAccountsKey(db, COA_KEYS.ACCOUNTS_RECEIVABLE); } catch (_) { return db.chartOfAccounts.findFirst({
       where: {
         isActive: true,
         OR: [
-          { accountNo: '1200' },
+          { accountNo: configuredChartOfAccountsNumber(COA_KEYS.ACCOUNTS_RECEIVABLE, '1200') },
           { accountType: 'Current Asset', accountName: { contains: 'Accounts Receivable' } }
         ]
       }
-    });
+    }); }
+    })();
     if (!ar) {
       throw new Error(
         'Accounts Receivable not found (e.g. 1200). Please configure chart of accounts.'

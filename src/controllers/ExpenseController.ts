@@ -4,8 +4,29 @@ import { AuthRequest } from "../middleware/authenticate";
 import ExpenseService, { CreateExpenseParams } from "../services/ExpenseService";
 import { parseDate } from "../utils/dateHelper";
 import { prisma } from "../utils/database";
+import { ExpenseBulkImportService } from "../services/ExpenseBulkImportService";
 
 export class ExpenseController {
+  async previewBulkImport(req: AuthRequest, res: Response) {
+    try {
+      if (!req.file?.buffer) return res.status(400).json({ success: false, message: "Choose an expense CSV or Excel file." });
+      const result = await ExpenseBulkImportService.preview(req.file.buffer, req.file.originalname);
+      return res.status(200).json({ success: true, data: result });
+    } catch (error: any) {
+      return res.status(error?.statusCode || 400).json({ success: false, message: error?.message || "Could not validate the expense file." });
+    }
+  }
+
+  async bulkImport(req: AuthRequest, res: Response) {
+    try {
+      if (!req.file?.buffer) return res.status(400).json({ success: false, message: "Choose an expense CSV or Excel file." });
+      const result = await ExpenseBulkImportService.import(req.file.buffer, req.file.originalname, req.user!.id);
+      return res.status(result.failed ? 207 : 201).json({ success: true, message: `${result.imported} expense(s) submitted for approval.`, data: result });
+    } catch (error: any) {
+      return res.status(error?.statusCode || 500).json({ success: false, message: error?.message || "Could not import expenses.", details: error?.details });
+    }
+  }
+
   /**
    * Create a new expense
    */
@@ -333,4 +354,4 @@ export class ExpenseController {
   }
 }
 
-export const expenseController = new ExpenseController(); 
+export const expenseController = new ExpenseController();

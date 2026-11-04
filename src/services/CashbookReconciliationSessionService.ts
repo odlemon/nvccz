@@ -4,6 +4,8 @@ import {
   CashbookEntryType,
 } from "@prisma/client";
 import { prisma } from "../utils/database";
+import PeriodLockService from "./PeriodLockService";
+import AuditService from "./AuditService";
 
 const BALANCE_EPS = 0.01;
 
@@ -348,6 +350,14 @@ export class CashbookReconciliationSessionService {
       { maxWait: 60000, timeout: 120000 }
     );
 
+    await AuditService.log({
+      userId: params.userId,
+      action: "CREATE",
+      entityType: "CashbookReconciliationSession",
+      entityId: newId,
+      newValues: { bankId: params.bankId, statementDate: params.statementDate, statementEndBalance: params.statementEndBalance, openingBalance: opening, reference: params.reference || null },
+    }).catch(() => null);
+
     return this.getById(newId);
   }
 
@@ -489,6 +499,15 @@ export class CashbookReconciliationSessionService {
       { maxWait: 60000, timeout: 120000 }
     );
 
+    await AuditService.log({
+      userId: params.userId,
+      action: "UPDATE",
+      entityType: "CashbookReconciliationSession",
+      entityId: params.sessionId,
+      oldValues: { statementDate: session.statementDate, statementEndBalance: num(session.statementEndBalance), openingBalance: num(session.openingBalance), reference: session.reference },
+      newValues: { statementDate: params.statementDate ?? session.statementDate, statementEndBalance: params.statementEndBalance ?? num(session.statementEndBalance), openingBalance: params.openingBalance ?? (session.openingBalance == null ? null : num(session.openingBalance)), reference: params.reference ?? session.reference, changedLines: params.lines?.length },
+    }).catch(() => null);
+
     return this.getById(params.sessionId);
   }
 
@@ -508,6 +527,13 @@ export class CashbookReconciliationSessionService {
     if (session.status !== CashbookReconciliationSessionStatus.DRAFT) {
       throw new Error("Only draft sessions can be finished");
     }
+    await PeriodLockService.assertModuleDateOpen({
+      moduleCode: "BANK",
+      accountingDate: session.statementDate,
+      userId: params.userId,
+      source: "API",
+      actionType: "FINISH_BANK_RECONCILIATION",
+    });
 
     const priorClosing = await this.getPriorClosingBalance(session.bankId, session.id);
     let opening = session.openingBalance != null ? num(session.openingBalance) : null;
@@ -599,7 +625,7 @@ export class CashbookReconciliationSessionService {
     return this.getById(params.sessionId);
   }
 
-  static async discard(params: { sessionId: string }) {
+  static async discard(params: { sessionId: string; userId: string }) {
     const session = await prisma.cashbookReconciliationSession.findUnique({
       where: { id: params.sessionId },
     });
@@ -626,6 +652,15 @@ export class CashbookReconciliationSessionService {
     },
       { maxWait: 60000, timeout: 120000 }
     );
+
+    await AuditService.log({
+      userId: params.userId,
+      action: "UPDATE",
+      entityType: "CashbookReconciliationSession",
+      entityId: params.sessionId,
+      oldValues: { status: "DRAFT" },
+      newValues: { status: "CANCELLED", discarded: true },
+    }).catch(() => null);
 
     return { id: params.sessionId, status: CashbookReconciliationSessionStatus.CANCELLED };
   }

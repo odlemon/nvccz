@@ -136,10 +136,12 @@ export class ProcurementRequisitionRulesService {
   }, when: "edit" | "submit") {
     const { planLinkPolicy } = await this.settings();
     if (!pr.planItemId) {
-      if (when === "submit" && planLinkPolicy === "REQUIRED" && !pr.exceptionType) {
-        throw new Error("This requisition must be linked to a line of an approved procurement plan, or carry an exception type (for example Unplanned).");
-      }
-      return { warnings: [] as string[] };
+      return {
+        warnings:
+          when === "submit" && planLinkPolicy === "REQUIRED"
+            ? ["This requisition is not linked to an annual procurement plan line."]
+            : ([] as string[]),
+      };
     }
     const c = await this.planLineConsumption(pr.planItemId, pr.id);
     if (!c) throw new Error("The linked procurement plan line no longer exists.");
@@ -203,7 +205,9 @@ export class ProcurementRequisitionRulesService {
     };
     const code = clean(pr.budgetCode);
     if (!code) {
-      fail("A budget code is required before the requisition can be submitted.");
+      // A requisition may be raised before Finance has assigned a budget code. Keep the
+      // omission visible to approvers, but do not block the operational request.
+      warnings.push("This requisition was submitted without a budget code.");
       return { warnings };
     }
     const year = String(new Date().getFullYear());

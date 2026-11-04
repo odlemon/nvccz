@@ -3,6 +3,7 @@ import { Request, Response } from "express";
 import { prisma } from "../utils/database";
 import { ResponseHelper } from "../utils/responseHelper";
 import JournalEntryService from "../services/JournalEntryService";
+import { reportingBucketAccountNo } from "../config/chartOfAccountsMapping";
 
 type PostJournalEntryBody = {
   date: string; // YYYY-MM-DD
@@ -45,10 +46,11 @@ export class AccountingApiController {
     }
 
     const accountNos = [...new Set(body.lines.map((l) => String(l.accountCode)).filter(Boolean))];
-    if (accountNos.includes("1000")) {
+    const reportingCashAccountNo = reportingBucketAccountNo();
+    if (accountNos.includes(reportingCashAccountNo)) {
       return ResponseHelper.error(
         res,
-        "Invalid accountCode: 1000 is a reporting bucket and cannot be posted to.",
+        `Invalid accountCode: ${reportingCashAccountNo} is a reporting bucket and cannot be posted to.`,
         undefined,
         400
       );

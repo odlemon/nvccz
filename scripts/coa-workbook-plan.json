@@ -1,0 +1,2227 @@
+{
+  "source": "C:\\Users\\lysp\\Downloads\\NVCCZ Chart-of-Accounts.xlsx",
+  "sourceSha256": "0eb52647d9d79d0e32d432912373c95c740a86287cd76d98120d62936917533b",
+  "expectedDatabase": "nvccz_prod",
+  "supplementalAccountsAuthorized": true,
+  "workbook": [
+    {
+      "accountNo": "4000",
+      "accountName": "Grant Income",
+      "accountType": "Revenue",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "CREDIT",
+      "parentNo": null,
+      "source": "Income Statement!A4:D4"
+    },
+    {
+      "accountNo": "4100",
+      "accountName": "Interest Income",
+      "accountType": "Revenue",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "CREDIT",
+      "parentNo": null,
+      "source": "Income Statement!A5:D5"
+    },
+    {
+      "accountNo": "4200",
+      "accountName": "Management Fees",
+      "accountType": "Revenue",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "CREDIT",
+      "parentNo": null,
+      "source": "Income Statement!A6:D6"
+    },
+    {
+      "accountNo": "4300",
+      "accountName": "Dividend Income",
+      "accountType": "Revenue",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "CREDIT",
+      "parentNo": null,
+      "source": "Income Statement!A7:D7"
+    },
+    {
+      "accountNo": "4400",
+      "accountName": "Fair Value Gains",
+      "accountType": "Revenue",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "CREDIT",
+      "parentNo": null,
+      "source": "Income Statement!A8:D8"
+    },
+    {
+      "accountNo": "5000",
+      "accountName": "Other OPEX",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": null,
+      "source": "Income Statement!A10:D10"
+    },
+    {
+      "accountNo": "5010",
+      "accountName": "Board Retainer Fees",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "5000",
+      "source": "Income Statement!A11:D11"
+    },
+    {
+      "accountNo": "5020",
+      "accountName": "Board Sitting Fees",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "5000",
+      "source": "Income Statement!A12:D12"
+    },
+    {
+      "accountNo": "5030",
+      "accountName": "Board Meetings Expenses",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "5000",
+      "source": "Income Statement!A13:D13"
+    },
+    {
+      "accountNo": "5040",
+      "accountName": "Board Members Accomodation",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "5000",
+      "source": "Income Statement!A14:D14"
+    },
+    {
+      "accountNo": "5050",
+      "accountName": "Rentals",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "5000",
+      "source": "Income Statement!A15:D15"
+    },
+    {
+      "accountNo": "5060",
+      "accountName": "Staff Fuel",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "5000",
+      "source": "Income Statement!A16:D16"
+    },
+    {
+      "accountNo": "5070",
+      "accountName": "Operational Fuel",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "5000",
+      "source": "Income Statement!A17:D17"
+    },
+    {
+      "accountNo": "5080",
+      "accountName": "Electricity",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "5000",
+      "source": "Income Statement!A18:D18"
+    },
+    {
+      "accountNo": "5090",
+      "accountName": "Security",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "5000",
+      "source": "Income Statement!A19:D19"
+    },
+    {
+      "accountNo": "5100",
+      "accountName": "Canteen",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "5000",
+      "source": "Income Statement!A20:D20"
+    },
+    {
+      "accountNo": "5110",
+      "accountName": "Server Subs",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "5000",
+      "source": "Income Statement!A21:D21"
+    },
+    {
+      "accountNo": "5120",
+      "accountName": "Office Supplies",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "5000",
+      "source": "Income Statement!A22:D22"
+    },
+    {
+      "accountNo": "5130",
+      "accountName": "Computer Supplies",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "5000",
+      "source": "Income Statement!A23:D23"
+    },
+    {
+      "accountNo": "5140",
+      "accountName": "Consultancy",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "5000",
+      "source": "Income Statement!A24:D24"
+    },
+    {
+      "accountNo": "5150",
+      "accountName": "Stationery",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "5000",
+      "source": "Income Statement!A25:D25"
+    },
+    {
+      "accountNo": "5160",
+      "accountName": "Staff Welfare",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "5000",
+      "source": "Income Statement!A26:D26"
+    },
+    {
+      "accountNo": "5170",
+      "accountName": "Cleaning Services",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "5000",
+      "source": "Income Statement!A27:D27"
+    },
+    {
+      "accountNo": "5180",
+      "accountName": "Payroll Services",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "5000",
+      "source": "Income Statement!A28:D28"
+    },
+    {
+      "accountNo": "5190",
+      "accountName": "Exchange Gains/Losses",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "5000",
+      "source": "Income Statement!A29:D29"
+    },
+    {
+      "accountNo": "5200",
+      "accountName": "Airtime and Data",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "5000",
+      "source": "Income Statement!A30:D30"
+    },
+    {
+      "accountNo": "5210",
+      "accountName": "Internet",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "5000",
+      "source": "Income Statement!A31:D31"
+    },
+    {
+      "accountNo": "5220",
+      "accountName": "Car hire",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "5000",
+      "source": "Income Statement!A32:D32"
+    },
+    {
+      "accountNo": "5230",
+      "accountName": "Other Expenses",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "5000",
+      "source": "Income Statement!A33:D33"
+    },
+    {
+      "accountNo": "5240",
+      "accountName": "Funeral Assistance",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "5000",
+      "source": "Income Statement!A34:D34"
+    },
+    {
+      "accountNo": "5250",
+      "accountName": "Repairs and maintenance-MV",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "5000",
+      "source": "Income Statement!A35:D35"
+    },
+    {
+      "accountNo": "5260",
+      "accountName": "Repairs and maintenance-Other",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "5000",
+      "source": "Income Statement!A36:D36"
+    },
+    {
+      "accountNo": "5270",
+      "accountName": "Depreciation",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "5000",
+      "source": "Income Statement!A37:D37"
+    },
+    {
+      "accountNo": "5280",
+      "accountName": "Newspapers",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "5000",
+      "source": "Income Statement!A38:D38"
+    },
+    {
+      "accountNo": "5290",
+      "accountName": "Canteen",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "5000",
+      "source": "Income Statement!A39:D39"
+    },
+    {
+      "accountNo": "5300",
+      "accountName": "Hospitality and Entertainment",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "5000",
+      "source": "Income Statement!A40:D40"
+    },
+    {
+      "accountNo": "5310",
+      "accountName": "CleanUp Campaign",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "5000",
+      "source": "Income Statement!A41:D41"
+    },
+    {
+      "accountNo": "5320",
+      "accountName": "Board Member Tools of Trade",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "5000",
+      "source": "Income Statement!A42:D42"
+    },
+    {
+      "accountNo": "5330",
+      "accountName": "IDF Expenses",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "5000",
+      "source": "Income Statement!A43:D43"
+    },
+    {
+      "accountNo": "5340",
+      "accountName": "Dividend Payment",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "5000",
+      "source": "Income Statement!A44:D44"
+    },
+    {
+      "accountNo": "5350",
+      "accountName": "Reimbursements",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "5000",
+      "source": "Income Statement!A45:D45"
+    },
+    {
+      "accountNo": "5360",
+      "accountName": "Bank Charges & IMTT",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "5000",
+      "source": "Income Statement!A46:D46"
+    },
+    {
+      "accountNo": "6000",
+      "accountName": "Salaries and Wages",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": null,
+      "source": "Income Statement!A49:D49"
+    },
+    {
+      "accountNo": "6010",
+      "accountName": "Gross Salaries",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "6000",
+      "source": "Income Statement!A50:D50"
+    },
+    {
+      "accountNo": "6020",
+      "accountName": "Other Employee Benefits",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "6000",
+      "source": "Income Statement!A51:D51"
+    },
+    {
+      "accountNo": "6030",
+      "accountName": "NSSA",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "6000",
+      "source": "Income Statement!A52:D52"
+    },
+    {
+      "accountNo": "6040",
+      "accountName": "PAYE",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "6000",
+      "source": "Income Statement!A53:D53"
+    },
+    {
+      "accountNo": "6050",
+      "accountName": "ZIMDEF",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "6000",
+      "source": "Income Statement!A54:D54"
+    },
+    {
+      "accountNo": "6060",
+      "accountName": "Standards Development Levy",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "6000",
+      "source": "Income Statement!A55:D55"
+    },
+    {
+      "accountNo": "7000",
+      "accountName": "Travel Expenses - Travel and Accomodation",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": null,
+      "source": "Income Statement!A57:D57"
+    },
+    {
+      "accountNo": "7010",
+      "accountName": "Legal",
+      "accountType": "Expenses",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "7000",
+      "source": "Income Statement!A58:D58"
+    },
+    {
+      "accountNo": "7020",
+      "accountName": "Investments",
+      "accountType": "Expenses",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "7000",
+      "source": "Income Statement!A59:D59"
+    },
+    {
+      "accountNo": "7030",
+      "accountName": "Finance",
+      "accountType": "Expenses",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "7000",
+      "source": "Income Statement!A60:D60"
+    },
+    {
+      "accountNo": "7040",
+      "accountName": "Administration",
+      "accountType": "Expenses",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "7000",
+      "source": "Income Statement!A61:D61"
+    },
+    {
+      "accountNo": "7050",
+      "accountName": "Board Members",
+      "accountType": "Expenses",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "7000",
+      "source": "Income Statement!A62:D62"
+    },
+    {
+      "accountNo": "7060",
+      "accountName": "CEO's Office",
+      "accountType": "Expenses",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "7000",
+      "source": "Income Statement!A63:D63"
+    },
+    {
+      "accountNo": "8000",
+      "accountName": "Training and Development",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": null,
+      "source": "Income Statement!A66:D66"
+    },
+    {
+      "accountNo": "8010",
+      "accountName": "Legal",
+      "accountType": "Expenses",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "8000",
+      "source": "Income Statement!A67:D67"
+    },
+    {
+      "accountNo": "8020",
+      "accountName": "Investments",
+      "accountType": "Expenses",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "8000",
+      "source": "Income Statement!A68:D68"
+    },
+    {
+      "accountNo": "8030",
+      "accountName": "Finance",
+      "accountType": "Expenses",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "8000",
+      "source": "Income Statement!A69:D69"
+    },
+    {
+      "accountNo": "8040",
+      "accountName": "Administration",
+      "accountType": "Expenses",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "8000",
+      "source": "Income Statement!A70:D70"
+    },
+    {
+      "accountNo": "8050",
+      "accountName": "Board Members",
+      "accountType": "Expenses",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "8000",
+      "source": "Income Statement!A71:D71"
+    },
+    {
+      "accountNo": "8060",
+      "accountName": "CEO's Office",
+      "accountType": "Expenses",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "8000",
+      "source": "Income Statement!A72:D72"
+    },
+    {
+      "accountNo": "9000",
+      "accountName": "Branding and Marketing",
+      "accountType": "Expense",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": null,
+      "source": "Income Statement!A74:D74"
+    },
+    {
+      "accountNo": "9010",
+      "accountName": "Branding and Designing",
+      "accountType": "Expenses",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "9000",
+      "source": "Income Statement!A75:D75"
+    },
+    {
+      "accountNo": "9020",
+      "accountName": "ZITF",
+      "accountType": "Expenses",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "9000",
+      "source": "Income Statement!A76:D76"
+    },
+    {
+      "accountNo": "9030",
+      "accountName": "Newspapers",
+      "accountType": "Expenses",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "9000",
+      "source": "Income Statement!A77:D77"
+    },
+    {
+      "accountNo": "9040",
+      "accountName": "Promotional Material & Advertising",
+      "accountType": "Expenses",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "9000",
+      "source": "Income Statement!A78:D78"
+    },
+    {
+      "accountNo": "9050",
+      "accountName": "Website services",
+      "accountType": "Expenses",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "9000",
+      "source": "Income Statement!A79:D79"
+    },
+    {
+      "accountNo": "9060",
+      "accountName": "Social Media Management",
+      "accountType": "Expenses",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "9000",
+      "source": "Income Statement!A80:D80"
+    },
+    {
+      "accountNo": "9070",
+      "accountName": "Sponsorship",
+      "accountType": "Expenses",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "9000",
+      "source": "Income Statement!A81:D81"
+    },
+    {
+      "accountNo": "9080",
+      "accountName": "NVCCZ Launch",
+      "accountType": "Expenses",
+      "financialStatement": "Income Statement",
+      "naturalBalance": "DEBIT",
+      "parentNo": "9000",
+      "source": "Income Statement!A82:D82"
+    },
+    {
+      "accountNo": "1000",
+      "accountName": "Land and Buildings",
+      "accountType": "Asset",
+      "financialStatement": "Balance sheet",
+      "naturalBalance": "DEBIT",
+      "parentNo": null,
+      "source": "Balance Sheet!A3:D3"
+    },
+    {
+      "accountNo": "1010",
+      "accountName": "Property, Plant and Equipment",
+      "accountType": "Asset",
+      "financialStatement": "Balance sheet",
+      "naturalBalance": "DEBIT",
+      "parentNo": null,
+      "source": "Balance Sheet!A4:D4"
+    },
+    {
+      "accountNo": "1200",
+      "accountName": "Other Assets",
+      "accountType": "Asset",
+      "financialStatement": "Balance sheet",
+      "naturalBalance": "DEBIT",
+      "parentNo": null,
+      "source": "Balance Sheet!A5:D5"
+    },
+    {
+      "accountNo": "1300",
+      "accountName": "Prepaid Expenses",
+      "accountType": "Asset",
+      "financialStatement": "Balance sheet",
+      "naturalBalance": "DEBIT",
+      "parentNo": null,
+      "source": "Balance Sheet!A6:D6"
+    },
+    {
+      "accountNo": "1310",
+      "accountName": "Inventory",
+      "accountType": "Asset",
+      "financialStatement": "Balance sheet",
+      "naturalBalance": "DEBIT",
+      "parentNo": null,
+      "source": "Balance Sheet!A7:D7"
+    },
+    {
+      "accountNo": "1320",
+      "accountName": "Debtors/Other Receivables",
+      "accountType": "Asset",
+      "financialStatement": "Balance sheet",
+      "naturalBalance": "DEBIT",
+      "parentNo": null,
+      "source": "Balance Sheet!A8:D8"
+    },
+    {
+      "accountNo": "1330",
+      "accountName": "Gold Coins Instruments",
+      "accountType": "Asset",
+      "financialStatement": "Balance sheet",
+      "naturalBalance": "DEBIT",
+      "parentNo": null,
+      "source": "Balance Sheet!A9:D9"
+    },
+    {
+      "accountNo": "1340",
+      "accountName": "Money-market Instruments",
+      "accountType": "Asset",
+      "financialStatement": "Balance sheet",
+      "naturalBalance": "DEBIT",
+      "parentNo": null,
+      "source": "Balance Sheet!A10:D10"
+    },
+    {
+      "accountNo": "1350",
+      "accountName": "Cash and Cash Equivalents",
+      "accountType": "Asset",
+      "financialStatement": "Balance sheet",
+      "naturalBalance": "DEBIT",
+      "parentNo": null,
+      "source": "Balance Sheet!A11:D11"
+    },
+    {
+      "accountNo": "1360",
+      "accountName": "NVF Instruments",
+      "accountType": "Asset",
+      "financialStatement": "Balance sheet",
+      "naturalBalance": "DEBIT",
+      "parentNo": null,
+      "source": "Balance Sheet!A12:D12"
+    },
+    {
+      "accountNo": "1370",
+      "accountName": "IDF Instruments",
+      "accountType": "Asset",
+      "financialStatement": "Balance sheet",
+      "naturalBalance": "DEBIT",
+      "parentNo": null,
+      "source": "Balance Sheet!A13:D13"
+    },
+    {
+      "accountNo": "2000",
+      "accountName": "Accounts payable",
+      "accountType": "Liability",
+      "financialStatement": "Balance sheet",
+      "naturalBalance": "CREDIT",
+      "parentNo": null,
+      "source": "Balance Sheet!A14:D14"
+    },
+    {
+      "accountNo": "2100",
+      "accountName": "Accrued Expenses",
+      "accountType": "Liability",
+      "financialStatement": "Balance sheet",
+      "naturalBalance": "CREDIT",
+      "parentNo": null,
+      "source": "Balance Sheet!A15:D15"
+    },
+    {
+      "accountNo": "2200",
+      "accountName": "IDF Fund",
+      "accountType": "Liability",
+      "financialStatement": "Balance sheet",
+      "naturalBalance": "CREDIT",
+      "parentNo": null,
+      "source": "Balance Sheet!A16:D16"
+    },
+    {
+      "accountNo": "3000",
+      "accountName": "Share Capital",
+      "accountType": "Equity",
+      "financialStatement": "Balance sheet",
+      "naturalBalance": "CREDIT",
+      "parentNo": null,
+      "source": "Balance Sheet!A17:D17"
+    },
+    {
+      "accountNo": "3100",
+      "accountName": "Retained earnings",
+      "accountType": "Equity",
+      "financialStatement": "Balance sheet",
+      "naturalBalance": "CREDIT",
+      "parentNo": null,
+      "source": "Balance Sheet!A18:D18"
+    }
+  ],
+  "mapping": [
+    {
+      "id": "cmtqwcdtk0000t67jkw0vms5o",
+      "before": {
+        "accountNo": "1000",
+        "accountName": "Cash and Cash Equivalents",
+        "accountType": "Current Asset",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "DEBIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Cash and Cash Equivalents",
+        "accountType": "Asset",
+        "financialStatement": "Balance sheet",
+        "naturalBalance": "DEBIT",
+        "accountNo": "1350",
+        "isActive": true,
+        "parentNo": null
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "workbook alignment"
+    },
+    {
+      "id": "cmtqwcdu30001t67jpmuvbcbs",
+      "before": {
+        "accountNo": "1010",
+        "accountName": "Petty Cash",
+        "accountType": "Current Asset",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "DEBIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Petty Cash",
+        "accountType": "Current Asset",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "DEBIT",
+        "accountNo": "1351",
+        "isActive": true,
+        "parentNo": "1350"
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "retain supplementary account"
+    },
+    {
+      "id": "cmtqwcdud0002t67j7u0gonzr",
+      "before": {
+        "accountNo": "1030",
+        "accountName": "Petty Cash / Cash Clearing",
+        "accountType": "Current Asset",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "DEBIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Petty Cash / Cash Clearing",
+        "accountType": "Current Asset",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "DEBIT",
+        "accountNo": "1352",
+        "isActive": true,
+        "parentNo": "1350"
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "retain supplementary account"
+    },
+    {
+      "id": "cmtqwcduq0003t67j5gitucfw",
+      "before": {
+        "accountNo": "1100",
+        "accountName": "Bank - Operating Account",
+        "accountType": "Current Asset",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "DEBIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Bank - Operating Account",
+        "accountType": "Current Asset",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "DEBIT",
+        "accountNo": "1353",
+        "isActive": true,
+        "parentNo": "1350"
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "retain supplementary account"
+    },
+    {
+      "id": "cmtqwcduz0004t67jhwwl3b6c",
+      "before": {
+        "accountNo": "1101",
+        "accountName": "VAT Input Recoverable",
+        "accountType": "Current Asset",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "DEBIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "VAT Input Recoverable",
+        "accountType": "Current Asset",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "DEBIT",
+        "accountNo": "1101",
+        "isActive": true,
+        "parentNo": "1320"
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "retain supplementary account"
+    },
+    {
+      "id": "19960c88-0d6d-40ac-bd0f-d92bf7a59822",
+      "before": {
+        "accountNo": "1125",
+        "accountName": "Accounts Receivable — LP Commitments",
+        "accountType": "Asset",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "DEBIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Accounts Receivable — LP Commitments",
+        "accountType": "Asset",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "DEBIT",
+        "accountNo": "1321",
+        "isActive": true,
+        "parentNo": "1320"
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "retain supplementary account"
+    },
+    {
+      "id": "cmtqwcdv80005t67jed3x3c6e",
+      "before": {
+        "accountNo": "1200",
+        "accountName": "Accounts Receivable",
+        "accountType": "Current Asset",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "DEBIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Debtors/Other Receivables",
+        "accountType": "Asset",
+        "financialStatement": "Balance sheet",
+        "naturalBalance": "DEBIT",
+        "accountNo": "1320",
+        "isActive": true,
+        "parentNo": null
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "workbook alignment"
+    },
+    {
+      "id": "cmtqwcdvj0006t67jr0772hj6",
+      "before": {
+        "accountNo": "1210",
+        "accountName": "Capital Contributions Receivable",
+        "accountType": "Current Asset",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "DEBIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Capital Contributions Receivable",
+        "accountType": "Current Asset",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "DEBIT",
+        "accountNo": "1322",
+        "isActive": true,
+        "parentNo": "1320"
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "retain supplementary account"
+    },
+    {
+      "id": "cmtr03ona0000n6ilm0v86er6",
+      "before": {
+        "accountNo": "1220",
+        "accountName": "Management Fee Receivable",
+        "accountType": "Current Asset",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "DEBIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Management Fee Receivable",
+        "accountType": "Current Asset",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "DEBIT",
+        "accountNo": "1323",
+        "isActive": true,
+        "parentNo": "1320"
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "retain supplementary account"
+    },
+    {
+      "id": "cmtqwcdvq0007t67j7m6so0la",
+      "before": {
+        "accountNo": "1300",
+        "accountName": "Prepayments",
+        "accountType": "Current Asset",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "DEBIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Prepaid Expenses",
+        "accountType": "Asset",
+        "financialStatement": "Balance sheet",
+        "naturalBalance": "DEBIT",
+        "accountNo": "1300",
+        "isActive": true,
+        "parentNo": null
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "workbook alignment"
+    },
+    {
+      "id": "0f7787ea-d5f1-4044-9b15-9673212180a3",
+      "before": {
+        "accountNo": "1502",
+        "accountName": "Investment Asset — Portfolio",
+        "accountType": "Asset",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "DEBIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Investment Asset — Portfolio",
+        "accountType": "Asset",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "DEBIT",
+        "accountNo": "1502",
+        "isActive": true,
+        "parentNo": null
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "retain supplementary account"
+    },
+    {
+      "id": "cmtqwcdvz0008t67j55rjidhi",
+      "before": {
+        "accountNo": "1510",
+        "accountName": "Office Equipment",
+        "accountType": "Fixed Asset",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "DEBIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Property, Plant and Equipment",
+        "accountType": "Asset",
+        "financialStatement": "Balance sheet",
+        "naturalBalance": "DEBIT",
+        "accountNo": "1010",
+        "isActive": true,
+        "parentNo": null
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "workbook alignment"
+    },
+    {
+      "id": "cmtqwce1u000vt67jtrf7ctmt",
+      "before": {
+        "accountNo": "1550",
+        "accountName": "Accumulated Depreciation",
+        "accountType": "Fixed Asset",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "DEBIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Accumulated Depreciation",
+        "accountType": "Contra-Asset",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "CREDIT",
+        "accountNo": "1550",
+        "isActive": true,
+        "parentNo": "1010"
+      },
+      "mergeIntoId": null,
+      "journalLines": 969,
+      "debit": "1574104.080",
+      "credit": "1632795.820",
+      "action": "retain supplementary account"
+    },
+    {
+      "id": "cmtqwcdw60009t67jox13sif0",
+      "before": {
+        "accountNo": "2000",
+        "accountName": "Accounts Payable",
+        "accountType": "Current Liability",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "CREDIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Accounts payable",
+        "accountType": "Liability",
+        "financialStatement": "Balance sheet",
+        "naturalBalance": "CREDIT",
+        "accountNo": "2000",
+        "isActive": true,
+        "parentNo": null
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "workbook alignment"
+    },
+    {
+      "id": "cmtqwcdwe000at67jz6wgsv2m",
+      "before": {
+        "accountNo": "2100",
+        "accountName": "VAT Output Payable",
+        "accountType": "Current Liability",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "CREDIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "VAT Output Payable",
+        "accountType": "Current Liability",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "CREDIT",
+        "accountNo": "2101",
+        "isActive": true,
+        "parentNo": null
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "retain supplementary account"
+    },
+    {
+      "id": "cmtqwcdwo000bt67jo0z59jv8",
+      "before": {
+        "accountNo": "2110",
+        "accountName": "VAT Input (clearing) / VAT Payable",
+        "accountType": "Current Liability",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "CREDIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "VAT Input (clearing) / VAT Payable",
+        "accountType": "Current Liability",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "CREDIT",
+        "accountNo": "2110",
+        "isActive": true,
+        "parentNo": null
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "retain supplementary account"
+    },
+    {
+      "id": "cmtqwcdx2000ct67jfs6rhn0b",
+      "before": {
+        "accountNo": "2150",
+        "accountName": "PAYE Payable",
+        "accountType": "Current Liability",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "CREDIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "PAYE Payable",
+        "accountType": "Current Liability",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "CREDIT",
+        "accountNo": "2150",
+        "isActive": true,
+        "parentNo": null
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "retain supplementary account"
+    },
+    {
+      "id": "cmtqwcdxb000dt67jkdb4ktbp",
+      "before": {
+        "accountNo": "2160",
+        "accountName": "NSSA / Pension Payable",
+        "accountType": "Current Liability",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "CREDIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "NSSA / Pension Payable",
+        "accountType": "Current Liability",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "CREDIT",
+        "accountNo": "2160",
+        "isActive": true,
+        "parentNo": null
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "retain supplementary account"
+    },
+    {
+      "id": "cmvgtmf53000fl9nl8rpfsma9",
+      "before": {
+        "accountNo": "2170",
+        "accountName": "Statutory Payments",
+        "accountType": "Current Liability",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "CREDIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Statutory Payments",
+        "accountType": "Current Liability",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "CREDIT",
+        "accountNo": "2170",
+        "isActive": true,
+        "parentNo": null
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "retain supplementary account"
+    },
+    {
+      "id": "cmvgtmf55000hl9nlioc7jisa",
+      "before": {
+        "accountNo": "2171",
+        "accountName": "ZIMDEF Payable",
+        "accountType": "Current Liability",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "CREDIT",
+        "parentId": "cmvgtmf53000fl9nl8rpfsma9"
+      },
+      "after": {
+        "accountName": "ZIMDEF Payable",
+        "accountType": "Current Liability",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "CREDIT",
+        "accountNo": "2171",
+        "isActive": true,
+        "parentNo": "2170"
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "retain supplementary account"
+    },
+    {
+      "id": "cmvgtmf57000jl9nlw8w9kv9o",
+      "before": {
+        "accountNo": "2172",
+        "accountName": "Standard Development Levy Payable",
+        "accountType": "Current Liability",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "CREDIT",
+        "parentId": "cmvgtmf53000fl9nl8rpfsma9"
+      },
+      "after": {
+        "accountName": "Standard Development Levy Payable",
+        "accountType": "Current Liability",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "CREDIT",
+        "accountNo": "2172",
+        "isActive": true,
+        "parentNo": "2170"
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "retain supplementary account"
+    },
+    {
+      "id": "cmvgtmf59000ll9nlic0z8mqe",
+      "before": {
+        "accountNo": "2173",
+        "accountName": "ZIMRA Payable",
+        "accountType": "Current Liability",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "CREDIT",
+        "parentId": "cmvgtmf53000fl9nl8rpfsma9"
+      },
+      "after": {
+        "accountName": "ZIMRA Payable",
+        "accountType": "Current Liability",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "CREDIT",
+        "accountNo": "2173",
+        "isActive": true,
+        "parentNo": "2170"
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "retain supplementary account"
+    },
+    {
+      "id": "cmvgtmf5c000nl9nlmwm5555a",
+      "before": {
+        "accountNo": "2174",
+        "accountName": "PAYE Payable",
+        "accountType": "Current Liability",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "CREDIT",
+        "parentId": "cmvgtmf53000fl9nl8rpfsma9"
+      },
+      "after": {
+        "accountName": "PAYE Payable",
+        "accountType": "Current Liability",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "CREDIT",
+        "accountNo": "2174",
+        "isActive": true,
+        "parentNo": "2170"
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "retain supplementary account"
+    },
+    {
+      "id": "2e2006dd-3ba0-41d7-9de3-746a8f2c4f08",
+      "before": {
+        "accountNo": "2210",
+        "accountName": "Corporate Tax Liabilities — ZIMRA",
+        "accountType": "Liability",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "CREDIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Corporate Tax Liabilities — ZIMRA",
+        "accountType": "Liability",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "CREDIT",
+        "accountNo": "2210",
+        "isActive": true,
+        "parentNo": null
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "retain supplementary account"
+    },
+    {
+      "id": "cmtqwcdxk000et67jilajk1vi",
+      "before": {
+        "accountNo": "2250",
+        "accountName": "Net Wages Payable",
+        "accountType": "Current Liability",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "CREDIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Net Wages Payable",
+        "accountType": "Current Liability",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "CREDIT",
+        "accountNo": "2250",
+        "isActive": true,
+        "parentNo": null
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "retain supplementary account"
+    },
+    {
+      "id": "cmuy7s5pa0000o90ix6wsv8tb",
+      "before": {
+        "accountNo": "2260",
+        "accountName": "Staff Claims Payable",
+        "accountType": "Current Liability",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "CREDIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Staff Claims Payable",
+        "accountType": "Current Liability",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "CREDIT",
+        "accountNo": "2260",
+        "isActive": true,
+        "parentNo": null
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "retain supplementary account"
+    },
+    {
+      "id": "cmtr03onk0001n6ilc8tcva1j",
+      "before": {
+        "accountNo": "2400",
+        "accountName": "Distributions Payable to LPs",
+        "accountType": "Current Liability",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "CREDIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Distributions Payable to LPs",
+        "accountType": "Current Liability",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "CREDIT",
+        "accountNo": "2400",
+        "isActive": true,
+        "parentNo": null
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "retain supplementary account"
+    },
+    {
+      "id": "fae54bb6-a102-44bf-97bd-70a39800c370",
+      "before": {
+        "accountNo": "3000",
+        "accountName": "Share Capital",
+        "accountType": "Equity",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "CREDIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Share Capital",
+        "accountType": "Equity",
+        "financialStatement": "Balance sheet",
+        "naturalBalance": "CREDIT",
+        "accountNo": "3000",
+        "isActive": true,
+        "parentNo": null
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "workbook alignment"
+    },
+    {
+      "id": "cmtqwcdxt000ft67jgbz7ce32",
+      "before": {
+        "accountNo": "3010",
+        "accountName": "Partners Capital - Uncalled",
+        "accountType": "Equity",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "CREDIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Partners Capital - Uncalled",
+        "accountType": "Equity",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "CREDIT",
+        "accountNo": "3010",
+        "isActive": true,
+        "parentNo": null
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "retain supplementary account"
+    },
+    {
+      "id": "f2781799-2fab-43e6-8015-5f094cd40ec8",
+      "before": {
+        "accountNo": "3050",
+        "accountName": "Share Premium — Capital in Excess of Par",
+        "accountType": "Equity",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "CREDIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Share Premium — Capital in Excess of Par",
+        "accountType": "Equity",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "CREDIT",
+        "accountNo": "3050",
+        "isActive": true,
+        "parentNo": null
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "retain supplementary account"
+    },
+    {
+      "id": "cmtqwcdy4000gt67jyqk6iqa0",
+      "before": {
+        "accountNo": "3100",
+        "accountName": "Retained Earnings",
+        "accountType": "Equity",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "CREDIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Retained earnings",
+        "accountType": "Equity",
+        "financialStatement": "Balance sheet",
+        "naturalBalance": "CREDIT",
+        "accountNo": "3100",
+        "isActive": true,
+        "parentNo": null
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "workbook alignment"
+    },
+    {
+      "id": "cmuzkh7av0006p28p5rtqpsa4",
+      "before": {
+        "accountNo": "3900",
+        "accountName": "Opening Balance Equity",
+        "accountType": "Equity",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "CREDIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Opening Balance Equity",
+        "accountType": "Equity",
+        "financialStatement": "Balance Sheet",
+        "naturalBalance": "CREDIT",
+        "accountNo": "3900",
+        "isActive": true,
+        "parentNo": null
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "retain supplementary account"
+    },
+    {
+      "id": "cmtqwcdye000ht67jszwnja0b",
+      "before": {
+        "accountNo": "4000",
+        "accountName": "Sales Revenue",
+        "accountType": "Revenue",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "CREDIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Sales Revenue",
+        "accountType": "Revenue",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "CREDIT",
+        "accountNo": "4001",
+        "isActive": true,
+        "parentNo": null
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "retain supplementary account"
+    },
+    {
+      "id": "cmtqwcdyr000it67jb9tya7ch",
+      "before": {
+        "accountNo": "4010",
+        "accountName": "Management Fee Revenue",
+        "accountType": "Revenue",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "CREDIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Management Fees",
+        "accountType": "Revenue",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "CREDIT",
+        "accountNo": "4200",
+        "isActive": true,
+        "parentNo": null
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "workbook alignment"
+    },
+    {
+      "id": "cmtqwcdyz000jt67j9lw4pp9b",
+      "before": {
+        "accountNo": "4020",
+        "accountName": "Performance Fee Revenue",
+        "accountType": "Revenue",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "CREDIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Performance Fee Revenue",
+        "accountType": "Revenue",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "CREDIT",
+        "accountNo": "4020",
+        "isActive": true,
+        "parentNo": null
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "retain supplementary account"
+    },
+    {
+      "id": "cmtqwcdz9000kt67j8if775tj",
+      "before": {
+        "accountNo": "4050",
+        "accountName": "Unrealized Foreign Exchange Gain/Loss",
+        "accountType": "Revenue",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "CREDIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Unrealized Foreign Exchange Gain/Loss",
+        "accountType": "Revenue",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "CREDIT",
+        "accountNo": "5191",
+        "isActive": true,
+        "parentNo": "5190"
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "retain supplementary account"
+    },
+    {
+      "id": "cmtr03onv0002n6ilau2x3su0",
+      "before": {
+        "accountNo": "4100",
+        "accountName": "Dividend Income",
+        "accountType": "Revenue",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "CREDIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Dividend Income",
+        "accountType": "Revenue",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "CREDIT",
+        "accountNo": "4300",
+        "isActive": true,
+        "parentNo": null
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "workbook alignment"
+    },
+    {
+      "id": "cmuzkh6wi0000p28pkm8uumgv",
+      "before": {
+        "accountNo": "5005",
+        "accountName": "Cost of Sales",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Cost of Sales",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "accountNo": "5005",
+        "isActive": true,
+        "parentNo": null
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "retain supplementary account"
+    },
+    {
+      "id": "cmtqwcdzh000lt67jfdzal9va",
+      "before": {
+        "accountNo": "5010",
+        "accountName": "Payroll Expense (Gross Pay)",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Gross Salaries",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "accountNo": "6010",
+        "isActive": true,
+        "parentNo": "6000"
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "workbook alignment"
+    },
+    {
+      "id": "cmtqwcdzp000mt67jwvdhx6y3",
+      "before": {
+        "accountNo": "5030",
+        "accountName": "Salaries and Wages",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Salaries and Wages",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "accountNo": "6000",
+        "isActive": true,
+        "parentNo": null
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "workbook alignment"
+    },
+    {
+      "id": "cmtqwce00000nt67jbj5s660l",
+      "before": {
+        "accountNo": "5060",
+        "accountName": "Marketing Expense",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Branding and Marketing",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "accountNo": "9000",
+        "isActive": true,
+        "parentNo": null
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "workbook alignment"
+    },
+    {
+      "id": "cmtqwce07000ot67ji0ldproz",
+      "before": {
+        "accountNo": "5070",
+        "accountName": "Travel and Accommodation",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Travel Expenses - Travel and Accomodation",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "accountNo": "7000",
+        "isActive": true,
+        "parentNo": null
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "workbook alignment"
+    },
+    {
+      "id": "cmtqwce0e000pt67j0xjtuxq4",
+      "before": {
+        "accountNo": "5090",
+        "accountName": "Other Operating Expenses",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Other OPEX",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "accountNo": "5000",
+        "isActive": true,
+        "parentNo": null
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "workbook alignment"
+    },
+    {
+      "id": "cmuzkh73m0003p28pyp9ssc5i",
+      "before": {
+        "accountNo": "5095",
+        "accountName": "Inventory Count Variance",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Inventory Count Variance",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "accountNo": "5095",
+        "isActive": true,
+        "parentNo": "5000"
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "retain supplementary account"
+    },
+    {
+      "id": "cmtqwce0l000qt67jdqzledk1",
+      "before": {
+        "accountNo": "5130",
+        "accountName": "Depreciation Expense",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Depreciation",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "accountNo": "5270",
+        "isActive": true,
+        "parentNo": "5000"
+      },
+      "mergeIntoId": null,
+      "journalLines": 969,
+      "debit": "1632795.820",
+      "credit": "1574104.080",
+      "action": "workbook alignment"
+    },
+    {
+      "id": "cmtqwce0t000rt67jtivat74w",
+      "before": {
+        "accountNo": "5200",
+        "accountName": "General Operating Expense",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Other Expenses",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "accountNo": "5230",
+        "isActive": true,
+        "parentNo": "5000"
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "workbook alignment"
+    },
+    {
+      "id": "7d9df693-cf2d-4e74-917e-836cd3584c57",
+      "before": {
+        "accountNo": "5500",
+        "accountName": "Corporate Tax Expense",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Corporate Tax Expense",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "accountNo": "5500",
+        "isActive": true,
+        "parentNo": null
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "retain supplementary account"
+    },
+    {
+      "id": "cmvgtmf3u0001l9nlz18gogiy",
+      "before": {
+        "accountNo": "5600",
+        "accountName": "Statutory Payroll Expenses",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Statutory Payroll Expenses",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "accountNo": "5600",
+        "isActive": false,
+        "parentNo": null
+      },
+      "mergeIntoId": "cmtqwcdzp000mt67jwvdhx6y3",
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "merge references and retire duplicate"
+    },
+    {
+      "id": "cmvgtmf3y0003l9nldc1uhju2",
+      "before": {
+        "accountNo": "5610",
+        "accountName": "Gross Salaries",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "parentId": "cmvgtmf3u0001l9nlz18gogiy"
+      },
+      "after": {
+        "accountName": "Gross Salaries",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "accountNo": "5610",
+        "isActive": false,
+        "parentNo": "5600"
+      },
+      "mergeIntoId": "cmtqwcdzh000lt67jfdzal9va",
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "merge references and retire duplicate"
+    },
+    {
+      "id": "cmvgtmf400005l9nluce4ipn4",
+      "before": {
+        "accountNo": "5620",
+        "accountName": "Other Employee Benefits",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "parentId": "cmvgtmf3u0001l9nlz18gogiy"
+      },
+      "after": {
+        "accountName": "Other Employee Benefits",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "accountNo": "6020",
+        "isActive": true,
+        "parentNo": "6000"
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "workbook alignment"
+    },
+    {
+      "id": "cmvgtmf4u0007l9nl4yk6h2lt",
+      "before": {
+        "accountNo": "5630",
+        "accountName": "NSSA Expense",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "parentId": "cmvgtmf3u0001l9nlz18gogiy"
+      },
+      "after": {
+        "accountName": "NSSA",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "accountNo": "6030",
+        "isActive": true,
+        "parentNo": "6000"
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "workbook alignment"
+    },
+    {
+      "id": "cmvgtmf4x0009l9nlra5ie0xq",
+      "before": {
+        "accountNo": "5640",
+        "accountName": "PAYE Expense",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "parentId": "cmvgtmf3u0001l9nlz18gogiy"
+      },
+      "after": {
+        "accountName": "PAYE",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "accountNo": "6040",
+        "isActive": true,
+        "parentNo": "6000"
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "workbook alignment"
+    },
+    {
+      "id": "cmvgtmf4z000bl9nl02kgqboz",
+      "before": {
+        "accountNo": "5650",
+        "accountName": "ZIMDEF Expense",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "parentId": "cmvgtmf3u0001l9nlz18gogiy"
+      },
+      "after": {
+        "accountName": "ZIMDEF",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "accountNo": "6050",
+        "isActive": true,
+        "parentNo": "6000"
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "workbook alignment"
+    },
+    {
+      "id": "cmvgtmf51000dl9nlddzgpsty",
+      "before": {
+        "accountNo": "5660",
+        "accountName": "Standard Development Levy Expense",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "parentId": "cmvgtmf3u0001l9nlz18gogiy"
+      },
+      "after": {
+        "accountName": "Standards Development Levy",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "accountNo": "6060",
+        "isActive": true,
+        "parentNo": "6000"
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "workbook alignment"
+    },
+    {
+      "id": "cmtqwce12000st67jdt87q9vu",
+      "before": {
+        "accountNo": "6000",
+        "accountName": "Foreign Exchange Gain/Loss",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Exchange Gains/Losses",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "accountNo": "5190",
+        "isActive": true,
+        "parentNo": "5000"
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "workbook alignment"
+    },
+    {
+      "id": "cmtqwce1b000tt67jfhrxgdm8",
+      "before": {
+        "accountNo": "6050",
+        "accountName": "Foreign Exchange Loss",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Foreign Exchange Loss",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "accountNo": "5192",
+        "isActive": true,
+        "parentNo": "5190"
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "retain supplementary account"
+    },
+    {
+      "id": "cmtqwce1k000ut67j4f63xduq",
+      "before": {
+        "accountNo": "6095",
+        "accountName": "Rounding Variance",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "parentId": "NULL"
+      },
+      "after": {
+        "accountName": "Rounding Variance",
+        "accountType": "Expense",
+        "financialStatement": "Income Statement",
+        "naturalBalance": "DEBIT",
+        "accountNo": "6095",
+        "isActive": true,
+        "parentNo": "5000"
+      },
+      "mergeIntoId": null,
+      "journalLines": 0,
+      "debit": "0.000",
+      "credit": "0.000",
+      "action": "retain supplementary account"
+    }
+  ]
+}

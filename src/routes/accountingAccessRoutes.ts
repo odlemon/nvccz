@@ -5,6 +5,7 @@
  *  in Admin; this is the review. Mounted behind the Accounting access guard (read keys). */
 import express from "express";
 import { authenticate } from "../middleware/authenticate";
+import { requirePermission } from "../middleware/permissionAuth";
 import { prisma } from "../utils/database";
 import { userHasEffectivePermission, isModulePrivilegedUser } from "../config/cfoModulePermissions";
 import { ACC } from "../config/accountingAccess";
@@ -12,6 +13,7 @@ import { isExternalPortalUser } from "../utils/portalAuth";
 
 const router = express.Router();
 router.use(authenticate);
+router.use(requirePermission(ACC.ACCESS));
 
 export const ACCESS_KEYS: Array<{ key: string; label: string; allows: string }> = [
   { key: ACC.VIEW, label: "View accounting", allows: "Read the accounting pages and records" },

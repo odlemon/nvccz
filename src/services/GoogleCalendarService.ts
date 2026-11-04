@@ -1,6 +1,7 @@
 // @ts-nocheck
 import { google } from 'googleapis';
 import { OAuth2Client } from 'google-auth-library';
+import { getEventsPortalUrl } from "../utils/eventsPortal";
 
 export interface GoogleCalendarEvent {
   id?: string;
@@ -224,7 +225,7 @@ export class GoogleCalendarService {
    */
   generateRSVPLink(eventId: string, attendeeEmail: string): string {
     // This would typically be a custom RSVP page that handles the response
-    return `${process.env.EVENTS_PORTAL_URL || 'http://app.kyntaro.com'}/events/${eventId}/rsvp?email=${encodeURIComponent(attendeeEmail)}`;
+    return `${getEventsPortalUrl()}/events/${eventId}/rsvp?email=${encodeURIComponent(attendeeEmail)}`;
   }
 
   /**

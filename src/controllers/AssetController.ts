@@ -322,20 +322,25 @@ export class AssetController {
         return;
       }
 
-      const { assetId } = req.params;
-      const { period } = req.body;
+      const assetId = req.params.assetId || req.params.id;
+      const { period, depreciationDate } = req.body;
 
-      if (!period) {
+      if (typeof period !== 'string' || !/^\d{4}-(0[1-9]|1[0-2])$/.test(period)) {
         res.status(400).json({
           error: 'Missing required field: period (YYYY-MM format)'
         });
         return;
       }
 
+      if (depreciationDate && (typeof depreciationDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(depreciationDate) || Number.isNaN(parseDate(depreciationDate).getTime()))) {
+        res.status(400).json({ error: 'Depreciation date must be a valid date (YYYY-MM-DD)' });
+        return;
+      }
       const depreciationRecord = await AssetService.calculateDepreciation({
         assetId,
         period,
-        createdById: userId
+        createdById: userId,
+        ...(depreciationDate ? { asOfDate: parseDate(depreciationDate) } : {}),
       });
 
       res.status(201).json({

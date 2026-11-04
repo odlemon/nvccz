@@ -10,6 +10,8 @@ import expenseClaimRoutes from "./routes/expenseClaimRoutes"
 import receivablesRoutes from "./routes/receivablesRoutes";
 import { startAccountingJobScheduler } from "./services/AccountingJobService";
 import { accountingAccessGuard } from "./middleware/accountingAccessGuard";
+import { authenticate } from "./middleware/authenticate";
+import { denyMarketingOfficerFromPerformance } from "./middleware/performanceModuleAccessGuard";
 import "./utils/multerContext"; // must load before any route file builds an upload middleware
 import express from "express"
 import { VendorComplianceJobService } from "./services/VendorComplianceJobService";
@@ -142,6 +144,7 @@ import lpPortalCronRoutes from "./routes/lpPortalCronRoutes"
 import investmentMemoRoutes from "./routes/investmentMemoRoutes"
 import capTableRoutes from "./routes/capTableRoutes"
 import fundraisingRoutes from "./routes/fundraisingRoutes"
+import fundraisingKycPublicRoutes from "./routes/fundraisingKycPublicRoutes"
 import investorRoutes from "./routes/investorRoutes"
 import quarterlyStatementRoutes from "./routes/quarterlyStatementRoutes"
 import dealExecutionPackRoutes from "./routes/dealExecutionPackRoutes"
@@ -275,6 +278,7 @@ app.use(cors({
       // Localhost / dev
       "http://localhost:3000",
       "http://localhost:3001",
+      "http://localhost:3002",
       "http://localhost:3110",
       // A second set of portal instances, for running a test pass without disturbing the
       // default 3001/3110 pair. See scripts/run-portal-dev.mjs --port/--dist.
@@ -285,8 +289,11 @@ app.use(cors({
       // Vendor (supplier) and events portals, the standalone builds run by scripts/run-portal-dev.mjs
       "http://localhost:3140",
       "http://localhost:3150",
+      // Dedicated Performance worktree UI.
+      "http://localhost:3162",
       "http://127.0.0.1:3000",
       "http://127.0.0.1:3001",
+      "http://127.0.0.1:3002",
       "http://127.0.0.1:3110",
       "http://127.0.0.1:3201",
       "http://127.0.0.1:3210",
@@ -294,6 +301,7 @@ app.use(cors({
       "http://127.0.0.1:3130",
       "http://127.0.0.1:3140",
       "http://127.0.0.1:3150",
+      "http://127.0.0.1:3162",
       "http://k8cgsgsckswkkkgo0k4sko84.31.220.82.129.sslip.io",
       "http://yoogo0gw888okwwsgk0s88og.31.220.82.129.sslip.io",
       "http://rk0kkk0wok0c4c8s48wc04k0.31.220.82.129.sslip.io",
@@ -345,6 +353,7 @@ app.use(cors({
     'Idempotency-Key',
     'If-Match',
     'X-Request-Id',
+    'X-Client-Application',
     'X-Depreciation-Cron-Secret',
     'X-Reporting-Reminders-Cron-Secret',
   ],
@@ -473,11 +482,14 @@ app.use(async (req, res, next) => {
 import { attachRequestMeta } from "./middleware/requestMeta"
 app.use(attachRequestMeta)
 
-// SRD §33: audit history is read-only for everyone. No route writes, edits or deletes an audit entry, and any attempt to
-// (PUT / PATCH / DELETE / POST on an audit path) is refused here before it reaches a controller.
+// SRD §33: audit history is append-only. General audit write routes are refused here; the one
+// permission-checked Payroll export endpoint below may append an export event to its separate
+// Payroll audit ledger. No caller can edit or delete existing audit entries.
 app.use((req, res, next) => {
   if (["GET", "HEAD", "OPTIONS"].includes(req.method)) return next();
-  if (/(^|\/)audit([-_](logs?|events?|trail|entries))?(\/|$)/i.test(req.path.replace(/^\/api/i, ""))) {
+  const auditPath = req.path.replace(/^\/api/i, "");
+  const payrollAuditExportAppend = req.method === "POST" && /^\/payroll\/audit\/export\/?$/i.test(auditPath);
+  if (!payrollAuditExportAppend && /(^|\/)audit([-_](logs?|events?|trail|entries))?(\/|$)/i.test(auditPath)) {
     return res.status(405).json({ success: false, code: "AUDIT_IMMUTABLE", message: "Audit history is immutable: entries cannot be created, edited or deleted through the API." });
   }
   next();
@@ -795,6 +807,9 @@ app.use("/api/audit-logs", auditRoutes)
 app.use("/api/system-audit-log", systemAuditLogRoutes)
 
 // Performance Management routes
+// Shared task/KPI activity APIs also back Performance; close these paths before
+// the routers so every endpoint is protected, including direct API requests.
+app.use(["/api/performance", "/api/performance-reviews", "/api/tasks", "/api/activities", "/api/kpis", "/api/activity-logs"], authenticate, denyMarketingOfficerFromPerformance)
 app.use("/api/performance/goals", performanceGoalRoutes)
 app.use("/api/performance/fpa-integration", performanceFpaIntegrationRoutes)
 app.use("/api/performance/etl", performanceETLRoutes)
@@ -884,6 +899,7 @@ app.use("/api/cron/lp-portal", lpPortalCronRoutes)
 app.use("/api/investment-memos", investmentMemoRoutes)
 app.use("/api/cap-table", capTableRoutes)
 app.use("/api/fundraising", fundraisingRoutes)
+app.use("/api/public/fundraising-kyc", fundraisingKycPublicRoutes)
 app.use("/api/investors", investorRoutes)
 app.use("/api/quarterly-statements", quarterlyStatementRoutes)
 app.use("/api/deal-execution-packs", dealExecutionPackRoutes)
@@ -945,7 +961,6 @@ const startServer = async (): Promise<void> => {
     
     while (retries > 0 && !connected) {
       try {
-        await prisma.$connect();
         connected = await checkDatabaseConnection();
         
         if (connected) {

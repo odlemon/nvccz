@@ -11,6 +11,7 @@ import { naturalBalanceForAccountType } from '../utils/chartOfAccountsNaturalBal
 import { validateChartAccountNumberForType } from '../utils/chartOfAccountsNumberRange';
 import { bulkImportChartOfAccountsFromBuffer } from '../services/ChartOfAccountsBulkValidateService';
 import { isModulePrivilegedUser } from '../config/cfoModulePermissions';
+import { reportingBucketAccountNo } from '../config/chartOfAccountsMapping';
 import {
   applyChartOfAccountsUpdate,
   hasChartOfAccountsUpdatableField,
@@ -168,7 +169,7 @@ export class ChartOfAccountsController {
       // Reporting bucket: keep visible in COA list, but exclude from "posting" pickers.
       // Frontend should call: GET /api/accounting/chart-of-accounts?forPosting=true
       if (forPosting === 'true') {
-        where.NOT = [{ accountNo: '1000' }];
+        where.NOT = [{ accountNo: reportingBucketAccountNo() }];
       }
 
       const chartOfAccounts = await prisma.chartOfAccounts.findMany({
@@ -456,4 +457,4 @@ export class ChartOfAccountsController {
       next(error);
     }
   }
-} 
+}

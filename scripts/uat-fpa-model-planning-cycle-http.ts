@@ -597,6 +597,28 @@ async function main() {
         });
       }
     }
+
+    const existingPriceDriver = await prisma.planningDriver.findFirst({
+      where: { modelId, code: "PRICE", versionId: publishedVersionId, scenarioId },
+      select: { id: true },
+    });
+    if (!existingPriceDriver) {
+      await prisma.planningDriver.create({
+        data: {
+          modelId,
+          versionId: publishedVersionId,
+          scenarioId,
+          code: "PRICE",
+          name: "Synthetic price driver",
+          category: "REVENUE",
+          value: 11.8,
+          unit: "USD",
+          confidence: "MEDIUM",
+          spreadingMethod: "PRIOR_YEAR",
+          createdById: adminId,
+        },
+      });
+    }
   }
 
   const workingVer = await prisma.planningVersion.findFirst({

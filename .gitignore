@@ -38,6 +38,12 @@ yarn-error.log*
 
 # prisma
 /prisma/migrations
+!/prisma/migrations/
+/prisma/migrations/*
+!/prisma/migrations/20261022120000_event_invitation_tracking/
+!/prisma/migrations/20261022120000_event_invitation_tracking/migration.sql
+!/prisma/migrations/20261022130000_event_announcement_tracking/
+!/prisma/migrations/20261022130000_event_announcement_tracking/migration.sql
 /prisma/*.db
 /prisma/*.db-journal
 

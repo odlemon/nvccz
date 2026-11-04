@@ -61,6 +61,8 @@ import { PrismaClient } from "@prisma/client";
 
 const prisma = new PrismaClient() as any;
 const CHECK_ONLY = process.argv.includes("--check");
+const ROLE_NAME_ARG_INDEX = process.argv.indexOf("--role-name");
+const TARGET_ROLE_NAME = ROLE_NAME_ARG_INDEX >= 0 ? process.argv[ROLE_NAME_ARG_INDEX + 1] : null;
 
 const SELF_SERVICE_KEY = "accounting.timesheets.view";
 const MANAGE_KEY = "accounting.timesheets.manage";
@@ -162,6 +164,17 @@ const MANAGER_ROLES = new Set([
   "IT Manager",
   "Fund Manager",
   "Portfolio Manager",
+  // M&E owns performance measurement workflows and must be able to update
+  // scoped goals/tasks and maintain the evidence registers exposed to the role.
+  "Monitoring & Evaluation Officer",
+]);
+
+// Marketing staff are not performance-management users. They may retain
+// self-service/timesheet access, but must not receive the Performance menu or
+// any Performance page/action grant through this migration.
+const PERFORMANCE_EXCLUDED_ROLES = new Set([
+  "Marketing Officer",
+  "Marketing Member",
 ]);
 
 /** Local scratch roles created by verification runs — never granted anything. */
@@ -191,14 +204,18 @@ function appendPermission(permissions: unknown, key: string): any[] {
   let excluded = 0;
 
   for (const role of roles) {
+    if (TARGET_ROLE_NAME && role.name !== TARGET_ROLE_NAME) continue;
     if (EXTERNAL_ROLES.has(role.name) || isScratchRole(role.name)) {
       excluded++;
       continue;
     }
 
     const have = permNames(role.permissions);
-    const wanted = [SELF_SERVICE_KEY, ...PERFORMANCE_VIEW_KEYS];
-    if (MANAGER_ROLES.has(role.name)) wanted.push(MANAGE_KEY, ...PERFORMANCE_MANAGE_KEYS);
+    const wanted = [SELF_SERVICE_KEY];
+    if (!PERFORMANCE_EXCLUDED_ROLES.has(role.name)) {
+      wanted.push(...PERFORMANCE_VIEW_KEYS);
+      if (MANAGER_ROLES.has(role.name)) wanted.push(MANAGE_KEY, ...PERFORMANCE_MANAGE_KEYS);
+    }
 
     const missing = wanted.filter((k) => !have.includes(k));
     if (missing.length === 0) {

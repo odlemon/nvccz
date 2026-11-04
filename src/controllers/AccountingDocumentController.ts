@@ -13,7 +13,8 @@ export class AccountingDocumentController {
    */
   static async list(req: Request, res: Response) {
     try {
-      const documents = await AccountingDocumentService.listAccountingDocuments();
+      const expenseId = req.query.expenseId ? String(req.query.expenseId) : undefined;
+      const documents = await AccountingDocumentService.listAccountingDocuments(expenseId);
       res.status(200).json({ success: true, data: documents });
     } catch (error: any) {
       res.status(400).json({ success: false, message: error.message });
@@ -37,6 +38,7 @@ export class AccountingDocumentController {
         return;
       }
       const category = String(req.body.category || 'General').slice(0, 64);
+      const expenseId = req.body.expenseId ? String(req.body.expenseId) : undefined;
       const { filePath, downloadURL } = await FirebaseStorageService.uploadAccountingDocument(
         file.buffer,
         file.originalname,
@@ -51,6 +53,7 @@ export class AccountingDocumentController {
         mimeType: file.mimetype,
         fileSizeBytes: file.size,
         uploadedById,
+        expenseId,
       });
       if (uploadedById) {
         const { default: AuditService } = await import('../services/AuditService');

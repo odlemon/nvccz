@@ -68,7 +68,7 @@ export class TaxReturnPackProvisionService {
         createdById: input.createdById,
       },
       include: {
-        forecastEntity: { select: { id: true, name: true, type: true } },
+        forecastEntity: { select: { id: true, name: true, type: true, isDefault: true, companyProfile: { select: { legalName: true } } } },
         fund: { select: { id: true, name: true } },
       },
     });
@@ -97,7 +97,7 @@ export class TaxReturnPackProvisionService {
         status: filters.status,
       },
       include: {
-        forecastEntity: { select: { id: true, name: true, type: true } },
+        forecastEntity: { select: { id: true, name: true, type: true, isDefault: true, companyProfile: { select: { legalName: true } } } },
         fund: { select: { id: true, name: true } },
       },
       orderBy: { updatedAt: "desc" },
@@ -108,7 +108,7 @@ export class TaxReturnPackProvisionService {
     const pack = await prisma.taxReturnPack.findUnique({
       where: { id: packId },
       include: {
-        forecastEntity: { select: { id: true, name: true, type: true, baseCurrency: true } },
+        forecastEntity: { select: { id: true, name: true, type: true, baseCurrency: true, isDefault: true, companyProfile: { select: { legalName: true } } } },
         fund: { select: { id: true, name: true } },
         reconciliationLines: { orderBy: { displayOrder: "asc" } },
         cgtLines: { orderBy: { createdAt: "asc" } },

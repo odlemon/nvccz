@@ -17,7 +17,7 @@ export const TASK_STAGE_OPTIONS = [
 
 function normaliseTeam(team: any): string[] {
   if (!team) return [];
-  if (Array.isArray(team)) return team.filter(Boolean);
+  if (Array.isArray(team)) return team.map((member) => String(typeof member === "string" ? member : member?.id ?? member?.userId ?? "")).filter(Boolean);
   if (typeof team === "string") {
     try {
       const parsed = JSON.parse(team);
@@ -260,11 +260,16 @@ async function resolveTaskAccess(taskId: string, actorId: string) {
   const roleName = String(actor.role?.name || actor.roleCode || "").toLowerCase();
   const actorDepartment = actor.userDepartment || actor.department?.name || null;
   const teamIds = normaliseTeam(task.team);
+  const taskMetadata = safeJsonParse<Record<string, unknown>>(task.taskMetadata, {});
+  const sharedIds = Array.isArray(taskMetadata.sharedWith) ? taskMetadata.sharedWith.map(String) : [];
   const canAccess =
     roleName === "admin" ||
     roleName === "ceo" ||
+    roleName === "super admin" ||
+    roleName === "superadmin" ||
     task.createdBy === actorId ||
     teamIds.includes(actorId) ||
+    sharedIds.includes(actorId) ||
     (!!task.department && !!actorDepartment && task.department === actorDepartment);
 
   if (!canAccess) {

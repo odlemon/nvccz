@@ -1,4 +1,5 @@
 import type { PrismaClient } from '@prisma/client';
+import { COA_KEYS, resolveChartOfAccountsKey } from './chartOfAccountsMapping';
 
 export type CashAndCashEquivalentsCoa = {
   id: string;
@@ -65,15 +66,13 @@ export async function resolveCashAndCashEquivalentsCoa(
     };
   }
 
-  const k1000 = await prisma.chartOfAccounts.findFirst({
-    where: { accountNo: '1000', isActive: true },
-  });
-  if (k1000) {
+  const mapped = await resolveChartOfAccountsKey(prisma, COA_KEYS.CASH_AND_CASH_EQUIVALENTS).catch(() => null);
+  if (mapped) {
     return {
-      id: k1000.id,
-      accountNo: k1000.accountNo,
-      accountName: k1000.accountName,
-      accountType: k1000.accountType,
+      id: mapped.id,
+      accountNo: mapped.accountNo,
+      accountName: mapped.accountName,
+      accountType: mapped.accountType,
     };
   }
 

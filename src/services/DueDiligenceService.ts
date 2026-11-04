@@ -66,17 +66,25 @@ export class DueDiligenceService {
         throw new Error('Application not found');
       }
 
-      if (application.currentStage !== 'SCREENING') {
-        throw new Error('Due diligence can only be initiated for applications in SCREENING stage. Current stage: ' + application.currentStage);
-      }
-
       // Check if due diligence already exists - prevent multiple due diligence reviews
       const existingDueDiligence = await prisma.dueDiligenceReview.findUnique({
-        where: { applicationId: params.applicationId }
+        where: { applicationId: params.applicationId },
+        include: {
+          application: true,
+          reviewer: {
+            select: { id: true, firstName: true, lastName: true, email: true }
+          }
+        }
       });
 
       if (existingDueDiligence) {
-        throw new Error('A due diligence review already exists for this application. Only one due diligence review is allowed per application.');
+        // Keep retries idempotent: a refresh/retry must not create a second review.
+        return existingDueDiligence as IDueDiligenceWithRelations;
+      }
+
+      const repairingActiveDueDiligence = application.currentStage === 'ACTIVE_DD';
+      if (application.currentStage !== 'SCREENING' && !repairingActiveDueDiligence) {
+        throw new Error('Due diligence can only be initiated for applications in SCREENING stage. Current stage: ' + application.currentStage);
       }
 
       // Create due diligence record
@@ -99,14 +107,17 @@ export class DueDiligenceService {
         }
       });
 
-      // Update application stage to ACTIVE_DD (UAT "Active DD" / active due diligence)
-      await prisma.application.update({
-        where: { id: params.applicationId },
-        data: {
-          currentStage: 'ACTIVE_DD',
-          screeningOutcome: 'ACTIVE_DD'
-        }
-      });
+      // SCREENING transitions to ACTIVE_DD; an already ACTIVE_DD application is
+      // repaired by creating the missing review without changing its stage.
+      if (!repairingActiveDueDiligence) {
+        await prisma.application.update({
+          where: { id: params.applicationId },
+          data: {
+            currentStage: 'ACTIVE_DD',
+            screeningOutcome: 'ACTIVE_DD'
+          }
+        });
+      }
 
       const appRow = await prisma.application.findUnique({
         where: { id: params.applicationId },
@@ -120,30 +131,33 @@ export class DueDiligenceService {
         dealReference: appRow?.dealReference ?? null
       });
 
-      // Create notification for applicant
-      await prisma.applicationNotification.create({
-        data: {
-          applicationId: params.applicationId,
-          recipientEmail: application.applicantEmail,
-          recipientPhone: application.applicantPhone,
-          notificationType: 'DUE_DILIGENCE_STARTED',
-          title: 'Due Diligence Started',
-          message: `Your application for ${application.businessName} has passed screening and entered active due diligence. We will conduct a thorough review and keep you updated.`
-        }
-      });
-
-      void EmailNotificationService.sendDueDiligenceStartedEmail({
-        applicantName: application.applicantName,
-        applicantEmail: application.applicantEmail,
-        businessName: application.businessName,
-        applicationId: application.id,
-        currentStage: 'ACTIVE_DD'
-      }).catch((err: any) => {
-        logger.error('Due diligence started applicant email failed', {
-          applicationId: params.applicationId,
-          error: err?.message
+      // A repair must not send a duplicate external notification. The original
+      // SCREENING -> ACTIVE_DD transition retains the existing notification.
+      if (!repairingActiveDueDiligence) {
+        await prisma.applicationNotification.create({
+          data: {
+            applicationId: params.applicationId,
+            recipientEmail: application.applicantEmail,
+            recipientPhone: application.applicantPhone,
+            notificationType: 'DUE_DILIGENCE_STARTED',
+            title: 'Due Diligence Started',
+            message: `Your application for ${application.businessName} has passed screening and entered active due diligence. We will conduct a thorough review and keep you updated.`
+          }
         });
-      });
+
+        void EmailNotificationService.sendDueDiligenceStartedEmail({
+          applicantName: application.applicantName,
+          applicantEmail: application.applicantEmail,
+          businessName: application.businessName,
+          applicationId: application.id,
+          currentStage: 'ACTIVE_DD'
+        }).catch((err: any) => {
+          logger.error('Due diligence started applicant email failed', {
+            applicationId: params.applicationId,
+            error: err?.message
+          });
+        });
+      }
 
       return dueDiligence;
     } catch (error: any) {

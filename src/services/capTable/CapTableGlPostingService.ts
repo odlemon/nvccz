@@ -1,6 +1,7 @@
 // @ts-nocheck
 import { prisma } from "../../utils/database";
 import { JournalEntryService } from "../JournalEntryService";
+import { reportingBucketAccountNo } from "../../config/chartOfAccountsMapping";
 
 export class CapTableGlPostingService {
   private static async getDefaultCurrencyId(): Promise<string> {
@@ -29,8 +30,8 @@ export class CapTableGlPostingService {
     lines: Array<{ accountCode: string; debitAmount: number; creditAmount: number; description?: string }>;
   }): Promise<string> {
     const accountNos = [...new Set(args.lines.map((l) => l.accountCode))];
-    if (accountNos.includes("1000")) {
-      throw new Error("Invalid accountCode: 1000 is a reporting bucket");
+    if (accountNos.includes(reportingBucketAccountNo())) {
+      throw new Error(`Invalid accountCode: ${reportingBucketAccountNo()} is a reporting bucket`);
     }
     const accounts = await prisma.chartOfAccounts.findMany({
       where: { accountNo: { in: accountNos }, isActive: true },

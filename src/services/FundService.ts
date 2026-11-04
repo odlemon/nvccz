@@ -276,7 +276,16 @@ export class FundService {
     }
     flows.push({ date: asOfDate, amount: Number(fund.remainingAmount) });
     flows.sort((a, b) => a.date.getTime() - b.date.getTime());
-    const grossIrr = calculateXirr(flows);
+    // An IRR is undefined until the fund has both a negative cash flow (capital
+    // actually paid in) and a positive value. Do not pass a one-sided or
+    // numerically unbounded result to DECIMAL(7,4).
+    const hasNegativeFlow = flows.some((flow) => flow.amount < 0);
+    const hasPositiveFlow = flows.some((flow) => flow.amount > 0);
+    const calculatedGrossIrr = hasNegativeFlow && hasPositiveFlow ? calculateXirr(flows) : null;
+    const grossIrr = calculatedGrossIrr != null && Number.isFinite(calculatedGrossIrr)
+      && Math.abs(calculatedGrossIrr) <= 999.9999
+      ? calculatedGrossIrr
+      : null;
 
     await prisma.fundPerformanceSnapshot.upsert({
       where: { fundId_asOfDate: { fundId, asOfDate } },

@@ -3,7 +3,7 @@ import express from "express";
 import { FundController } from "../controllers/FundController";
 import { CapitalCallController } from "../controllers/CapitalCallController";
 import { authenticate } from "../middleware/authenticate";
-import { authorize } from "../middleware/permissionAuth";
+import { requirePortfolioPermission } from "../middleware/permissionAuth";
 import multer from "multer";
 
 const router = express.Router();
@@ -56,7 +56,7 @@ const fundDocumentUpload = multer({
  *       400:
  *         description: Validation or create error
  */
-router.post("/", authenticate, authorize(["admin", "portfolio_mgr"]), FundController.createFund);
+router.post("/", authenticate, requirePortfolioPermission("funds", "create", ["admin", "portfolio_mgr"]), FundController.createFund);
 
 /**
  * @swagger
@@ -104,7 +104,7 @@ router.post("/", authenticate, authorize(["admin", "portfolio_mgr"]), FundContro
  *                     page: { type: integer, example: 1 }
  *                     totalPages: { type: integer, example: 1 }
  */
-router.get("/", authenticate, authorize(["admin", "fund_manager", "portfolio_mgr", "inv_analyst"]), FundController.getAllFunds);
+router.get("/", authenticate, requirePortfolioPermission("funds", "view", ["admin", "fund_manager", "portfolio_mgr", "inv_analyst"]), FundController.getAllFunds);
 
 /**
  * @swagger
@@ -134,29 +134,38 @@ router.get("/", authenticate, authorize(["admin", "fund_manager", "portfolio_mgr
  *                     totalRemainingAmount: { type: number, example: 45000000 }
  *                     totalDisbursedAmount: { type: number, example: 75000000 }
  */
-router.get("/statistics", authenticate, authorize(["admin", "fund_manager", "portfolio_mgr", "inv_analyst"]), FundController.getFundStatistics);
+router.get("/statistics", authenticate, requirePortfolioPermission("funds", "view", ["admin", "fund_manager", "portfolio_mgr", "inv_analyst"]), FundController.getFundStatistics);
 
 /**
  * Capital calls (LP drawdowns) — see Swagger tag **Capital Calls (LP drawdowns)** for schemas.
  */
-router.post("/:fundId/capital-calls", authenticate, CapitalCallController.initiate);
-router.get("/:fundId/capital-calls", authenticate, CapitalCallController.list);
-router.get("/:fundId/capital-calls/lp-summary", authenticate, CapitalCallController.lpSummary);
+router.post("/:fundId/capital-calls", authenticate, requirePortfolioPermission("capital_calls", "create"), CapitalCallController.initiate);
+router.post("/:fundId/capital-calls/preview", authenticate, requirePortfolioPermission("capital_calls", "create"), CapitalCallController.preview);
+router.put("/:fundId/capital-calls/:capitalCallId", authenticate, requirePortfolioPermission("capital_calls", "edit"), CapitalCallController.updateDraft);
+router.post("/:fundId/capital-calls/:capitalCallId/submit-for-approval", authenticate, requirePortfolioPermission("capital_calls", "create"), CapitalCallController.submitForApproval);
+router.post("/:fundId/capital-calls/:capitalCallId/approve", authenticate, requirePortfolioPermission("capital_calls", "approve"), CapitalCallController.approve);
+router.post("/:fundId/capital-calls/:capitalCallId/reject", authenticate, requirePortfolioPermission("capital_calls", "approve"), CapitalCallController.reject);
+router.post("/:fundId/capital-calls/:capitalCallId/activity", authenticate, requirePortfolioPermission("capital_calls", "edit"), CapitalCallController.addActivityNote);
+router.get("/:fundId/capital-calls", authenticate, requirePortfolioPermission("capital_calls", "view"), CapitalCallController.list);
+router.get("/:fundId/capital-calls/lp-summary", authenticate, requirePortfolioPermission("capital_calls", "view"), CapitalCallController.lpSummary);
 router.get(
   "/:fundId/capital-calls/:capitalCallId/allocations/:allocationId/notice",
   authenticate,
+  requirePortfolioPermission("capital_calls", "view"),
   CapitalCallController.getNoticeData
 );
-router.get("/:fundId/capital-calls/:capitalCallId", authenticate, CapitalCallController.getOne);
-router.post("/:fundId/capital-calls/:capitalCallId/send-notices", authenticate, CapitalCallController.sendNotices);
+router.get("/:fundId/capital-calls/:capitalCallId", authenticate, requirePortfolioPermission("capital_calls", "view"), CapitalCallController.getOne);
+router.post("/:fundId/capital-calls/:capitalCallId/send-notices", authenticate, requirePortfolioPermission("capital_calls", "approve"), CapitalCallController.sendNotices);
 router.get(
   "/:fundId/capital-calls/:capitalCallId/allocations/:allocationId/payments",
   authenticate,
+  requirePortfolioPermission("capital_calls", "view"),
   CapitalCallController.listAllocationPayments
 );
 router.post(
   "/:fundId/capital-calls/:capitalCallId/allocations/:allocationId/payments",
   authenticate,
+  requirePortfolioPermission("capital_calls", "edit"),
   CapitalCallController.recordPayment
 );
 
@@ -186,7 +195,7 @@ router.post(
  *       404:
  *         description: Fund not found
  */
-router.get("/:fundId", authenticate, authorize(["admin", "fund_manager", "portfolio_mgr", "inv_analyst"]), FundController.getFundById);
+router.get("/:fundId", authenticate, requirePortfolioPermission("funds", "view", ["admin", "fund_manager", "portfolio_mgr", "inv_analyst"]), FundController.getFundById);
 
 /**
  * @swagger
@@ -235,7 +244,7 @@ router.get("/:fundId", authenticate, authorize(["admin", "fund_manager", "portfo
  *       400:
  *         description: Update error
  */
-router.put("/:fundId", authenticate, authorize(["admin", "portfolio_mgr"]), FundController.updateFund);
+router.put("/:fundId", authenticate, requirePortfolioPermission("funds", "edit", ["admin", "portfolio_mgr"]), FundController.updateFund);
 
 /**
  * @swagger
@@ -247,7 +256,7 @@ router.put("/:fundId", authenticate, authorize(["admin", "portfolio_mgr"]), Fund
 router.get(
   "/:fundId/performance-snapshots",
   authenticate,
-  authorize(["admin", "fund_manager", "portfolio_mgr", "inv_analyst"]),
+  requirePortfolioPermission("funds", "view", ["admin", "fund_manager", "portfolio_mgr", "inv_analyst"]),
   FundController.getPerformanceSnapshots
 );
 
@@ -264,13 +273,13 @@ router.get(
 router.get(
   "/:fundId/documents",
   authenticate,
-  authorize(["admin", "fund_manager", "portfolio_mgr", "inv_analyst"]),
+  requirePortfolioPermission("funds", "view", ["admin", "fund_manager", "portfolio_mgr", "inv_analyst"]),
   FundController.listDocuments
 );
 router.post(
   "/:fundId/documents",
   authenticate,
-  authorize(["admin", "fund_manager", "portfolio_mgr", "inv_analyst"]),
+  requirePortfolioPermission("funds", "edit", ["admin", "fund_manager", "portfolio_mgr", "inv_analyst"]),
   fundDocumentUpload.single("file"),
   FundController.uploadDocument
 );
@@ -300,7 +309,7 @@ router.post(
  *                 data: { $ref: '#/components/schemas/Fund' }
  *                 message: { type: string, example: 'Fund closed successfully' }
  */
-router.post("/:fundId/close", authenticate, authorize(["admin", "portfolio_mgr"]), FundController.closeFund);
+router.post("/:fundId/close", authenticate, requirePortfolioPermission("funds", "approve", ["admin", "portfolio_mgr"]), FundController.closeFund);
 
 /**
  * @swagger
@@ -329,7 +338,7 @@ router.post("/:fundId/close", authenticate, authorize(["admin", "portfolio_mgr"]
  *                   type: array
  *                   items: { $ref: '#/components/schemas/Fund' }
  */
-router.get("/industry/:industry", authenticate, authorize(["admin", "fund_manager", "portfolio_mgr", "inv_analyst"]), FundController.getFundsByIndustry);
+router.get("/industry/:industry", authenticate, requirePortfolioPermission("funds", "view", ["admin", "fund_manager", "portfolio_mgr", "inv_analyst"]), FundController.getFundsByIndustry);
 
 /**
  * @swagger
@@ -357,7 +366,7 @@ router.get("/industry/:industry", authenticate, authorize(["admin", "fund_manage
  *                   type: array
  *                   items: { $ref: '#/components/schemas/Fund' }
  */
-router.get("/status/:status", authenticate, authorize(["admin", "fund_manager", "portfolio_mgr", "inv_analyst"]), FundController.getFundsByStatus);
+router.get("/status/:status", authenticate, requirePortfolioPermission("funds", "view", ["admin", "fund_manager", "portfolio_mgr", "inv_analyst"]), FundController.getFundsByStatus);
 
 /**
  * @swagger
@@ -394,7 +403,7 @@ router.get("/status/:status", authenticate, authorize(["admin", "fund_manager", 
 router.get(
   "/balance/:minBalance/:maxBalance",
   authenticate,
-  authorize(["admin", "fund_manager", "portfolio_mgr", "inv_analyst"]),
+  requirePortfolioPermission("funds", "view", ["admin", "fund_manager", "portfolio_mgr", "inv_analyst"]),
   FundController.getFundsByAvailableBalance
 );
 

@@ -20,6 +20,8 @@ import { prisma } from "../../utils/database";
 export type RateResult = { rate: number; date: string; source: string; method: "IDENTITY" | "DIRECT" | "INVERSE" | "CROSS"; via?: string; ageDays: number };
 
 const day = (d: Date) => d.toISOString().slice(0, 10);
+const ZIG_CURRENCIES = new Set(["ZIG", "ZWG", "ZWL"]);
+const ASK_QUOTE_SOURCES = new Set(["ZIMRATE_ASK", "MANUAL_ASK"]);
 
 export class FxService {
   static async settings(client: any = prisma) {
@@ -48,6 +50,8 @@ export class FxService {
     if (!fromId || !toId) return null;
     const row: any = await client.exchangeRate.findFirst({ where: { fromCurrencyId: fromId, toCurrencyId: toId, isActive: true, date: { lte: at } }, orderBy: { date: "desc" } });
     if (!row) return null;
+    const usdZigPair = (String(fromCode).toUpperCase() === "USD" && ZIG_CURRENCIES.has(String(toCode).toUpperCase())) || (String(toCode).toUpperCase() === "USD" && ZIG_CURRENCIES.has(String(fromCode).toUpperCase()));
+    if (usdZigPair && !ASK_QUOTE_SOURCES.has(String(row.source || "").toUpperCase())) return null;
     const ageDays = Math.floor((at.getTime() - new Date(row.date).getTime()) / 86400000);
     if (ageDays > maxAgeDays) return null;
     return { rate: Number(row.rate), date: day(new Date(row.date)), source: row.source || "TABLE", ageDays };

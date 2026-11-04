@@ -1,6 +1,7 @@
 /**
  * GL account number ranges vs account type (same rules as ChartOfAccountsController).
- * 1xxx Assets, 2xxx Liabilities, 3xxx Equity, 4xxx Revenue, 5xxx Expenses.
+ * 1xxx Assets, 2xxx Liabilities, 3xxx Equity, 4xxx Revenue, 5xxx Expenses,
+ * 6xxx Other income and expense.
  */
 
 export const CHART_VALID_ACCOUNT_TYPES = [
@@ -29,6 +30,7 @@ const ACCOUNT_TYPE_BY_RANGE: { [key: string]: string[] } = {
   "3": ["Equity"],
   "4": ["Revenue", "Income"],
   "5": ["Expense"],
+  "6": ["Expense", "Income", "Revenue"],
 };
 
 const RANGE_LABEL: { [key: string]: string } = {
@@ -37,6 +39,7 @@ const RANGE_LABEL: { [key: string]: string } = {
   "3": "3000s (Equity)",
   "4": "4000s (Revenue)",
   "5": "5000s (Expenses)",
+  "6": "6000s (Other income and expense)",
 };
 
 export function validateChartAccountNumberForType(
@@ -50,10 +53,10 @@ export function validateChartAccountNumberForType(
 
   const firstDigit = trimmed.charAt(0);
 
-  if (!["1", "2", "3", "4", "5"].includes(firstDigit)) {
+  if (!["1", "2", "3", "4", "5", "6"].includes(firstDigit)) {
     return {
       valid: false,
-      message: `Account ${trimmed} is outside valid ranges (account numbers must start with 1–5: 1xxx Assets, 2xxx Liabilities, 3xxx Equity, 4xxx Revenue, 5xxx Expenses).`,
+        message: `Account ${trimmed} is outside valid ranges (account numbers must start with 1–6: 1xxx Assets, 2xxx Liabilities, 3xxx Equity, 4xxx Revenue, 5xxx Expenses, 6xxx Other income and expense).`,
     };
   }
 

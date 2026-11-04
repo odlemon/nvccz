@@ -39,13 +39,17 @@ router.use(async (req: Request, res: Response) => {
     return res.status(403).send("This file is available only through an authorised download.");
   }
 
-  const base = resolveInternalMediaBaseUrl();
+  const eventVideo = /^event-anniversary-videos\//i.test(relativePath);
+  const base = eventVideo
+    ? (process.env.EVENTS_MEDIA_INTERNAL_BASE?.trim() || resolveInternalMediaBaseUrl()).replace(/\/+$/, "")
+    : resolveInternalMediaBaseUrl();
   const url = `${base}/${relativePath}`;
   const localBase = "http://127.0.0.1:3050/uploads";
 
   const tryFetch = async (upstreamUrl: string) =>
     axios.get(upstreamUrl, {
       responseType: "stream",
+      headers: req.headers.range ? { Range: req.headers.range } : {},
       timeout: 60000,
       validateStatus: (s) => s < 500,
     });
@@ -54,11 +58,11 @@ router.use(async (req: Request, res: Response) => {
     let upstream;
     try {
       upstream = await tryFetch(url);
-      if (upstream.status >= 400 && base !== localBase) {
+      if (upstream.status >= 400 && base !== localBase && !eventVideo) {
         upstream = await tryFetch(`${localBase}/${relativePath}`);
       }
     } catch (primaryErr: any) {
-      if (base === localBase) throw primaryErr;
+      if (base === localBase || eventVideo) throw primaryErr;
       logger.warn("public media primary failed; retrying local upload mock", {
         url,
         error: primaryErr?.message,
@@ -66,12 +70,23 @@ router.use(async (req: Request, res: Response) => {
       upstream = await tryFetch(`${localBase}/${relativePath}`);
     }
 
+    if (upstream.status === 416) {
+      if (upstream.headers['content-range']) res.setHeader('Content-Range', upstream.headers['content-range']);
+      upstream.data.destroy();
+      return res.status(416).end();
+    }
     if (upstream.status >= 400) {
+      upstream.data.destroy();
       return res.status(404).end();
     }
 
     const ct = upstream.headers["content-type"];
     if (ct) res.setHeader("Content-Type", ct);
+    for (const header of ['accept-ranges', 'content-range', 'content-length']) {
+      if (upstream.headers[header]) res.setHeader(header, upstream.headers[header]);
+    }
+    res.status(upstream.status);
+    res.on('close', () => upstream.data.destroy());
     upstream.data.pipe(res);
   } catch (e: any) {
     logger.warn("public media proxy failed", { url, error: e.message });

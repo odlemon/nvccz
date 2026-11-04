@@ -19,7 +19,8 @@ function zimrateAxiosOptions() {
 export interface ZimrateUsdZwgRow {
   currency_pair: string;
   bid: number;
-  ask: number;
+  /** Absent for single-point website quotes; never infer an ask from avg. */
+  ask?: number;
   avg: number;
   date_label: string;
   previous_avg?: number;
@@ -99,7 +100,7 @@ function rowFromAvg(
   return {
     currency_pair: 'USD/ZWG',
     bid: avg,
-    ask: avg,
+    ask: undefined,
     avg,
     date_label: dateLabel,
     rate_type: rateType,
@@ -143,34 +144,29 @@ export async function fetchZimrateRatesFromWebsite(): Promise<ZimrateRatesPayloa
 }
 
 /**
- * Full Zimrate response (all pairs). Use pickUsdZwg for USD/ZWG only.
- * Primary: https://zimrate.com/ scrape; fallback: Statotec API.
+ * Full Zimrate response (all pairs). Prefer the API so separate bid/ask quotes are retained.
+ * The website remains a single-quote fallback and is never relabelled as an ask.
  */
 export async function fetchZimrateRates(): Promise<ZimrateRatesPayload> {
-  try {
-    return await fetchZimrateRatesFromWebsite();
-  } catch (webErr) {
-    console.warn('[ZimrateRateService] zimrate.com scrape failed, trying API:', webErr);
-  }
   const url = process.env.ZIMRATE_RATES_URL?.trim() || DEFAULT_ZIMRATE_URL;
   const headers: Record<string, string> = {
     Accept: 'application/json',
     Authorization: `Bearer ${ZIMRATE_API_KEY}`,
   };
-  const { data, status } = await axios.get<ZimrateRatesPayload>(url, {
-    ...zimrateAxiosOptions(),
-    headers,
-  });
-  if (status < 200 || status >= 300) {
-    throw new Error(`Zimrate HTTP ${status}`);
+  try {
+    const { data, status } = await axios.get<ZimrateRatesPayload>(url, {
+      ...zimrateAxiosOptions(),
+      headers,
+    });
+    if (status < 200 || status >= 300) throw new Error(`Zimrate HTTP ${status}`);
+    if (!data?.data?.rates || !Array.isArray(data.data.rates) || !data.meta) {
+      throw new Error('Invalid Zimrate response shape');
+    }
+    return data;
+  } catch (apiErr) {
+    console.warn('[ZimrateRateService] ask-quote API failed; trying the single-quote website feed:', apiErr);
+    return fetchZimrateRatesFromWebsite();
   }
-  if (!data?.data?.rates || !Array.isArray(data.data.rates)) {
-    throw new Error('Invalid Zimrate response shape');
-  }
-  if (!data.meta) {
-    throw new Error('Invalid Zimrate response: missing meta');
-  }
-  return data;
 }
 
 export function pickUsdZwg(payload: ZimrateRatesPayload): ZimrateUsdZwgRow | null {
@@ -210,7 +206,8 @@ export function extractZwgPerZar(
 
   const tryZwgPerUnit = (pair: string): ZimrateUsdZwgRow | null => {
     const row = rates.find((r) => r.currency_pair?.trim().toUpperCase() === pair);
-    if (!row || typeof row.avg !== 'number' || Number.isNaN(row.avg) || row.avg <= 0) {
+    const ask = row?.ask;
+    if (!row || typeof ask !== 'number' || !Number.isFinite(ask) || ask <= 0) {
       return null;
     }
     return row;
@@ -218,15 +215,17 @@ export function extractZwgPerZar(
 
   for (const p of ['ZAR/ZWG', 'ZAR/ZWL'] as const) {
     const row = tryZwgPerUnit(p);
-    if (row) {
-      return { zwgPerZar: row.avg, row, matchedPair: p };
+    const ask = row?.ask;
+    if (row && typeof ask === 'number' && Number.isFinite(ask) && ask > 0) {
+      return { zwgPerZar: ask, row, matchedPair: p };
     }
   }
 
   for (const p of ['ZWG/ZAR', 'ZWL/ZAR'] as const) {
     const row = tryZwgPerUnit(p);
-    if (row) {
-      return { zwgPerZar: 1 / row.avg, row, matchedPair: p };
+    const ask = row?.ask;
+    if (row && typeof ask === 'number' && Number.isFinite(ask) && ask > 0) {
+      return { zwgPerZar: 1 / ask, row, matchedPair: p };
     }
   }
 
@@ -272,10 +271,10 @@ export async function fetchUsdZwgAvgForSnapshot(): Promise<number | null> {
   try {
     const full = await fetchZimrateRates();
     const row = pickUsdZwg(full);
-    if (!row || typeof row.avg !== 'number' || Number.isNaN(row.avg)) {
+    if (!row || typeof row.ask !== 'number' || !Number.isFinite(row.ask) || row.ask <= 0) {
       return null;
     }
-    return row.avg;
+    return row.ask;
   } catch (e) {
     console.warn('[ZimrateRateService] snapshot fetch failed:', e);
     return null;

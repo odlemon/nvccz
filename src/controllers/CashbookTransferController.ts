@@ -25,6 +25,7 @@ export class CashbookTransferController {
         const tz = await FiscalCalendarService.getFiscalTimezone().catch(() => "Africa/Harare");
         const key = (x: Date) => new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" }).format(x);
         const d = new Date(transferDate);
+        if (Number.isNaN(d.getTime())) return ResponseHelper.badRequest(res, 'A valid transfer date is required.');
         if (!Number.isNaN(d.getTime()) && key(d) > key(new Date())) {
           return ResponseHelper.badRequest(res, 'A transfer cannot be dated after today.');
         }
@@ -43,18 +44,18 @@ export class CashbookTransferController {
         return ResponseHelper.badRequest(res, 'Destination bank ID is required');
       }
       
-      if (!amount || amount <= 0) {
+      if (!['number', 'string'].includes(typeof amount) || !Number.isFinite(Number(amount)) || Number(amount) <= 0) {
         return ResponseHelper.badRequest(res, 'Valid amount is required');
       }
       
-      if (!description) {
+      if (typeof description !== 'string' || !description.trim()) {
         return ResponseHelper.badRequest(res, 'Description is required');
       }
       
       const transferRequest = {
         fromBankId,
         toBankId,
-        amount: parseFloat(amount),
+        amount: Number(amount),
         transferDate: transferDate ? new Date(transferDate) : new Date(),
         description,
         reference,

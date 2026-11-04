@@ -27,6 +27,19 @@ router.patch(
   AccountingCloseTaskController.updateTaskStatus
 );
 
+router.patch(
+  "/tasks/:taskId/owner",
+  requirePermission("accounting.period_lock.manage"),
+  AccountingCloseTaskController.assignTask
+);
+
+// the period manager plans a task: who owns it and when it is due (its status is moved by the route above)
+router.patch(
+  "/tasks/:taskId/details",
+  requirePermission("accounting.period_lock.manage"),
+  AccountingCloseTaskController.updateTaskDetails
+);
+
 router.get(
   "/periods/:fiscalPeriodId/readiness",
   requireAnyPermission(["accounting.period_lock.view", "accounting.period_lock.manage", "view_accounting"]),

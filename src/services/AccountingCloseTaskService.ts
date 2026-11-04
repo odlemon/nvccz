@@ -142,6 +142,64 @@ export default class AccountingCloseTaskService {
     });
   }
 
+  static async assignTask(taskId: string, ownerId: string | null) {
+    const existing = await prisma.accountingCloseTask.findUnique({ where: { id: taskId }, select: { id: true } });
+    if (!existing) throw new AccountingCloseTaskValidationError("Task not found");
+    if (ownerId) {
+      const owner = await prisma.user.findUnique({ where: { id: ownerId }, select: { id: true, status: true } });
+      if (!owner || owner.status !== "ACTIVE") throw new AccountingCloseTaskValidationError("Choose an active user for this task.");
+    }
+    return prisma.accountingCloseTask.update({
+      where: { id: taskId },
+      data: { ownerId },
+      include: { owner: { select: OWNER_SELECT } },
+    });
+  }
+
+  /**
+   * Sets the owner and/or the due date of a checklist item — the period manager's planning controls. A due date
+   * arrives as a plain calendar day (YYYY-MM-DD) from the date input and is stored at UTC midnight so it reads back as
+   * the same day for every viewer; null or an empty string clears it.
+   */
+  static async updateTaskDetails(
+    taskId: string,
+    params: { ownerId?: string | null; dueAt?: string | null }
+  ) {
+    const existing = await prisma.accountingCloseTask.findUnique({ where: { id: taskId }, select: { id: true } });
+    if (!existing) throw new AccountingCloseTaskValidationError("Task not found");
+
+    const include = {
+      owner: { select: OWNER_SELECT },
+      completedBy: { select: OWNER_SELECT },
+      dependsOn: { select: { id: true, task: true, status: true } },
+    };
+    const data: { ownerId?: string | null; dueAt?: Date | null } = {};
+
+    if (params.ownerId !== undefined) {
+      if (params.ownerId) {
+        const owner = await prisma.user.findUnique({ where: { id: params.ownerId }, select: { id: true, status: true } });
+        if (!owner || owner.status !== "ACTIVE") throw new AccountingCloseTaskValidationError("Choose an active user for this task.");
+      }
+      data.ownerId = params.ownerId || null;
+    }
+
+    if (params.dueAt !== undefined) {
+      if (params.dueAt === null || params.dueAt === "") {
+        data.dueAt = null;
+      } else {
+        const day = String(params.dueAt).slice(0, 10);
+        const asUtc = new Date(`${day}T00:00:00.000Z`);
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || Number.isNaN(asUtc.getTime())) {
+          throw new AccountingCloseTaskValidationError("dueAt must be a calendar day (YYYY-MM-DD) or null");
+        }
+        data.dueAt = asUtc;
+      }
+    }
+
+    if (!Object.keys(data).length) return prisma.accountingCloseTask.findUnique({ where: { id: taskId }, include });
+    return prisma.accountingCloseTask.update({ where: { id: taskId }, data, include });
+  }
+
   /**
    * Moves a task to a new status. Moving to COMPLETE requires its `dependsOn` task (if any) to
    * already be COMPLETE. Moving away from COMPLETE clears completedAt/completedById.

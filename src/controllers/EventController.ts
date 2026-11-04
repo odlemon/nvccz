@@ -15,6 +15,66 @@ import { Readable } from "stream";
 const googleCalendarService = new GoogleCalendarService();
 
 export const eventController = {
+  // Public tracking pixel. This records an image load, which is a useful
+  // signal but not a guarantee because mail clients may block or prefetch it.
+  async trackInvitationOpen(req: Request, res: Response) {
+    const pixel = Buffer.from("R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=", "base64");
+    res.set({ "Content-Type": "image/gif", "Content-Length": pixel.length, "Cache-Control": "no-store, no-cache, must-revalidate" });
+    res.status(200).end(pixel);
+    try {
+      const guest = await prisma.eventGuest.findUnique({
+        where: { invitationToken: req.params.invitationToken },
+        select: { id: true, openedAt: true },
+      });
+      if (guest) await prisma.eventGuest.update({
+        where: { invitationToken: req.params.invitationToken },
+        data: { openedAt: guest.openedAt || new Date(), lastOpenedAt: new Date(), openCount: { increment: 1 } },
+      });
+    } catch (error) {
+      // Keep the pixel response successful even for stale/invalid tokens.
+      console.warn("Could not record invitation open:", error);
+    }
+  },
+  async trackInvitationClick(req: Request, res: Response) {
+    const status = String(req.query.status || "").toLowerCase();
+    const portal = process.env.EVENTS_PORTAL_URL || process.env.FRONTEND_URL || "http://localhost:3001";
+    const target = `${portal.replace(/\/+$/, "")}/events/rsvp/${req.params.invitationToken}${status ? `?status=${encodeURIComponent(status)}` : ""}`;
+    try {
+      const guest = await prisma.eventGuest.findUnique({ where: { invitationToken: req.params.invitationToken }, select: { id: true, clickedAt: true } });
+      if (guest) await prisma.eventGuest.update({ where: { id: guest.id }, data: { clickedAt: guest.clickedAt || new Date(), lastClickedAt: new Date(), clickCount: { increment: 1 } } });
+    } catch (error) {
+      console.warn("Could not record invitation click:", error);
+    }
+    if (req.method === "POST") {
+      res.status(204).end();
+      return;
+    }
+    res.redirect(302, target);
+  },
+  async getPublicRSVPDetails(req: Request, res: Response) {
+    try {
+      const data = await EventService.getPublicRSVPDetails(req.params.invitationToken);
+      res.status(200).json({ success: true, data });
+    } catch (error: any) {
+      res.status(404).json({ success: false, message: error.message || "Invalid invitation token" });
+    }
+  },
+  async submitPublicRegistration(req: Request, res: Response) {
+    try {
+      const guest = await EventService.submitPublicRegistration(req.params.invitationToken, req.body, req.file);
+      res.status(200).json({ success: true, message: "Registration submitted successfully", data: guest });
+    } catch (error: any) {
+      res.status(400).json({ success: false, message: error.message || "Registration failed" });
+    }
+  },
+  async uploadPublicRegistrationVideo(req: Request, res: Response) {
+    try {
+      const result = await EventService.uploadPublicRegistrationVideo(req.params.invitationToken, req.body, req.file);
+      res.status(200).json({ success: true, message: "Video uploaded successfully", data: result });
+    } catch (error: any) {
+      res.status(400).json({ success: false, message: error.message || "Video upload failed" });
+    }
+  },
   // Create a new event with enhanced features
   async createEvent(req: AuthRequest, res: Response) {
     try {
@@ -338,13 +398,22 @@ export const eventController = {
         });
         return;
       }
+      const invalidSalutation = guests.find((guest: any) => !["mr", "mrs"].includes(String(guest.salutation || "").trim().toLowerCase()));
+      if (invalidSalutation) {
+        res.status(400).json({ success: false, message: `Choose Mr or Mrs for ${invalidSalutation.name || invalidSalutation.email || "each guest"}` });
+        return;
+      }
 
-      const guestRecords = await EventService.addGuests(eventId, guests);
+      const result = await EventService.addGuests(eventId, guests);
 
       res.status(201).json({
         success: true,
-        message: "Guests added successfully",
-        data: guestRecords
+        message: result.delivery.some((d: any) => d.status === "FAILED")
+          ? "Guests added, but one or more announcements failed to send"
+          : "Guests added; Save the Date announcements are sending",
+        data: result.guests,
+        announcementDelivery: result.delivery,
+        skippedExisting: result.skippedExisting,
       });
     } catch (error: any) {
       console.error("Error adding guests:", error);
@@ -352,6 +421,61 @@ export const eventController = {
         success: false,
         message: error.message || "Internal server error"
       });
+    }
+  },
+
+  async resendInvitations(req: AuthRequest, res: Response) {
+    try {
+      const { eventId } = req.params;
+      const guestIds = Array.isArray((req.body as any)?.guestIds) ? (req.body as any).guestIds : undefined;
+      const emails = Array.isArray((req.body as any)?.emails) ? (req.body as any).emails : undefined;
+      const result = await EventService.resendInvitations(eventId, guestIds, emails);
+      res.status(200).json({
+        success: true,
+        message: result.delivery.some((d: any) => d.status === "FAILED")
+          ? "Resend attempted, but one or more invitations failed"
+          : "Invitations resent",
+        data: result.guests,
+        delivery: result.delivery,
+      });
+    } catch (error: any) {
+      console.error("Error resending event invitations:", error);
+      res.status(500).json({ success: false, message: error.message || "Failed to resend invitations" });
+    }
+  },
+
+  async sendOfficialInvitations(req: AuthRequest, res: Response) {
+    try {
+      const result = await EventService.sendOfficialInvitations(req.params.eventId);
+      res.status(200).json({
+        success: true,
+        message: result.delivery.some((item: any) => item.status === "FAILED")
+          ? "Invitations sent, but some deliveries failed"
+          : "Official invitations sent",
+        data: result.guests,
+        delivery: result.delivery,
+      });
+    } catch (error: any) {
+      console.error("Error sending official event invitations:", error);
+      res.status(500).json({ success: false, message: error.message || "Failed to send official invitations" });
+    }
+  },
+
+  async resendAnnouncements(req: AuthRequest, res: Response) {
+    try {
+      const guestIds = Array.isArray((req.body as any)?.guestIds) ? (req.body as any).guestIds : undefined;
+      const result = await EventService.resendAnnouncements(req.params.eventId, guestIds);
+      res.status(200).json({
+        success: true,
+        message: result.delivery.some((item: any) => item.status === "FAILED")
+          ? "Announcement retry attempted; some deliveries failed"
+          : "Announcements sent",
+        data: result.guests,
+        announcementDelivery: result.delivery,
+      });
+    } catch (error: any) {
+      console.error("Error retrying event announcements:", error);
+      res.status(500).json({ success: false, message: error.message || "Failed to retry announcements" });
     }
   },
 
@@ -372,7 +496,7 @@ export const eventController = {
     }
   },
 
-  // Bulk guest upload (CSV/XLSX) + invite send
+  // Bulk guest upload (CSV/XLSX) + Save the Date announcement
   async bulkUploadGuests(req: AuthRequest, res: Response) {
     try {
       const { eventId } = req.params;
@@ -412,6 +536,7 @@ export const eventController = {
           email,
           phone,
           name,
+          salutation: asString(r.salutation || r.honorific || r.prefix),
           company: asString(r.company || r.organization || r.org),
           title: asString(r.title || r.role || r.position),
         };
@@ -461,7 +586,7 @@ export const eventController = {
           return;
         }
       } else if (text) {
-        // Multi-line text: supports "name, email, phone" or "email, phone, name"
+        // Multi-line text: name, email, salutation, phone
         const lines = text
           .split(/\r?\n/g)
           .map((l) => l.trim())
@@ -473,7 +598,7 @@ export const eventController = {
           } else if (parts.length === 2) {
             rows.push({ email: parts[0], phone: parts[1] });
           } else {
-            rows.push({ name: parts[0], email: parts[1], phone: parts[2] });
+            rows.push({ name: parts[0], email: parts[1], salutation: parts[2], phone: parts[3] });
           }
         }
       }
@@ -501,6 +626,10 @@ export const eventController = {
           errors.push({ row: rowNo, message: "Missing name", raw: g });
           return;
         }
+        if (!["mr", "mrs"].includes(String(g.salutation || "").toLowerCase())) {
+          errors.push({ row: rowNo, message: "Salutation must be Mr or Mrs", raw: g });
+          return;
+        }
         if (seenEmails.has(g.email)) return;
         seenEmails.add(g.email);
         createdCandidates.push(g);
@@ -523,18 +652,20 @@ export const eventController = {
       const existingEmails = new Set(existing.map((e) => String(e.email).toLowerCase()));
       const guestsToCreate = createdCandidates.filter((g) => !existingEmails.has(g.email));
 
-      const created = await EventService.addGuests(eventId, guestsToCreate);
+      const result = await EventService.addGuests(eventId, guestsToCreate);
 
       res.status(201).json({
         success: true,
-        message: "Bulk guests uploaded successfully",
+        message: "Guests uploaded; Save the Date announcements are sending",
         data: {
           requested: createdCandidates.length,
           skippedExisting: createdCandidates.length - guestsToCreate.length,
-          created: created.length,
+          created: result.guests.length,
           errors,
-          guests: created,
+          guests: result.guests,
+          announcementDelivery: result.delivery,
         },
+        announcementDelivery: result.delivery,
       });
     } catch (error: any) {
       console.error("Error bulk uploading guests:", error);
@@ -550,11 +681,12 @@ export const eventController = {
     try {
       const format = String((req.query as any)?.format || "xlsx").toLowerCase();
 
-      const headers = ["name", "email", "phone", "company", "title"];
+      const headers = ["name", "email", "salutation", "phone", "company", "title"];
       const exampleRows = [
         {
           name: "Jane Doe",
           email: "jane.doe@example.com",
+          salutation: "Mrs",
           phone: "+263771234567",
           company: "Arcus AI Pvt Ltd",
           title: "CFO",
@@ -562,6 +694,7 @@ export const eventController = {
         {
           name: "John Smith",
           email: "john.smith@example.com",
+          salutation: "Mr",
           phone: "+263774567890",
           company: "Example Co",
           title: "CEO",
@@ -841,31 +974,58 @@ export const eventController = {
   async getEventGuests(req: AuthRequest, res: Response) {
     try {
       const { eventId } = req.params;
-      const { page = 1, limit = 10, rsvpStatus } = req.query;
+      const { page = 1, limit = 9, rsvpStatus } = req.query;
+      const search = String(req.query.search || "").trim();
 
       const whereClause: any = { eventId };
       if (rsvpStatus) {
         whereClause.rsvpStatus = rsvpStatus;
       }
+      if (search) {
+        whereClause.OR = [
+          { name: { contains: search } },
+          { email: { contains: search } },
+        ];
+      }
 
-      const guests = await prisma.eventGuest.findMany({
-        where: whereClause,
-        skip: (Number(page) - 1) * Number(limit),
-        take: Number(limit),
-        orderBy: { createdAt: 'desc' }
-      });
+      const allGuestsWhere = { eventId };
 
-      const total = await prisma.eventGuest.count({ where: whereClause });
+      const safePage = Math.max(1, Number(page) || 1);
+      const safeLimit = Math.min(100, Math.max(1, Number(limit) || 9));
+      const [guests, total, totalGuests, pendingInvitationCount, acceptedCount, declinedCount, pendingCount, checkedInCount] = await Promise.all([
+        prisma.eventGuest.findMany({
+          where: whereClause,
+          skip: (safePage - 1) * safeLimit,
+          take: safeLimit,
+          orderBy: { createdAt: 'desc' }
+        }),
+        prisma.eventGuest.count({ where: whereClause }),
+        prisma.eventGuest.count({ where: allGuestsWhere }),
+        prisma.eventGuest.count({
+          where: { eventId, invitationSentAt: null, deliveryStatus: { not: "SENDING" } },
+        }),
+        prisma.eventGuest.count({ where: { ...allGuestsWhere, rsvpStatus: "ACCEPTED" } }),
+        prisma.eventGuest.count({ where: { ...allGuestsWhere, rsvpStatus: "DECLINED" } }),
+        prisma.eventGuest.count({ where: { ...allGuestsWhere, rsvpStatus: "PENDING" } }),
+        prisma.eventGuest.count({ where: { ...allGuestsWhere, checkedIn: true } }),
+      ]);
 
       res.status(200).json({
         success: true,
         data: guests,
         pagination: {
-          page: Number(page),
-          limit: Number(limit),
+          page: safePage,
+          limit: safeLimit,
           total,
-          pages: Math.ceil(total / Number(limit))
-        }
+          totalGuests,
+          pages: Math.ceil(total / safeLimit),
+          pendingInvitationCount,
+          acceptedCount,
+          declinedCount,
+          pendingCount,
+          checkedInCount,
+        },
+        pendingInvitationCount,
       });
     } catch (error: any) {
       console.error("Error getting event guests:", error);
@@ -976,4 +1136,4 @@ export const eventController = {
       });
     }
   }
-}; 
+};

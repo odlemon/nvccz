@@ -1,6 +1,7 @@
 // @ts-nocheck
 import { hasAnySignal, isAdminViewer } from "../services/performanceScorecardSupport";
 import { procurementScopeAllows } from "./userMasterAccess";
+import { PAYROLL_ROLE_GRANTS } from "./payrollPermissions";
 
 export type PermissionEntry = { name: string; value: boolean };
 
@@ -19,6 +20,8 @@ export const CFO_MODULE_PERMISSIONS: PermissionEntry[] = [
   { name: "accounting.period_lock.manage", value: true },
   { name: "accounting.period_lock.override", value: true },
   { name: "accounting.period_lock.audit_view", value: true },
+  { name: "accounting.treasury.manage", value: true },
+  { name: "accounting.treasury.approve", value: true },
   { name: "accounting.timesheets.view", value: true },
   { name: "accounting.timesheets.manage", value: true },
   { name: "view_business_operations", value: true },
@@ -30,6 +33,34 @@ export const CFO_MODULE_PERMISSIONS: PermissionEntry[] = [
 ];
 
 const CFO_PERMISSION_NAMES = new Set(CFO_MODULE_PERMISSIONS.map((p) => p.name));
+
+/** Accounting permissions are the bounded grant set the CEO receives under the task's full Accounting rule. */
+export const ACCOUNTING_PERMISSION_NAMES = new Set([
+  "view_accounting", "manage_accounting", "view_ledger", "manage_ledger", "view_financial_reports",
+  "manage_financial_reports", "bank_reconciliation", "accounting.period_lock.view", "accounting.period_lock.manage",
+  "accounting.period_lock.override", "accounting.period_lock.audit_view", "accounting.treasury.manage",
+  "accounting.treasury.approve", "accounting.timesheets.view", "accounting.timesheets.manage", "accounting.access.manage",
+]);
+
+export function isCeo(user: any): boolean {
+  if (!user) return false;
+  const code = String(user.roleCode || user.role?.code || "").trim().toUpperCase();
+  const name = String(user.role?.name || "").trim().toUpperCase().replace(/\\s+/g, "_");
+  return code === "CEO" || name === "CEO";
+}
+
+const PLATFORM_ADMIN_IDENTITIES = new Set(["ADMIN", "ADMINISTRATOR", "SYSADMIN", "SYSTEM_ADMIN", "SYSTEM_ADMINISTRATOR", "SUPER_ADMIN", "SUPERADMIN"]);
+
+export function isPlatformAdministrator(user: any): boolean {
+  if (!user) return false;
+  const code = String(user.roleCode || user.role?.code || "").trim().toUpperCase();
+  const name = String(user.role?.name || "").trim().toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_|_$/g, "");
+  return PLATFORM_ADMIN_IDENTITIES.has(code) || PLATFORM_ADMIN_IDENTITIES.has(name);
+}
+
+export function isCeoOrPlatformAdministrator(user: any): boolean {
+  return isCeo(user) || isPlatformAdministrator(user);
+}
 
 export function isCfoUser(user: any): boolean {
   if (!user) return false;
@@ -49,9 +80,62 @@ export function roleHasPermissionInJson(
   return perms.some((p: any) => p?.name === permissionName && p?.value === true);
 }
 
+/** Payroll Administrator is a business role, not a platform administrator. */
+function isPayrollPlatformAdministrator(user: any): boolean {
+  const code = String(user?.roleCode || user?.role?.code || "").trim().toUpperCase();
+  if (["ADMIN", "SYSADMIN", "SUPER_ADMIN"].includes(code)) return true;
+  const name = String(user?.role?.name || "").trim().toLowerCase();
+  return [
+    "admin",
+    "administrator",
+    "system administrator",
+    "super admin",
+    "super administrator",
+  ].includes(name);
+}
+
 export function userHasEffectivePermission(user: any, permissionName: string): boolean {
   // User Master: a person's procurement function / access profile can only narrow what their role grants.
   if (!procurementScopeAllows(user, permissionName)) return false;
+  // Platform administrators are intentionally not required to carry every
+  // Platform administrator grants are based on exact role identities. Payroll's
+  // business administrator role is intentionally excluded from that global grant.
+  const isPayrollPermission = permissionName.startsWith("payroll.");
+  if (isPayrollPermission ? isPayrollPlatformAdministrator(user) : isPlatformAdministrator(user)) return true;
+  // The CEO receives full Accounting access only.
+  if (!isPayrollPermission && isCeo(user) && ACCOUNTING_PERMISSION_NAMES.has(permissionName)) return true;
+  // Payroll policies are module-scoped overlays. When a user has an assigned
+  // Payroll role, its active grants are authoritative for payroll.* only; their
+  // platform Role remains untouched and continues governing other modules.
+  if (permissionName.startsWith("payroll.") && user?.payrollAccessRoleAssignment) {
+    const assigned = user.payrollAccessRoleAssignment.role;
+    if (!assigned || assigned.status !== "enabled" || !assigned.activeVersion) return false;
+    const grants = assigned.activeVersion.permissions;
+    return Boolean(grants && typeof grants === "object" && grants[permissionName] === true);
+  }
+  // Payroll administration is limited to the three designated business roles.
+  // Other staff, including Finance managers and executives, retain employee
+  // self-service through the separately authenticated and self-scoped My Pay API.
+  // Explicit platform administrators were granted above.
+  if (permissionName.startsWith("payroll.")) {
+    const roleName = String(user?.role?.name || "").trim().toLowerCase();
+    const roleCode = String(user?.roleCode || user?.role?.code || "").trim().toUpperCase();
+    const roleNameByCode: Record<string, string> = {
+      PAYROLL_ADMIN: "Payroll Administrator",
+      PAYROLL_MGR: "Payroll Manager",
+      HR_MGR: "HR Manager",
+    };
+    const configuredRoleName = Object.keys(PAYROLL_ROLE_GRANTS).find(
+      (name) => name.toLowerCase() === roleName,
+    ) || roleNameByCode[roleCode];
+    const allowedGrants = configuredRoleName
+      ? PAYROLL_ROLE_GRANTS[configuredRoleName]
+      : undefined;
+    // Treat the code policy as an upper bound as well as the stored grant. This
+    // keeps stale or overbroad Role.permissions entries from adding Payroll
+    // capabilities beyond the approved Payroll/HR persona responsibilities.
+    if (!allowedGrants?.includes(permissionName)) return false;
+  }
   if (roleHasPermissionInJson(user, permissionName)) return true;
   if (isCfoUser(user) && CFO_PERMISSION_NAMES.has(permissionName)) return true;
   return false;

@@ -1420,6 +1420,9 @@ export class TaskService {
         isTrashed: false
       };
 
+      // Archived work is only visible when the caller explicitly asks for it.
+      if (filters.includeArchived !== true) where.stage = { not: "archived" };
+
       if (filters.stage) {
         where.stage = filters.stage;
       }
@@ -1509,10 +1512,13 @@ export class TaskService {
     try {
       const where: any = {
         isTrashed: false,
-        team: {
-          array_contains: userId // Check if userId is in the team array
-        }
+        OR: [
+          { team: { array_contains: userId } },
+          { taskMetadata: { path: '$.sharedWith', array_contains: userId } }
+        ]
       };
+
+      if (filters.includeArchived !== true) where.stage = { not: "archived" };
 
       if (filters.stage) {
         where.stage = filters.stage;

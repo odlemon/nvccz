@@ -51,6 +51,9 @@ function buildReview(overrides: any = {}) {
 describe("Reviews UAT — validation + finalize PDF", () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    (prisma as any).$queryRawUnsafe = jest.fn(async (sql: string) => String(sql).includes("FROM `performance_reviews`")
+      ? [{ reviewMeetingAt: new Date(), employeeSignedOffAt: new Date(), managerSignedOffAt: new Date() }]
+      : []);
     // Ensure prisma mock has the review model methods used by the service.
     if (!(prisma as any).performanceReview) {
       (prisma as any).performanceReview = {};
