@@ -6,10 +6,10 @@ import { isExternalPortalUser } from "../utils/portalAuth";
 import { RbacService } from "../services/RbacService";
 
 /**
- * Portfolio feature gate. With no active Portfolio policy it deliberately
- * delegates to the route's existing legacy role/data-scope checks. Once a
- * policy is active, an explicit false is authoritative and cannot be rescued
- * by a legacy role allowlist.
+ * Portfolio feature gate. An active Portfolio policy is authoritative. When a
+ * role has no active policy, its explicit legacy Portfolio permission is used;
+ * routes with a legacy role allowlist retain that narrower fallback. A route
+ * with neither grant must deny by default.
  */
 export function requirePortfolioPermission(resource: string, action: string, legacyRoles?: string[]) {
   return async (req: AuthRequest, res: Response, next: NextFunction): Promise<void> => {
@@ -28,14 +28,18 @@ export function requirePortfolioPermission(resource: string, action: string, leg
         next();
         return;
       }
-      // Preserve the old role-code gate only for roles that have no configured
-      // Portfolio policy yet. Once a policy is configured, its grant is the
-      // authoritative check and legacy role names cannot override it.
+      const permission = `portfolio.${resource}.${action}`;
+      if (access.permissions[permission] === true || access.permissions[`portfolio.${resource}.manage`] === true) {
+        next();
+        return;
+      }
+      // Preserve the narrower old role-code gate for routes that explicitly
+      // supplied one, while failing closed on routes with no legacy allowlist.
       if (legacyRoles?.length) {
         authorize(legacyRoles)(req, res, next);
         return;
       }
-      next();
+      res.status(403).json({ success: false, code: "PORTFOLIO_PERMISSION_DENIED", message: "Portfolio permission denied." });
     } catch (_error) {
       res.status(503).json({ success: false, code: "PORTFOLIO_AUTHORIZATION_UNAVAILABLE", message: "Portfolio authorization is temporarily unavailable." });
     }
