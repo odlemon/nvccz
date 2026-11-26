@@ -30,9 +30,12 @@ export function isSysAdmin(user: any): boolean {
   return code === "admin";
 }
 
+// "Limited Partner" (role name) and LIMITED_PARTNER (role code) are the same role: an account created with a role but no
+// roleCode (seeded or imported users) was refused the LP portal with "not authorized". Check both fields, normalised.
+const normalizeRoleToken = (raw: unknown): string => String(raw ?? "").trim().toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+
 export function isLpUser(user: any): boolean {
-  const code = String(user?.roleCode || user?.role?.name || "").trim();
-  return LP_ROLE_CODES.has(code);
+  return [user?.roleCode, user?.role?.name].some((raw) => LP_ROLE_CODES.has(normalizeRoleToken(raw)));
 }
 
 export class LpPortalAccessService {
@@ -69,6 +72,16 @@ export class LpPortalAccessService {
         displayName:
           [user?.firstName, user?.lastName].filter(Boolean).join(" ") || user?.email || null,
       };
+    }
+
+    // An existing inactive membership is an explicit revocation. Do not let
+    // the legacy Client.userId relation restore LP access after revocation.
+    // GP staff impersonation remains available through its explicit clientId.
+    if (!staffClientId) {
+      const priorMembership = await prisma.lpUserRelation.findFirst({ where: { userId } });
+      if (priorMembership) {
+        throw Object.assign(new Error("No active LP portal access"), { statusCode: 401 });
+      }
     }
 
     const legacyClient = await prisma.client.findUnique({

@@ -78,10 +78,11 @@ export class ProcurementRequisitionApprovalService {
   /** Staff who can hold an approval step; investee, applicant and LP portal accounts cannot. */
   static async internalStaff() {
     const users = await prisma.user.findMany({
-      select: { ...PERSON, roleCode: true, userDepartment: true, departmentRole: true, role: { select: { name: true } } },
+      select: { ...PERSON, roleCode: true, userDepartment: true, departmentRole: true, role: { select: { name: true, code: true } } },
       orderBy: [{ firstName: "asc" }, { lastName: "asc" }],
     });
-    return users.filter((u) => !isExternalPortalUser(u));
+    // users.roleCode is denormalised and can be NULL while roleId is set: fall back to the related role's code.
+    return users.map((u) => ({ ...u, roleCode: u.roleCode || u.role?.code || null })).filter((u) => !isExternalPortalUser(u));
   }
 
   /** Who decides a step and when it applies, in the words the approval screens use. */
@@ -214,7 +215,8 @@ export class ProcurementRequisitionApprovalService {
     if (!own && !isModulePrivilegedUser(actor)) {
       const route = this.routeOf(request, await this.roleNames());
       const waiting = route.steps.find((s) => s.stepNumber === step);
-      const names = waiting.approvers.map((p) => p.name).join(", ");
+      const approverNames: string[] = [...new Set<string>(waiting.approvers.map((p: any) => String(p.name)))];
+      const names = approverNames.length > 4 ? `${approverNames.slice(0, 4).join(", ")} and ${approverNames.length - 4} others` : approverNames.join(", ");
       const later = request.approvals.some(
         (a) => a.approverId === params.actorId && a.status === "PENDING" && a.stage.stepNumber > step
       );
@@ -239,7 +241,12 @@ export class ProcurementRequisitionApprovalService {
       select: { department: true, requestedById: true, totalAmount: true },
     });
 
-    if (decidingRow.stage.stepType === "DEPARTMENT" && !isModulePrivilegedUser(actor)) {
+    // A person the step's holder handed it to (an eligible delegate, chosen by the head of the department) decides it
+    // from their own department: the hand-over is the authority. The self-approval and approval-limit rules below still apply.
+    const isDelegate = Boolean(own) && request.approvals.some(
+      (a: any) => a.status === "DELEGATED" && a.delegatedToId === params.actorId && a.stageId === decidingRow.stageId
+    );
+    if (decidingRow.stage.stepType === "DEPARTMENT" && !isModulePrivilegedUser(actor) && !isDelegate) {
       const targetDepartment = pr?.department ?? request.entityData?.department ?? null;
       if (!targetDepartment || actor.userDepartment !== targetDepartment) {
         throw badRequest(
@@ -401,7 +408,7 @@ export class ProcurementRequisitionApprovalService {
   }
 
   /** Who the current approver could hand this step to: the same rules the delegation gate applies, each with a reason if not. */
-  static async delegateCandidates(requisitionId: string, actorId: string) {
+  static async delegateCandidates(requisitionId: string, actorId: string, shared?: { staff?: Promise<any[]> }) {
     const request = await this.openRequest(requisitionId);
     const step = request ? this.currentStepOf(request) : null;
     if (!request || step == null) throw badRequest("This requisition is not waiting on an approver.", 409);
@@ -411,11 +418,13 @@ export class ProcurementRequisitionApprovalService {
     const amount = await UserMasterPolicyService.entityAmount(prisma, STAGE, requisitionId, request.entityData);
     const requisition = await prisma.purchaseRequisition.findUnique({ where: { id: requisitionId }, select: { requestedById: true } });
     const peers = request.approvals.filter((x) => x.status === "PENDING" && x.stage.stepNumber === step).map((x) => x.approverId);
-    const staff = await prisma.user.findMany({
+    // A bulk caller (the requisition context screen) passes `shared` so the staff list is read once for the whole batch, not once per requisition.
+    const loadStaff = () => prisma.user.findMany({
       where: { id: { not: actorId } },
       select: { id: true, firstName: true, lastName: true, email: true, roleCode: true, userDepartment: true, status: true, effectiveDate: true, endDate: true, approvalLimitAmount: true, approvalLevel: true, accessProfile: true, procurementFunction: true, role: { select: { name: true } } },
       orderBy: [{ firstName: "asc" }, { lastName: "asc" }],
     });
+    const staff = shared ? await (shared.staff ??= loadStaff()) : await loadStaff();
     const people = staff
       .filter((u) => !isExternalPortalUser(u))
       .map((u) => {
@@ -622,18 +631,20 @@ export class ProcurementRequisitionApprovalService {
       department: String(r.department ?? ""),
     };
     if (outcome === "APPROVED") {
-      await EmailNotificationService.sendRequisitionApprovedToSubmitter({
+      // Mail delivery does not hold the approver's decision.
+      void EmailNotificationService.sendRequisitionApprovedToSubmitter({
         ...common,
         approvedByName: by,
         approvedByEmail: actor?.email ?? "",
-      });
+      }).catch((e: any) => logger.error("Decision email failed", { requestId, error: String(e?.message || e) }));
     } else {
-      await EmailNotificationService.sendRequisitionRejectedToSubmitter({
+      // Mail delivery does not hold the approver's decision.
+      void EmailNotificationService.sendRequisitionRejectedToSubmitter({
         ...common,
         rejectedByName: by,
         rejectedByEmail: actor?.email ?? "",
         rejectionReason: reason ?? "",
-      });
+      }).catch((e: any) => logger.error("Decision email failed", { requestId, error: String(e?.message || e) }));
     }
   }
 
@@ -706,11 +717,15 @@ export class ProcurementRequisitionApprovalService {
   /** The requisition approval matrix, with who holds each step today, and the decisions made by permission. */
   static async matrix(user: any, stage: string = STAGE) {
     const canEdit = isModulePrivilegedUser(user);
-    const [roleNames, staff, config, roles] = await Promise.all([
+    const [roleNames, staff, config, roles, accessRoles] = await Promise.all([
       this.roleNames(),
       this.internalStaff(),
       this.generalConfig(prisma, stage),
       prisma.role.findMany({ select: { name: true, permissions: true, _count: { select: { users: true } } } }),
+      // Procurement permissions are granted on the procurement access roles (Admin, Roles), not on the legacy role record.
+      (prisma as any).procurementAccessRole
+        .findMany({ where: { status: "enabled" }, select: { name: true, activeVersion: { select: { permissions: true } }, _count: { select: { assignments: true } } } })
+        .catch(() => []),
     ]);
     const departments = [...new Set([...REQUISITION_DEPARTMENTS, ...staff.map((u) => u.userDepartment).filter(Boolean)])];
     const stageInclude = { user: { select: PERSON }, department: { select: { name: true } } };
@@ -753,9 +768,14 @@ export class ProcurementRequisitionApprovalService {
       permissionDecisions: PERMISSION_DECISIONS.map(([label, permission]) => ({
         label,
         permission,
-        roles: roles
-          .filter((r) => Array.isArray(r.permissions) && r.permissions.some((p) => p?.name === permission && p?.value === true))
-          .map((r) => ({ name: r.name, people: r._count.users })),
+        roles: [
+          ...(accessRoles as any[])
+            .filter((r) => r?.activeVersion?.permissions && r.activeVersion.permissions[permission] === true)
+            .map((r) => ({ name: r.name, people: r._count?.assignments ?? 0 })),
+          ...roles
+            .filter((r) => Array.isArray(r.permissions) && r.permissions.some((p: any) => p?.name === permission && p?.value === true))
+            .map((r) => ({ name: r.name, people: r._count.users })),
+        ],
       })),
     };
   }

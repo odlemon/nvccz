@@ -1,4 +1,5 @@
 // @ts-nocheck
+import { listWindow, pageMeta, dateRange, amountRange, searchText, queryText } from "../utils/procurementListQuery";
 import { Request, Response } from "express";
 import { supplierVisibleStatus } from "../utils/supplierVisibility";
 import { VendorGateService } from "../services/VendorGateService";
@@ -16,6 +17,7 @@ import { PROCUREMENT_PERMISSIONS } from "../config/procurementPermissions";
 import { publicErrorMessage } from "../utils/publicErrorMessage";
 import { ProcurementDocuments, RegisterError } from "../services/ProcurementRegistersService";
 
+import { isRequesterScoped, isRequesterScopedById } from "../utils/procurementRequesterScope";
 import { PurchaseOrderControlService } from "../services/p2p/PurchaseOrderControlService";
 
 export class ProcurementController {
@@ -281,9 +283,8 @@ export class ProcurementController {
         status,
         requestedById,
         priority,
-        limit = 50,
-        offset = 0
       } = req.query;
+      const win = listWindow(req.query as any);
 
       // Filter by user's department - requisitions target the department
       const where: any = isAdmin || canViewAll
@@ -305,6 +306,21 @@ export class ProcurementController {
       }
       if (requestedById) where.requestedById = requestedById;
       if (priority) where.priority = priority;
+      // A requester sees only the requisitions they raised, whatever filters are sent.
+      if (isRequesterScoped((req as any).user)) { delete where.department; where.requestedById = userId; }
+      {
+        // Optional register filters; they narrow the set and never widen the department scope above.
+        const and: any[] = [];
+        const q = searchText(req.query);
+        if (q) and.push({ OR: [{ requisitionNumber: { contains: q } }, { title: { contains: q } }, { department: { contains: q } }, { requestedBy: { is: { OR: [{ firstName: { contains: q } }, { lastName: { contains: q } }] } } }] });
+        const dept = queryText(req.query.department);
+        if (dept) and.push({ department: dept });
+        const created = dateRange(req.query);
+        if (created) and.push({ createdAt: created });
+        const amount = amountRange(req.query);
+        if (amount) and.push({ totalAmount: amount });
+        if (and.length) where.AND = and;
+      }
 
       if (!isAdmin) {
         await ProcurementService.applyInvesteeFundScopeToDepartmentRequisitionWhere(userId, where);
@@ -348,9 +364,10 @@ export class ProcurementController {
         orderBy: {
           createdAt: 'desc'
         },
-        take: parseInt(limit as string),
-        skip: parseInt(offset as string)
+        take: win.take,
+        skip: win.skip
       });
+      const total = await prisma.purchaseRequisition.count({ where });
 
       const { ProcurementRequisitionApprovalService } = await import("../services/ProcurementRequisitionApprovalService");
       await ProcurementRequisitionApprovalService.attachRoutes(requisitions);
@@ -362,6 +379,7 @@ export class ProcurementController {
           : `Requisitions for ${user.userDepartment} department retrieved successfully`,
         data: requisitions,
         count: requisitions.length,
+        ...pageMeta(total, win),
         ...(isAdmin ? {} : { department: user.userDepartment })
       });
     } catch (error: any) {
@@ -401,7 +419,16 @@ export class ProcurementController {
     }
 
     if (isModulePrivilegedUser(viewer)) return;
-    if (userHasEffectivePermission(viewer, PROCUREMENT_PERMISSIONS.requisitionsViewAll)) return;
+    if (await isRequesterScopedById(viewerUserId)) {
+      const onRoute = await prisma.approval.count({ where: { approverId: viewerUserId, request: { entityId: requisition.id, stageType: "PURCHASE_REQUISITION" } } });
+      if (onRoute) return;
+      throw new Error("Not authorized to view this requisition.");
+    }
+    {
+      // The module role assignment (configured RBAC) is what grants the view-all permission; the bare role row does not carry it.
+      const full: any = await prisma.user.findUnique({ where: { id: viewerUserId }, include: { role: true, procurementRoleAssignment: { include: { subject: { include: { activeVersion: true } } } } } } as any);
+      if (userHasEffectivePermission(full ?? viewer, PROCUREMENT_PERMISSIONS.requisitionsViewAll)) return;
+    }
     if (String(viewer.roleCode || "").trim().toUpperCase() === "PROC_MGR") return;
     if (viewer.userDepartment && viewer.userDepartment === requisition.department) return;
 
@@ -1011,9 +1038,32 @@ export class ProcurementController {
             : String(req.body?.method || "").trim() || undefined,
       });
 
+      // The weights typed on the tender form become the event's evaluation criteria, so the comparison can score the bids
+      // exactly as the buyer said it would. Before this, only price-against-the-rest was kept and every comparison showed
+      // empty scores. Price is computed from the quotations; the other shares are scored by the committee 0-10.
+      const ew = req.body?.evaluationWeights;
+      if (ew && typeof ew === "object" && (rfqResult as any)?.procurementRfqId) {
+        try {
+          const shares: Array<[string, string, string, string, number]> = [
+            ["Technical compliance and quality", "TECHNICAL", "SCORED", "TECHNICAL", Number(ew.technical || 0)],
+            ["Price", "PRICE", "PRICE", "PRICE", Number(ew.commercial || 0)],
+            ["Delivery and support", "DELIVERY", "SCORED", "DELIVERY", Number(ew.delivery || 0)],
+            ["Risk and compliance", "COMPLIANCE", "SCORED", "COMPLIANCE", Number(ew.risk || 0)],
+          ];
+          const criteria = shares.filter((x) => x[4] > 0).map((x) => ({ name: x[0], category: x[1], kind: x[2], code: x[3], weight: x[4], maxScore: 10 }));
+          const total = criteria.reduce((n, c) => n + c.weight, 0);
+          if (criteria.length && Math.abs(total - 100) < 0.001) {
+            const { EvaluationService } = await import("../services/sourcing/EvaluationService");
+            await EvaluationService.setCriteria(req.user, (rfqResult as any).procurementRfqId, { criteria });
+          }
+        } catch (criteriaError: any) {
+          console.error("RFQ created but its evaluation criteria could not be saved:", criteriaError?.message || criteriaError);
+        }
+      }
+
       res.status(201).json({
         success: true,
-        message: req.body?.saveAsDraft === true ? "RFQ saved as a draft" : `RFQ sent to ${vendorIds.length} vendor(s) successfully`,
+        message: rfqResult.message,
         data: rfqResult
       });
     } catch (error: any) {
@@ -1119,6 +1169,22 @@ export class ProcurementController {
     }
   }
 
+  /** Queue the PO email to the vendor again (after a failed delivery). Returns at once; the outcome is written to the notification log. */
+  static async resendPurchaseOrderEmail(req: Request, res: Response) {
+    try {
+      const { id } = req.params;
+      const actor = req.user?.id;
+      if (!actor) return res.status(401).json({ success: false, message: "User not authenticated" });
+      const po = await prisma.purchaseOrder.findUnique({ where: { id }, select: { id: true, status: true, poNumber: true } });
+      if (!po) return res.status(404).json({ success: false, message: "Purchase order not found" });
+      if (["DRAFT", "PENDING", "APPROVED", "REJECTED", "CANCELLED"].includes(String(po.status))) return res.status(400).json({ success: false, message: `${po.poNumber} has not been sent yet. Use Send to vendor.` });
+      void ProcurementService.deliverPurchaseOrderEmail(id, actor).catch((e) => console.error("[PO email resend]", e?.message || e));
+      res.status(202).json({ success: true, message: "Email queued. The result appears in the notifications log.", data: { id, status: po.status } });
+    } catch (error: any) {
+      res.status(400).json({ success: false, message: publicErrorMessage(error, "Failed to resend the purchase order email") });
+    }
+  }
+
   /**
    * Get all purchase orders
    */
@@ -1128,14 +1194,25 @@ export class ProcurementController {
         status,
         vendorId,
         priority,
-        limit = 50,
-        offset = 0
       } = req.query;
+      const win = listWindow(req.query as any);
 
       const where: any = {};
       if (status) where.status = status;
       if (vendorId) where.vendorId = vendorId;
       if (priority) where.priority = priority;
+      {
+        const and: any[] = [];
+        const q = searchText(req.query);
+        if (q) and.push({ OR: [{ poNumber: { contains: q } }, { vendor: { is: { name: { contains: q } } } }, { requisition: { is: { requisitionNumber: { contains: q } } } }] });
+        const dept = queryText(req.query.department);
+        if (dept) and.push({ requisition: { is: { department: dept } } });
+        const ordered = dateRange(req.query);
+        if (ordered) and.push({ orderDate: ordered });
+        const amount = amountRange(req.query);
+        if (amount) and.push({ totalAmount: amount });
+        if (and.length) where.AND = and;
+      }
 
       const purchaseOrders = await prisma.purchaseOrder.findMany({
         where,
@@ -1196,13 +1273,15 @@ export class ProcurementController {
         orderBy: {
           createdAt: 'desc'
         },
-        take: parseInt(limit as string),
-        skip: parseInt(offset as string)
+        take: win.take,
+        skip: win.skip
       });
+      const total = await prisma.purchaseOrder.count({ where });
 
       res.status(200).json({
         success: true,
-        data: await PurchaseOrderControlService.withEffectiveApproval(purchaseOrders)
+        data: await PurchaseOrderControlService.withEffectiveApproval(purchaseOrders),
+        ...pageMeta(total, win)
       });
     } catch (error: any) {
       console.error("Error getting purchase orders:", error);
@@ -1628,7 +1707,8 @@ export class ProcurementController {
       }
 
       const invoices = await prisma.procurementInvoice.findMany({
-        where: { purchaseOrderId: po.id, vendorId: payload.v },
+        // Only what this supplier submitted through its own link; staff-captured drafts are internal.
+        where: { purchaseOrderId: po.id, vendorId: payload.v, submittedVia: "VENDOR_PORTAL" },
         orderBy: { createdAt: "desc" },
         select: { invoiceNumber: true, status: true, totalAmount: true, invoiceDate: true, createdAt: true },
       });
@@ -1900,11 +1980,54 @@ export class ProcurementController {
       });
     } catch (error: any) {
       console.error("Error approving procurement invoice:", error);
+      // MAC-INT-008: the approval committed but its acknowledgement was lost. The caller gets a 504 whose message is
+      // traceable (invoice + event id) and says the same call can be retried safely.
+      if ((error as any)?.code === "QA_FAULT_INJECTED") {
+        const { eventIdFor } = await import("../services/ProcurementAccountingSyncService");
+        return res.status(504).json({
+          success: false,
+          code: "ACK_TIMEOUT",
+          retryable: true,
+          eventId: eventIdFor(req.params.id),
+          invoiceId: req.params.id,
+          message: `Acknowledgement timeout after the approval was written. Retry the same event: ${String((error as any)?.message || "")}`,
+        });
+      }
       res.status((error as any)?.statusCode || 400).json({
         code: (error as any)?.code,
         success: false,
         message: publicErrorMessage(error, "Failed to approve procurement invoice")
       });
+    }
+  }
+
+  /**
+   * PUT|POST /api/procurement/invoices/:id/accounting-sync: run / resend the Accounting sync for an approved invoice.
+   * Idempotent: the same source event never makes a second bill. Returns { created | duplicate, ... }.
+   */
+  static async runAccountingSync(req: Request, res: Response) {
+    try {
+      const { ProcurementAccountingSyncService } = await import("../services/ProcurementAccountingSyncService");
+      const result = await ProcurementAccountingSyncService.syncApprovedInvoice(req.params.id, req.user?.id ?? null, { trigger: "MANUAL" });
+      res.status(200).json({ success: true, message: result.duplicate ? "Already synced - no new bill created (duplicate)" : "Accounting bill created", data: result });
+    } catch (error: any) {
+      console.error("Error running accounting sync:", error);
+      res.status((error as any)?.statusCode || 400).json({
+        success: false,
+        code: (error as any)?.code,
+        retryable: true,
+        message: publicErrorMessage(error, "Accounting sync failed"),
+      });
+    }
+  }
+
+  /** GET /api/procurement/invoices/:id/accounting-sync: sync status, linked bill/journal and the integration log. */
+  static async getAccountingSyncStatus(req: Request, res: Response) {
+    try {
+      const { ProcurementAccountingSyncService } = await import("../services/ProcurementAccountingSyncService");
+      res.json({ success: true, data: await ProcurementAccountingSyncService.getSyncStatus(req.params.id) });
+    } catch (error: any) {
+      res.status((error as any)?.statusCode || 400).json({ success: false, message: publicErrorMessage(error, "Could not load the Accounting sync status") });
     }
   }
 
@@ -1997,7 +2120,7 @@ export class ProcurementController {
         data: invoice
       });
     } catch (error: any) {
-      if (error?.message === DUPLICATE_VENDOR_BILL_REFERENCE_MESSAGE) {
+      if (String(error?.message || "").startsWith(DUPLICATE_VENDOR_BILL_REFERENCE_MESSAGE)) {
         return res.status(400).json({
           success: false,
           message: DUPLICATE_VENDOR_BILL_REFERENCE_MESSAGE
@@ -2123,8 +2246,9 @@ export class ProcurementController {
 
       res.status(200).json({
         success: true,
-        message: "Payment processed successfully",
+        message: (result as any).accountingSettlement?.status === "FAILED" ? "Payment processed, but the linked accounts-payable bill needs reconciling" : "Payment processed successfully",
         data: {
+          accountingSettlement: (result as any).accountingSettlement,
           invoice: result.invoice,
           journalEntry: {
             id: result.journalEntry.id,
@@ -2157,14 +2281,27 @@ export class ProcurementController {
         status,
         vendorId,
         matchingStatus,
-        limit = 50,
-        offset = 0
+        paymentStatus,
       } = req.query;
+      const win = listWindow(req.query as any);
 
       const where: any = {};
       if (status) where.status = status;
       if (vendorId) where.vendorId = vendorId;
       if (matchingStatus) where.matchingStatus = matchingStatus;
+      if (paymentStatus) where.paymentStatus = paymentStatus;
+      {
+        const and: any[] = [];
+        const q = searchText(req.query);
+        if (q) and.push({ OR: [{ invoiceNumber: { contains: q } }, { vendor: { is: { name: { contains: q } } } }, { purchaseOrder: { is: { poNumber: { contains: q } } } }] });
+        const dept = queryText(req.query.department);
+        if (dept) and.push({ purchaseOrder: { is: { requisition: { is: { department: dept } } } } });
+        const dated = dateRange(req.query);
+        if (dated) and.push({ invoiceDate: dated });
+        const amount = amountRange(req.query);
+        if (amount) and.push({ totalAmount: amount });
+        if (and.length) where.AND = and;
+      }
 
       const invoices = await prisma.procurementInvoice.findMany({
         where,
@@ -2222,15 +2359,17 @@ export class ProcurementController {
         orderBy: {
           createdAt: 'desc'
         },
-        take: parseInt(limit as string),
-        skip: parseInt(offset as string)
+        take: win.take,
+        skip: win.skip
       });
+      const total = await prisma.procurementInvoice.count({ where });
 
       // Ensure each invoice in response includes auto-generated invoiceNumber
       const data = (invoices as any[]).map((inv: any) => ({ ...inv, invoiceNumber: inv.invoiceNumber ?? null }));
       res.status(200).json({
         success: true,
-        data
+        data,
+        ...pageMeta(total, win)
       });
     } catch (error: any) {
       console.error("Error getting procurement invoices:", error);
@@ -2380,8 +2519,15 @@ export class ProcurementController {
         else if (v === "false" || v === "0") where.submittedByInvestee = false;
       }
 
-      const take = Math.min(Math.max(parseInt(String(limit), 10) || 50, 1), 200);
-      const skip = Math.max(parseInt(String(offset), 10) || 0, 0);
+      {
+        const and: any[] = [];
+        const q = searchText(req.query);
+        if (q) and.push({ OR: [{ grnNumber: { contains: q } }, { purchaseOrder: { is: { poNumber: { contains: q } } } }, { purchaseOrder: { is: { vendor: { is: { name: { contains: q } } } } } }] });
+        const received = dateRange(req.query);
+        if (received) and.push({ receivedDate: received });
+        if (and.length) where.AND = and;
+      }
+      const { take, skip } = listWindow(req.query as any, 50, 500);
 
       const [rows, total] = await Promise.all([
         prisma.goodsReceivedNote.findMany({
@@ -2397,9 +2543,7 @@ export class ProcurementController {
       res.status(200).json({
         success: true,
         data: rows,
-        total,
-        limit: take,
-        offset: skip,
+        ...pageMeta(total, { take, skip }),
       });
     } catch (error: any) {
       console.error("Error listing goods received notes:", error);
@@ -3009,6 +3153,46 @@ export class ProcurementController {
   }
 
   /** Suite 04 — PO PDF */
+  static async getInvoicePdf(req: Request, res: Response) {
+    try {
+      const { ProcurementInvoicePdfService } = await import("../services/ProcurementInvoicePdfService");
+      const buf = await ProcurementInvoicePdfService.render(req.params.id);
+      try {
+        const { default: AuditService } = await import("../services/AuditService");
+        await AuditService.log({ userId: (req as any).user?.id, action: "INVOICE_PDF_DOWNLOAD", entityType: "ProcurementInvoice", entityId: req.params.id, newValues: { format: "pdf", sizeBytes: buf.length }, eventType: "FILE_DOWNLOAD" });
+      } catch (_e) { /* never block the document on its audit row */ }
+      res.setHeader("Content-Type", "application/pdf");
+      res.setHeader("Content-Disposition", `attachment; filename="invoice-${req.params.id}.pdf"`);
+      res.send(buf);
+    } catch (e: any) {
+      res.status(/not found/i.test(e?.message || "") ? 404 : 400).json({ success: false, message: e.message });
+    }
+  }
+
+  private static async sendDocPdf(req: Request, res: Response, kind: "grn" | "requisition") {
+    try {
+      const { ProcurementDocPdfService } = await import("../services/ProcurementDocPdfService");
+      if (kind === "requisition" && isRequesterScoped((req as any).user)) {
+        const pr = await prisma.purchaseRequisition.findUnique({ where: { id: req.params.id }, select: { requestedById: true } });
+        if (!pr) return res.status(404).json({ success: false, message: "Requisition not found" });
+        if (pr.requestedById !== (req as any).user.id) return res.status(403).json({ success: false, message: "Not authorized to view this requisition." });
+      }
+      const buf = kind === "grn" ? await ProcurementDocPdfService.renderGrn(req.params.id) : await ProcurementDocPdfService.renderRequisition(req.params.id);
+      try {
+        const { default: AuditService } = await import("../services/AuditService");
+        await AuditService.log({ userId: (req as any).user?.id, action: kind === "grn" ? "GRN_PDF_DOWNLOAD" : "REQUISITION_PDF_DOWNLOAD", entityType: kind === "grn" ? "GoodsReceivedNote" : "PurchaseRequisition", entityId: req.params.id, newValues: { format: "pdf", sizeBytes: buf.length }, eventType: "FILE_DOWNLOAD" });
+      } catch (_e) { /* never block the document on its audit row */ }
+      res.setHeader("Content-Type", "application/pdf");
+      res.setHeader("Content-Disposition", `attachment; filename="${kind}-${req.params.id}.pdf"`);
+      res.send(buf);
+    } catch (e: any) {
+      res.status(/not found/i.test(e?.message || "") ? 404 : 400).json({ success: false, message: e.message });
+    }
+  }
+
+  static async getGrnPdf(req: Request, res: Response) { return ProcurementController.sendDocPdf(req, res, "grn"); }
+  static async getRequisitionPdf(req: Request, res: Response) { return ProcurementController.sendDocPdf(req, res, "requisition"); }
+
   static async getPurchaseOrderPdf(req: Request, res: Response) {
     try {
       const { ProcurementPoPdfService } = await import("../services/ProcurementPoPdfService");
@@ -3028,10 +3212,19 @@ export class ProcurementController {
   static async verifyPurchaseOrderToken(req: Request, res: Response) {
     try {
       const { token } = req.query;
+      // The QR on the PO PDF is scanned with a phone browser: send people to the branded verification page
+      // instead of raw JSON. The page itself calls this route asking for JSON.
+      const wantsHtml = req.accepts(["json", "html"]) === "html";
+      const uiBase = [process.env.VENDOR_PORTAL_BASE_URL, process.env.FRONTEND_URL, process.env.WEB_APP_URL, process.env.CLIENT_URL, process.env.NEXT_PUBLIC_APP_URL, process.env.PUBLIC_APP_URL]
+        .map((v) => String(v || "").trim().replace(/\/+$/, ""))
+        .find(Boolean);
+      if (wantsHtml && uiBase) {
+        return res.redirect(302, `${uiBase}/vendor/verify-po?token=${encodeURIComponent(String(token ?? ""))}`);
+      }
       const { prisma } = await import("../utils/database");
       const po = await prisma.purchaseOrder.findFirst({
         where: { poPdfVerificationToken: String(token) },
-        select: { id: true, poNumber: true, status: true },
+        select: { poNumber: true, status: true },
       });
       if (!po) return res.status(404).json({ success: false, message: "Invalid token" });
       res.json({ success: true, data: po });

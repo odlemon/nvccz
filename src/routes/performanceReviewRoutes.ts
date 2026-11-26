@@ -359,7 +359,14 @@ router.post("/", authenticate, guard, reviewPlacement, PerformanceReviewControll
  *       500:
  *         description: Internal server error
  */
-router.get("/", authenticate, guard, PerformanceReviewController.getAllPerformanceReviews);
+// Self-service: an employee may list their OWN reviews (revieweeId === caller, no reviewerId filter)
+// without the reviews view permission; every other list query keeps the method guard.
+const ownReviewsOrGuard = (req: any, res: any, next: any) => {
+  const revieweeId = typeof req.query.revieweeId === "string" ? req.query.revieweeId : "";
+  if (req.user?.id && revieweeId === req.user.id && !req.query.reviewerId) return next();
+  return guard(req, res, next);
+};
+router.get("/", authenticate, ownReviewsOrGuard, PerformanceReviewController.getAllPerformanceReviews);
 
 /**
  * @swagger-disabled-legacy

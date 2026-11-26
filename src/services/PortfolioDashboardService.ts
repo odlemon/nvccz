@@ -31,7 +31,10 @@ import { xirr } from "../utils/xirr";
  */
 const PORTFOLIO_COMPANY_INCLUDE_FOR_DASHBOARD = {
   investmentImplementation: {
-    include: { fundDisbursements: true },
+    include: {
+      fundDisbursements: true,
+      application: { select: { termSheet: { select: { equityPercentage: true } } } },
+    },
   },
 } as const;
 
@@ -555,7 +558,7 @@ export class PortfolioDashboardService {
         if (!d.disbursementDate) continue;
         const t = new Date(d.disbursementDate);
         if (Number.isNaN(t.getTime())) continue;
-        const amt = parseFloat((d.amount || new Decimal(0)).toString());
+        const amt = parseFloat((d.amountCommitmentCurrency ?? d.amount ?? new Decimal(0)).toString());
         if (!Number.isFinite(amt) || amt === 0) continue;
         deployed += Math.abs(amt);
         earliestDisb = earliestDisb == null ? t : new Date(Math.min(earliestDisb.getTime(), t.getTime()));
@@ -756,6 +759,11 @@ export class PortfolioDashboardService {
       if (params.portfolioCompanyId) {
         allPortfolioCompanies = allPortfolioCompanies.filter((c) => c.id === params.portfolioCompanyId);
       }
+
+      // UAT DASH/VAL: as of a past date the fair value is the latest approved valuation event on or before that date.
+      if (params.asOfDate) {
+        await PortfolioDashboardService.applyAsOfValuations(allPortfolioCompanies, params.asOfDate);
+      }
       
       // For aggregation, we'll use the first fund as the "primary" fund for fund-specific fields
       // but aggregate data across all funds
@@ -940,7 +948,7 @@ export class PortfolioDashboardService {
     const totalInvested = portfolioCompanies.reduce((sum, company) => {
       const disbursements = PortfolioDashboardService.disbursedUpTo(company, disbursementAsOf);
       const companyTotal = disbursements.reduce((companySum: number, d: any) => {
-        const amount = d.amount || new Decimal(0);
+        const amount = d.amountCommitmentCurrency ?? d.amount ?? new Decimal(0);
         return companySum + parseFloat(amount.toString());
       }, 0);
       return sum + companyTotal;
@@ -979,7 +987,7 @@ export class PortfolioDashboardService {
           const disb = PortfolioDashboardService.disbursedUpTo(c, disbursementAsOf);
           return (
             sum +
-            disb.reduce((s: number, d: any) => s + parseFloat((d.amount || new Decimal(0)).toString()), 0)
+            disb.reduce((s: number, d: any) => s + parseFloat((d.amountCommitmentCurrency ?? d.amount ?? new Decimal(0)).toString()), 0)
           );
         }, 0);
         const committedFallback = parseFloat((fund.totalAmount || new Decimal(0)).toString());
@@ -1030,7 +1038,7 @@ export class PortfolioDashboardService {
     const totalInvestment = portfolioCompanies.reduce((sum, company) => {
       const disbursements = PortfolioDashboardService.disbursedUpTo(company, disbursementAsOf);
       const companyTotal = disbursements.reduce((companySum: number, d: any) => {
-        const amount = d.amount || new Decimal(0);
+        const amount = d.amountCommitmentCurrency ?? d.amount ?? new Decimal(0);
         return companySum + parseFloat(amount.toString());
       }, 0);
       return sum + companyTotal;
@@ -1208,7 +1216,7 @@ export class PortfolioDashboardService {
             return disbursementDate <= quarterEndDate && d.status === 'DISBURSED';
           })
           .reduce((companySum: number, d: any) => {
-            const amount = d.amount || new Decimal(0);
+            const amount = d.amountCommitmentCurrency ?? d.amount ?? new Decimal(0);
             return companySum + parseFloat(amount.toString());
           }, 0);
         return sum + companyTotal;
@@ -1234,7 +1242,7 @@ export class PortfolioDashboardService {
           if (!d.disbursementDate) continue;
           const disbDate = new Date(d.disbursementDate);
           if (disbDate > quarterEndDate) continue;
-          const amt = parseFloat((d.amount || new Decimal(0)).toString());
+          const amt = parseFloat((d.amountCommitmentCurrency ?? d.amount ?? new Decimal(0)).toString());
           if (!Number.isFinite(amt) || amt === 0) continue;
           cashflows.push({ amount: -Math.abs(amt), date: PortfolioDashboardService.asUtcNoon(disbDate) });
         }
@@ -1326,7 +1334,7 @@ export class PortfolioDashboardService {
 
       // Total investment cost = sum of all disbursed amounts (as-of when configured)
       const totalInvestmentCost = disbursements.reduce((sum: number, d: any) => {
-        const amount = d.amount || new Decimal(0);
+        const amount = d.amountCommitmentCurrency ?? d.amount ?? new Decimal(0);
         return sum + parseFloat(amount.toString());
       }, 0);
       
@@ -1350,7 +1358,9 @@ export class PortfolioDashboardService {
       
       // Current ownership from capTable or default
       const capTable = company.capTable as any;
-      const currentOwnership = capTable?.currentOwnership || null;
+      // No cap table yet: fall back to the equity % agreed in the term sheet (shown as agreed ownership).
+      const termSheetEquity = Number((company.investmentImplementation as any)?.application?.termSheet?.equityPercentage);
+      const currentOwnership = capTable?.currentOwnership || (Number.isFinite(termSheetEquity) && termSheetEquity > 0 ? termSheetEquity : null);
       
       // Realized value
       const realized = this.getRealizedValue(company);
@@ -1374,7 +1384,7 @@ export class PortfolioDashboardService {
         if (!d.disbursementDate) continue;
         const dt = new Date(d.disbursementDate);
         if (Number.isNaN(dt.getTime())) continue;
-        const amt = parseFloat((d.amount || new Decimal(0)).toString());
+        const amt = parseFloat((d.amountCommitmentCurrency ?? d.amount ?? new Decimal(0)).toString());
         if (!Number.isFinite(amt) || amt === 0) continue;
         deployed += Math.abs(amt);
         earliest = earliest == null ? dt : new Date(Math.min(earliest.getTime(), dt.getTime()));
@@ -2095,7 +2105,34 @@ export class PortfolioDashboardService {
   /**
    * Get fair market value from portfolio company financialKpis
    */
+  /**
+   * Sets `__fmvAsOf` on each company that has valuation events: the newest event with valuationDate on or before
+   * `asOf` (end of that day, UTC), or 0 when every event is dated later. Companies with no events are untouched.
+   */
+  private static async applyAsOfValuations(companies: any[], asOf: Date): Promise<void> {
+    const ids = companies.map((c) => c.id).filter(Boolean);
+    if (!ids.length || Number.isNaN(asOf.getTime())) return;
+    const rows = await prisma.$queryRawUnsafe<Array<{ portfolioCompanyId: string; newAmount: any; valuationDate: Date }>>(
+      `SELECT portfolioCompanyId, newAmount, valuationDate FROM portfolio_company_valuations
+        WHERE portfolioCompanyId IN (${ids.map(() => "?").join(",")})
+        ORDER BY valuationDate ASC, createdAt ASC`,
+      ...ids
+    ).catch(() => []);
+    const cutoff = new Date(Date.UTC(asOf.getUTCFullYear(), asOf.getUTCMonth(), asOf.getUTCDate(), 23, 59, 59, 999)).getTime();
+    const hasEvents = new Set<string>();
+    const latest = new Map<string, number>();
+    for (const r of rows) {
+      hasEvents.add(r.portfolioCompanyId);
+      if (new Date(r.valuationDate).getTime() <= cutoff) latest.set(r.portfolioCompanyId, Number(r.newAmount));
+    }
+    for (const c of companies) {
+      if (!hasEvents.has(c.id)) continue;
+      (c as any).__fmvAsOf = latest.has(c.id) ? latest.get(c.id) : 0;
+    }
+  }
+
   private static getFairMarketValue(company: any): number {
+    if (typeof company.__fmvAsOf === "number") return company.__fmvAsOf;
     const financialKpis = company.financialKpis as any;
     if (financialKpis?.latestKpiValues?.PORTFOLIO_FAIR_VALUE) {
       const fairValue = financialKpis.latestKpiValues.PORTFOLIO_FAIR_VALUE || new Decimal(0);
@@ -2109,8 +2146,9 @@ export class PortfolioDashboardService {
     if (typeof monEq === "number" && Number.isFinite(monEq) && monEq > 0) {
       return monEq;
     }
-    // Fallback to annual revenue as proxy
-    return parseFloat(company.annualRevenue?.toString() || '0');
+    // No valuation on record: the holding contributes 0 to AUM / TVPI. Annual revenue is not a value (UAT 2026-11-26:
+    // it inflated Home AUM to US$8.6M against US$210k of approved valuations), so it is no longer used as a proxy.
+    return 0;
   }
   
   /**

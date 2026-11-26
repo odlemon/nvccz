@@ -46,6 +46,81 @@ export function requirePortfolioPermission(resource: string, action: string, leg
   };
 }
 
+/**
+ * Like requirePortfolioPermission, but passes when ANY of the given resource/action pairs is granted.
+ * Used where one read serves several screens: the Portfolio dashboard's fund filter calls GET /funds,
+ * so a policy with dashboard.view but not funds.view (e.g. M&E) got a 403 on the dashboard itself.
+ */
+export function requireAnyPortfolioPermission(pairs: Array<[string, string]>, legacyRoles?: string[]) {
+  return async (req: AuthRequest, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      const access = await RbacService.effectivePortfolio(req.user);
+      if (access.source === "protected-admin") return next();
+      const granted = pairs.some(
+        ([resource, action]) =>
+          access.permissions[`portfolio.${resource}.${action}`] === true ||
+          access.permissions[`portfolio.${resource}.manage`] === true
+      );
+      if (granted) return next();
+      if (access.source !== "configured" && legacyRoles?.length) {
+        authorize(legacyRoles)(req, res, next);
+        return;
+      }
+      res.status(403).json({ success: false, code: "PORTFOLIO_PERMISSION_DENIED", message: "Portfolio permission denied." });
+    } catch (_error) {
+      res.status(503).json({ success: false, code: "PORTFOLIO_AUTHORIZATION_UNAVAILABLE", message: "Portfolio authorization is temporarily unavailable." });
+    }
+  };
+}
+
+/**
+ * Read gate for portfolio company / valuation data (UAT 2026-11-26: any signed-in staff user, e.g. a
+ * procurement Requestor, could read it). Allows anyone holding at least one Portfolio permission, plus
+ * the executive / finance roles that consume portfolio data (consolidation, board packs).
+ */
+// Finance roles are included because Accounting > Group Consolidation reads the company register (prod check 2026-11-26).
+const PORTFOLIO_DATA_READ_ROLES = ["admin", "ceo", "cfo", "chief_financial_officer", "cio", "fund_manager", "portfolio_mgr", "inv_analyst", "fin_mgr", "finance_manager", "fin_off", "finance_officer", "accountant"];
+const portfolioRoleTokens = (user: any) => {
+  const norm = (v: any) => String(v || "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+  return new Set([norm(user?.roleCode), norm(user?.role?.name), norm(user?.role?.code)]);
+};
+
+export function requirePortfolioDataRead(extraRoles: string[] = []) {
+  const fallback = [...PORTFOLIO_DATA_READ_ROLES, ...extraRoles];
+  return async (req: AuthRequest, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      const access: any = await RbacService.effectivePortfolio(req.user);
+      if (access.source === "protected-admin" || Object.entries(access.permissions || {}).some(([k, v]) => k.startsWith("portfolio.") && v === true)) {
+        next();
+        return;
+      }
+      const tokens = portfolioRoleTokens(req.user);
+      if (fallback.some((r) => tokens.has(r))) {
+        next();
+        return;
+      }
+      authorize(fallback)(req, res, next);
+    } catch (_error) {
+      res.status(503).json({ success: false, code: "PORTFOLIO_AUTHORIZATION_UNAVAILABLE", message: "Portfolio authorization is temporarily unavailable." });
+    }
+  };
+}
+
+/**
+ * Non-throwing form of the same rule, for endpoints that serve everyone but must return a smaller payload
+ * to people who cannot read portfolio data (e.g. the requisition modal's company picker).
+ */
+export async function canReadPortfolioData(user: any): Promise<boolean> {
+  try {
+    const access: any = await RbacService.effectivePortfolio(user);
+    if (access.source === "protected-admin" || Object.entries(access.permissions || {}).some(([k, v]) => k.startsWith("portfolio.") && v === true)) return true;
+  } catch (_e) {
+    return false;
+  }
+  const roles = portfolioRoleTokens(user);
+  return PORTFOLIO_DATA_READ_ROLES.some((r) => roles.has(r));
+}
+
 export { authorize };
 
 /**
@@ -250,7 +325,10 @@ export function requireApplicantRole() {
     const roleName = req.user.role?.name?.toLowerCase();
     const roleCode = req.user.roleCode?.toString().toUpperCase();
 
-    const isApplicant = roleName === "applicant" || roleCode === "APPLICANT";
+    // Same set the investee login gate admits (portalAuth.assertPortalLoginAllowed); a narrower check here would let an
+    // "investee" role sign in and then get 403 on every investee-portal call.
+    const isApplicant =
+      roleName === "applicant" || roleName === "investee" || roleCode === "APPLICANT" || roleCode === "INVESTEE";
 
     if (!isApplicant) {
       res.status(403).json({
@@ -274,4 +352,55 @@ export async function getEffectivePermissionsForUser(
   );
   const blocked = await CompliancePermissionService.getBlockedPermissionsForUser(userId);
   return filterPermissionsByCompliance(rolePermissions || [], blocked);
+}
+
+/**
+ * Deal-team write gate (UAT CFG-005 / DD-004). Applied after requirePortfolioPermission on due-diligence writes.
+ * An analyst may change DD data only on deals they are assigned to (assigned analyst, deal lead, DD reviewer).
+ * Managers (portfolio deals approve/manage), admins, CEO and CIO are not restricted. Denials return 403 and are
+ * recorded by the Portfolio activity trail (PORTFOLIO_DENIED).
+ */
+export function requireAssignedDealTeam() {
+  return async (req: AuthRequest, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      const user: any = req.user;
+      const applicationId = String(req.params.id || "");
+      if (!user?.id || !applicationId) {
+        next();
+        return;
+      }
+      const roleName = String(user.role?.name || user.roleCode || "").trim().toLowerCase();
+      if (["admin", "super admin", "superadmin", "ceo", "cio"].includes(roleName)) {
+        next();
+        return;
+      }
+      const access: any = await RbacService.effectivePortfolio(user);
+      const p = access?.permissions || {};
+      if (access?.source === "protected-admin" || p["portfolio.deals.approve"] === true || p["portfolio.deals.manage"] === true) {
+        next();
+        return;
+      }
+      const { prisma } = await import("../utils/database");
+      const rows: any[] = await prisma.$queryRawUnsafe(
+        "SELECT a.assignedAnalystId, a.deal_lead_id AS dealLeadId, (SELECT d.reviewerId FROM due_diligence_reviews d WHERE d.applicationId = a.id LIMIT 1) AS reviewerId FROM applications a WHERE a.id = ? LIMIT 1",
+        applicationId
+      );
+      const row = rows[0];
+      if (!row) {
+        next();
+        return;
+      }
+      if ([row.assignedAnalystId, row.dealLeadId, row.reviewerId].some((v) => v && String(v) === String(user.id))) {
+        next();
+        return;
+      }
+      res.status(403).json({
+        success: false,
+        code: "DEAL_NOT_ASSIGNED",
+        message: "You are not assigned to this deal, so you cannot change its due diligence.",
+      });
+    } catch (_error) {
+      res.status(503).json({ success: false, code: "PORTFOLIO_AUTHORIZATION_UNAVAILABLE", message: "Portfolio authorization is temporarily unavailable." });
+    }
+  };
 }

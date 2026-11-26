@@ -1,4 +1,5 @@
 // @ts-nocheck
+import { qaFaultPoint } from "../utils/qaFaults";
 import { PrismaClient } from "@prisma/client";
 import { isPlatformMediaReference } from "../utils/safeFetchUrl";
 import { VendorBankService } from "./VendorBankService";
@@ -258,7 +259,16 @@ export class ProcurementService {
       const q = Number(item?.quantity);
       if (!Number.isFinite(q) || q <= 0) throw new Error(`Line ${n}: quantity must be greater than zero.`);
       const raw = item?.unitPrice ?? item?.estimatedUnitPrice;
-      if (raw != null && raw !== "" && (!Number.isFinite(Number(raw)) || Number(raw) < 0)) {
+      if (raw != null && raw !== "" && !Number.isFinite(Number(raw))) {
+        throw new Error(`Line ${n}: the estimated unit price must be a number.`);
+      }
+      if (raw != null && raw !== "" && Math.abs(Number(raw) * 100 - Math.round(Number(raw) * 100)) > 1e-6) {
+        throw new Error(`Line ${n}: the estimated unit price can have at most two decimal places.`);
+      }
+      if (raw != null && raw !== "" && Number(raw) > 999999999.99) {
+        throw new Error(`Line ${n}: the estimated unit price is too large.`);
+      }
+      if (raw != null && raw !== "" && Number(raw) < 0) {
         throw new Error(`Line ${n}: the estimated unit price cannot be negative.`);
       }
     });
@@ -1200,7 +1210,18 @@ export class ProcurementService {
           });
           const recipients = await ProcurementService.resolveProcurementDeskNotifyRecipients();
           const { EmailNotificationService } = await import("./EmailNotificationService");
-          await EmailNotificationService.sendInvesteeDrawdownSubmittedToProcurementDesk({
+          const retryNotify = async <T,>(label: string, fn: () => Promise<T>): Promise<T> => {
+            let lastErr: unknown;
+            for (let attempt = 1; attempt <= 3; attempt++) {
+              try { return await fn(); } catch (e) {
+                lastErr = e;
+                console.error(`Suite 02: ${label} attempt ${attempt}/3 failed:`, (e as Error)?.message);
+                if (attempt < 3) await new Promise((r) => setTimeout(r, 300 * attempt));
+              }
+            }
+            throw lastErr;
+          };
+          try { await retryNotify("desk email", () => EmailNotificationService.sendInvesteeDrawdownSubmittedToProcurementDesk({
             recipients,
             portfolioCompanyName: pcName?.name ?? "Portfolio company",
             requisitionNumber: updatedRequisition.requisitionNumber,
@@ -1208,7 +1229,11 @@ export class ProcurementService {
             drawdownAmount: String(requisition.drawdownRequestAmount),
             submittedByName: `${requisition.requestedBy.firstName} ${requisition.requestedBy.lastName}`,
             useOfFundsDocumentUrl: requisition.useOfFundsDocumentUrl,
-          });
+          })); } catch (emailErr) { console.error("desk email failed after retries:", (emailErr as Error)?.message); }
+          try {
+            const deskUsers = await prisma.user.findMany({ where: { OR: [{ userDepartment: Department.PROCUREMENT }, { roleCode: { in: ["PROC_MGR", "PROC_OFF", "BUYER", "PROC_COORD"] } }] }, select: { id: true } });
+            if (deskUsers.length) await retryNotify("in-app desk notification", () => prisma.notification.createMany({ data: deskUsers.map((u) => ({ userId: u.id, title: "Investee requisition submitted", message: `${updatedRequisition.requisitionNumber} (${updatedRequisition.title}) was submitted for review.`, type: "INVESTEE_REQUISITION_SUBMITTED", relatedEntity: "PurchaseRequisition", relatedEntityId: requisitionId, data: { requisitionId } })) }));
+          } catch (inAppErr) { console.error("in-app desk notification failed:", (inAppErr as Error)?.message); }
         } catch (notifyErr) {
           console.error(
             "⚠️  Suite 02: failed to notify procurement desk:",
@@ -1219,8 +1244,10 @@ export class ProcurementService {
       }
 
       // §10/§11 gates, in one place: required fields, suggested-vendor rule, plan link and consumption, budget availability.
+      if (!String((requisition as any).justification ?? "").trim()) throw new Error("A justification is required before the requisition can be submitted.");
       if (!requisition.requiredDate) throw new Error("A required date is needed before the requisition can be submitted.");
       if (!requisition.currencyId) throw new Error("A currency is needed before the requisition can be submitted.");
+      if (!(Number((requisition as any).totalAmount) > 0)) throw new Error("The requisition total must be greater than zero before it can be submitted. Enter an estimated unit price.");
       await ProcurementRequisitionRulesService.assertSuggestedVendor(requisition as any);
       const requisitionCurrency = requisition.currencyId
         ? (await prisma.currency.findUnique({ where: { id: requisition.currencyId }, select: { code: true } }))?.code ?? null
@@ -1376,7 +1403,29 @@ export class ProcurementService {
   /**
    * Approve a purchase requisition (only by department head)
    */
+  /**
+   * Approve/reject decisions on one requisition are applied one at a time. Two simultaneous clicks on Approve (or a retried
+   * request) used to both read the requisition as pending and each record an APPROVED decision; the second caller now waits,
+   * re-reads the status and is refused like any later attempt. Per API process.
+   */
+  private static requisitionDecisionQueues = new Map<string, Promise<unknown>>();
+  private static async serialiseRequisitionDecision<T>(requisitionId: string, work: () => Promise<T>): Promise<T> {
+    const previous = this.requisitionDecisionQueues.get(requisitionId) ?? Promise.resolve();
+    const run = previous.catch(() => undefined).then(work);
+    const tail = run.catch(() => undefined);
+    this.requisitionDecisionQueues.set(requisitionId, tail);
+    try {
+      return await run;
+    } finally {
+      if (this.requisitionDecisionQueues.get(requisitionId) === tail) this.requisitionDecisionQueues.delete(requisitionId);
+    }
+  }
+
   static async approvePurchaseRequisition(requisitionId: string, approvedById: string) {
+    return this.serialiseRequisitionDecision(requisitionId, () => this.approvePurchaseRequisitionUnserialised(requisitionId, approvedById));
+  }
+
+  private static async approvePurchaseRequisitionUnserialised(requisitionId: string, approvedById: string) {
     await UserMasterPolicyService.assertCanAct(prisma, approvedById);
     try {
       const requisition = await prisma.purchaseRequisition.findUnique({
@@ -2322,13 +2371,6 @@ export class ProcurementService {
         },
       }));
 
-      const {
-        signVendorPortalToken,
-        rfqPortalTokenExpiryUnixSeconds,
-        VENDOR_PORTAL_KIND_RFQ_SUBMIT,
-      } = await import("../utils/vendorPortalToken");
-      const rfqExp = rfqPortalTokenExpiryUnixSeconds(rfqRow.closingAt);
-
       for (const v of vendors) {
         await prisma.rfqVendorInvitation.create({
           data: {
@@ -2372,7 +2414,9 @@ export class ProcurementService {
       }
 
       // Send the invitations now, unless the event is being saved as a draft (it is sent when it is published)
-      if (!saveAsDraft) await ProcurementService.dispatchRfqInvitations(rfqRow.id);
+      const deliverySummary = !saveAsDraft
+        ? await ProcurementService.dispatchRfqInvitations(rfqRow.id)
+        : { sent: 0, failed: 0, pending: vendors.length };
 
       // Audit log
       console.log("\n📊 Step 5: Creating audit log...");
@@ -2386,10 +2430,10 @@ export class ProcurementService {
       console.log("✅ Audit log created");
 
       console.log("\n════════════════════════════════════════════════════════════════");
-      console.log("✅ RFQ SENT SUCCESSFULLY TO ALL VENDORS!");
+      console.log(`RFQ invitation delivery: ${deliverySummary.sent} sent, ${deliverySummary.failed} failed, ${deliverySummary.pending} pending`);
       console.log("════════════════════════════════════════════════════════════════");
       console.log(`📋 RFQ Number: ${rfqNumber}`);
-      console.log(`👥 Vendors Contacted: ${vendors.length}`);
+      console.log(`👥 Vendors Selected: ${vendors.length}`);
       vendors.forEach(v => console.log(`   - ${v.name} (${v.email})`));
       console.log(`📦 Items: ${resolvedItems.length}`);
       console.log("   1. Vendors receive RFQ via email");
@@ -2405,7 +2449,10 @@ export class ProcurementService {
       return {
         rfqNumber,
         ...rfqData,
-        message: `RFQ sent to ${vendors.length} vendor(s) successfully`
+        deliverySummary,
+        message: saveAsDraft
+          ? "RFQ saved as a draft"
+          : `${deliverySummary.sent} invitation(s) sent${deliverySummary.failed ? `; ${deliverySummary.failed} failed` : ""}${deliverySummary.pending ? `; ${deliverySummary.pending} pending` : ""}`
       };
     } catch (error) {
       console.error("\n════════════════════════════════════════════════════════════════");
@@ -2433,35 +2480,57 @@ export class ProcurementService {
     const deliveryAddress = rfqRow.deliveryAddress;
     const specialRequirements = rfqRow.specialRequirements;
     const resolvedItems: any[] = ((rfqRow.itemsSnapshot as any)?.items ?? []) as any[];
-    const vendors = rfqRow.invitations.filter((inv) => inv.deliveryStatus !== "SENT").map((inv) => inv.vendor);
-      for (const vendor of vendors) {
+    const invitations = rfqRow.invitations.filter((inv) => inv.deliveryStatus !== "SENT");
+    const summary = { sent: 0, failed: 0, pending: 0 };
+      for (const invitation of invitations) {
+        const vendor = invitation.vendor;
         console.log(`   📤 Sending to: ${vendor.name} (${vendor.email})`);
         
-        const portalToken = signVendorPortalToken({
-          k: VENDOR_PORTAL_KIND_RFQ_SUBMIT,
-          v: vendor.id,
-          r: rfqRow.id,
-          exp: rfqExp,
-        });
-
         try {
+          const { ensureRfqVendorPortalToken } = await import("./sourcing/RfqVendorPortalLinkService");
+          const portalToken = await ensureRfqVendorPortalToken(invitation, rfqRow.closingAt);
+          const trackingToken = invitation.trackingToken || randomBytes(32).toString("hex");
+          if (!invitation.trackingToken) {
+            await prisma.rfqVendorInvitation.update({
+              where: { id: invitation.id },
+              data: { trackingToken },
+            });
+          }
+          const apiBase = String(process.env.PROCUREMENT_TRACKING_BASE_URL || process.env.API_PUBLIC_BASE_URL || process.env.BASE_URL || process.env.API_URL || "http://localhost:3009/api").replace(/\/+$/, "");
+          const trackingPixelUrl = `${apiBase}/public/procurement-email/open/${trackingToken}.gif`;
           const { notify } = await import("./notifications/ProcurementNotifier");
           const { buildVendorRfqResponsePageUrl } = await import("../utils/vendorRfqEmailLinks");
           const { getEmailBrandingCached } = await import("../utils/emailBranding");
+          // The email goes out after this request returns: the invitation is recorded as SENDING now, and SENT / FAILED when the mail server answers.
+          await prisma.rfqVendorInvitation.update({
+            where: { procurementRfqId_vendorId: { procurementRfqId: rfqRow.id, vendorId: vendor.id } },
+            data: { deliveryStatus: "SENDING", deliveryError: null, lastDeliveryAttemptAt: new Date() },
+          });
+          const invitationKey = { procurementRfqId: rfqRow.id, vendorId: vendor.id };
           const outcome = await notify("RFQ_INVITATION", {
+            onEmailResult: async (r) => {
+              if (r.status === "FAILED") {
+                await prisma.rfqVendorInvitation.update({ where: { procurementRfqId_vendorId: invitationKey }, data: { deliveryStatus: "FAILED", deliveryError: String(r.error || "The invitation email could not be sent.").slice(0, 2000), lastDeliveryAttemptAt: new Date() } });
+              } else {
+                await prisma.rfqVendorInvitation.update({ where: { procurementRfqId_vendorId: invitationKey }, data: { emailSentAt: new Date(), deliveryStatus: "SENT", deliveryError: r.status === "BLOCKED" ? "Held by the mail guard (outbound mail is blocked here)" : null, lastDeliveryAttemptAt: new Date() } });
+              }
+            },
             emails: [vendor.email], entityType: "ProcurementRfq", entityId: rfqRow.id, linkLabel: "Respond to this request",
-            link: buildVendorRfqResponsePageUrl({ invitationToken: portalToken, rfqNumber, fallbackBaseUrl: (await getEmailBrandingCached()).website }) || undefined,
+            trackingPixelUrl,
+            // The button goes through the click counter, which then forwards to the same response page.
+            link: `${apiBase}/public/procurement-email/click/${trackingToken}`,
             vars: {
               ref: rfqNumber, title, closing: rfqDeadline ? new Date(rfqDeadline).toISOString().slice(0, 16).replace("T", " ") + " UTC" : "", delivery: deliveryAddress || "",
               items: resolvedItems.map((i: any) => `${i.quantity} ${i.unit || "unit"} ${i.itemName}`).join("; ").slice(0, 600), special: specialRequirements || "", contact: (await getEmailBrandingCached()).companyName,
             },
           });
-          if (outcome.enabled && outcome.emailFailed) throw new Error("The invitation email could not be sent.");
+          if (outcome.enabled && outcome.emailQueued) { summary.pending += 1; console.log(`   ⏳ Email to ${vendor.name} queued`); continue; }
           if (!outcome.enabled || !(outcome.emailSent || outcome.emailBlocked)) {
             await prisma.rfqVendorInvitation.update({
               where: { procurementRfqId_vendorId: { procurementRfqId: rfqRow.id, vendorId: vendor.id } },
               data: { deliveryStatus: "PENDING", deliveryError: "Invitation emails are switched off in the notification rules", lastDeliveryAttemptAt: new Date() },
             });
+            summary.pending += 1;
             continue;
           }
           await prisma.rfqVendorInvitation.update({
@@ -2478,6 +2547,7 @@ export class ProcurementService {
               lastDeliveryAttemptAt: new Date(),
             },
           });
+          summary.sent += 1;
           console.log(`   ✅ Sent to ${vendor.name}`);
         } catch (sendErr: any) {
           await prisma.rfqVendorInvitation.update({
@@ -2493,10 +2563,11 @@ export class ProcurementService {
               lastDeliveryAttemptAt: new Date(),
             },
           });
+          summary.failed += 1;
           console.error(`   ❌ Failed to send to ${vendor.name}:`, sendErr?.message || sendErr);
-          throw sendErr;
         }
       }
+    return summary;
   }
 
   /**
@@ -2538,6 +2609,9 @@ export class ProcurementService {
                 rejectionContentFingerprint: true,
               },
             },
+            invitations: {
+              select: { deliveryStatus: true, emailSentAt: true, emailOpenedAt: true },
+            },
           },
           orderBy: { createdAt: "desc" },
           take: limit,
@@ -2561,6 +2635,13 @@ export class ProcurementService {
         createdAt: r.createdAt,
         createdBy: r.createdBy,
         requisition: r.requisition,
+        invitationStats: {
+          total: r.invitations.length,
+          sent: r.invitations.filter((i) => i.deliveryStatus === "SENT").length,
+          failed: r.invitations.filter((i) => i.deliveryStatus === "FAILED" || i.deliveryStatus === "BOUNCED").length,
+          pending: r.invitations.filter((i) => !i.deliveryStatus || i.deliveryStatus === "PENDING" || i.deliveryStatus === "SENDING").length,
+          opened: r.invitations.filter((i) => !!i.emailOpenedAt).length,
+        },
         source: "procurement_rfqs",
       }));
 
@@ -2627,6 +2708,8 @@ export class ProcurementService {
       }
 
       await VendorGateService.assertTransactable(vendor, "PO");
+      // The vendor master's agreed terms apply when the order does not name its own.
+      const orderPaymentTerms = (paymentTerms && String(paymentTerms).trim()) || (vendor as any).paymentTerms || undefined;
 
       if (quotationId) {
         const qRow = await prisma.vendorQuotation.findUnique({
@@ -2718,7 +2801,7 @@ export class ProcurementService {
           currencyId: effectiveCurrencyId,
           expectedDeliveryDate,
           shippingAddress,
-          paymentTerms,
+          paymentTerms: orderPaymentTerms,
           deliveryTerms,
           createdById,
           status: "DRAFT",
@@ -2822,6 +2905,101 @@ export class ProcurementService {
   /**
    * Send/Approve Purchase Order and email to vendor
    */
+  /**
+   * Renders the PO PDF and emails it to the vendor (with the invoice-upload link). Runs after the send request has returned
+   * (and again from "Resend email"); never throws. The outcome (SENT / FAILED / BLOCKED, with the error) is written to the
+   * procurement notification log under PO_VENDOR_EMAIL so the register can show it and a user can retry.
+   */
+  static async deliverPurchaseOrderEmail(
+    poId: string,
+    actorId: string,
+    options?: { quotationAcceptContext?: { quotationNumber: string; quotationAmount: number; currencyCode: string; reviewNotes?: string; rfqNumber?: string } },
+  ): Promise<{ status: "SENT" | "FAILED" | "BLOCKED"; error: string | null }> {
+    const { log: writeLog } = await import("./notifications/ProcurementNotifier");
+    let to: string | null = null, poNumber = poId;
+    const done = async (status: "SENT" | "FAILED" | "BLOCKED", error: string | null) => {
+      await writeLog([{ eventKey: "PO_VENDOR_EMAIL", recipientEmail: to, recipientId: null, channel: "EMAIL", status, reason: error, entityType: "PurchaseOrder", entityId: poId, title: `Purchase order ${poNumber} emailed to the vendor` }]);
+      return { status, error };
+    };
+    try {
+      const purchaseOrder = await prisma.purchaseOrder.findUnique({ where: { id: poId }, include: { vendor: true, currency: true, items: true, createdBy: true } });
+      if (!purchaseOrder) return await done("FAILED", "Purchase order not found");
+      poNumber = purchaseOrder.poNumber;
+      to = purchaseOrder.vendor.email ?? null;
+      if (!purchaseOrder.vendor.email) return await done("FAILED", "Vendor email address is required to send PO");
+      const existing: any = purchaseOrder;
+      if (!existing.vendorAckToken || !existing.poPdfVerificationToken) {
+        await prisma.purchaseOrder.update({ where: { id: poId }, data: { vendorAckToken: existing.vendorAckToken || randomBytes(24).toString("hex"), poPdfVerificationToken: existing.poPdfVerificationToken || randomBytes(24).toString("hex") } });
+      }
+      const [{ ProcurementPoPdfService }, { loadCapitalCallAccountingLetterhead }, { EmailNotificationService }] =
+        await Promise.all([
+          import("./ProcurementPoPdfService"),
+          import("../utils/capitalCallAccountingLetterhead"),
+          import("./EmailNotificationService"),
+        ]);
+
+      const letterhead = await loadCapitalCallAccountingLetterhead();
+      const pdfBuf = await ProcurementPoPdfService.renderPurchaseOrderPdf(poId, { letterhead });
+      if (!pdfBuf?.length) {
+        throw new Error("Purchase order PDF generation returned an empty buffer");
+      }
+      const safeBase = String(purchaseOrder.poNumber || poId)
+        .replace(/[^a-zA-Z0-9._-]+/g, "_")
+        .replace(/^_+|_+$/g, "");
+      const pdfAttachment = {
+        filename: `PurchaseOrder-${safeBase}.pdf`,
+        content: pdfBuf,
+      };
+      console.log("   ✅ PO PDF generated");
+
+      const {
+        signVendorPortalToken,
+        poInvoicePortalTokenExpiryUnixSeconds,
+        VENDOR_PORTAL_KIND_PO_VENDOR_INVOICE,
+      } = await import("../utils/vendorPortalToken");
+      const { escapeVendorPoInvoiceSubmitUrlForEmailHref } = await import("../utils/vendorPoInvoiceEmailLinks");
+      const invExp = poInvoicePortalTokenExpiryUnixSeconds();
+      const invoicePortalToken = signVendorPortalToken({
+        k: VENDOR_PORTAL_KIND_PO_VENDOR_INVOICE,
+        v: purchaseOrder.vendorId,
+        p: poId,
+        exp: invExp,
+      });
+      const vendorInvoiceSubmitUrlEscaped =
+        escapeVendorPoInvoiceSubmitUrlForEmailHref(invoicePortalToken) || undefined;
+
+      await EmailNotificationService.sendPurchaseOrderToVendor({
+        vendorName: purchaseOrder.vendor.name,
+        vendorEmail: purchaseOrder.vendor.email,
+        poNumber: purchaseOrder.poNumber,
+        poDate: purchaseOrder.createdAt,
+        totalAmount: Number(purchaseOrder.totalAmount),
+        currency: purchaseOrder.currency?.code || "USD",
+        items: purchaseOrder.items.map((item) => ({
+          itemName: item.itemName,
+          description: item.description || "",
+          quantity: Number(item.quantity),
+          unit: item.unit || undefined,
+          unitPrice: Number(item.unitPrice),
+          total: Number(item.totalPrice),
+        })),
+        deliveryAddress: purchaseOrder.shippingAddress || undefined,
+        expectedDeliveryDate: purchaseOrder.expectedDeliveryDate || undefined,
+        paymentTerms: purchaseOrder.paymentTerms || undefined,
+        notes: undefined,
+        pdfAttachment,
+        vendorInvoiceSubmitUrlEscaped,
+        vendorInvoicePortalToken: invoicePortalToken,
+        quotationAcceptContext: options?.quotationAcceptContext,
+      });
+
+      return await done("SENT", null);
+    } catch (e: any) {
+      console.error(`   PO email failed (${poNumber}):`, e?.message || e);
+      return await done("FAILED", String(e?.message || e).slice(0, 240));
+    }
+  }
+
   static async sendPurchaseOrder(
     poId: string,
     sentById: string,
@@ -2899,71 +3077,7 @@ export class ProcurementService {
         data: { vendorAckToken, poPdfVerificationToken },
       });
 
-      console.log("\n🧾 Step 2a: Rendering branded PO PDF with accounting letterhead (required, same pipeline as sales invoices)...");
-
-      const [{ ProcurementPoPdfService }, { loadCapitalCallAccountingLetterhead }, { EmailNotificationService }] =
-        await Promise.all([
-          import("./ProcurementPoPdfService"),
-          import("../utils/capitalCallAccountingLetterhead"),
-          import("./EmailNotificationService"),
-        ]);
-
-      const letterhead = await loadCapitalCallAccountingLetterhead();
-      const pdfBuf = await ProcurementPoPdfService.renderPurchaseOrderPdf(poId, { letterhead });
-      if (!pdfBuf?.length) {
-        throw new Error("Purchase order PDF generation returned an empty buffer");
-      }
-      const safeBase = String(purchaseOrder.poNumber || poId)
-        .replace(/[^a-zA-Z0-9._-]+/g, "_")
-        .replace(/^_+|_+$/g, "");
-      const pdfAttachment = {
-        filename: `PurchaseOrder-${safeBase}.pdf`,
-        content: pdfBuf,
-      };
-      console.log("   ✅ PO PDF generated");
-
-      const {
-        signVendorPortalToken,
-        poInvoicePortalTokenExpiryUnixSeconds,
-        VENDOR_PORTAL_KIND_PO_VENDOR_INVOICE,
-      } = await import("../utils/vendorPortalToken");
-      const { escapeVendorPoInvoiceSubmitUrlForEmailHref } = await import("../utils/vendorPoInvoiceEmailLinks");
-      const invExp = poInvoicePortalTokenExpiryUnixSeconds();
-      const invoicePortalToken = signVendorPortalToken({
-        k: VENDOR_PORTAL_KIND_PO_VENDOR_INVOICE,
-        v: purchaseOrder.vendorId,
-        p: poId,
-        exp: invExp,
-      });
-      const vendorInvoiceSubmitUrlEscaped =
-        escapeVendorPoInvoiceSubmitUrlForEmailHref(invoicePortalToken) || undefined;
-
-      await EmailNotificationService.sendPurchaseOrderToVendor({
-        vendorName: purchaseOrder.vendor.name,
-        vendorEmail: purchaseOrder.vendor.email,
-        poNumber: purchaseOrder.poNumber,
-        poDate: purchaseOrder.createdAt,
-        totalAmount: Number(purchaseOrder.totalAmount),
-        currency: purchaseOrder.currency?.code || "USD",
-        items: purchaseOrder.items.map((item) => ({
-          itemName: item.itemName,
-          description: item.description || "",
-          quantity: Number(item.quantity),
-          unit: item.unit || undefined,
-          unitPrice: Number(item.unitPrice),
-          total: Number(item.totalPrice),
-        })),
-        deliveryAddress: purchaseOrder.shippingAddress || undefined,
-        expectedDeliveryDate: purchaseOrder.expectedDeliveryDate || undefined,
-        paymentTerms: purchaseOrder.paymentTerms || undefined,
-        notes: undefined,
-        pdfAttachment,
-        vendorInvoiceSubmitUrlEscaped,
-        vendorInvoicePortalToken: invoicePortalToken,
-        quotationAcceptContext: options?.quotationAcceptContext,
-      });
-
-      console.log("   ✅ Email sent successfully");
+      // The PDF and the email are produced after this request returns (see deliverPurchaseOrderEmail): the order is SENT now, and the outcome is written to the notification log.
 
       console.log("\n📝 Step 3: Updating PO status to SENT...");
       const dispatchedAt = new Date();
@@ -3005,6 +3119,8 @@ export class ProcurementService {
           vars: { ref: purchaseOrder.poNumber, vendor: purchaseOrder.vendor.name, amount: `${updatedPO.currency?.code ?? ""} ${Number(purchaseOrder.totalAmount).toFixed(2)}`.trim(), delivery: purchaseOrder.expectedDeliveryDate ? new Date(purchaseOrder.expectedDeliveryDate).toISOString().slice(0, 10) : "" },
         });
       } catch (_e) { /* a notification problem never fails the order */ }
+
+      void ProcurementService.deliverPurchaseOrderEmail(poId, sentById, options).catch((e) => console.error("[PO email]", e?.message || e));
 
       console.log("\n════════════════════════════════════════════════════════════════");
       console.log("✅ PURCHASE ORDER SENT SUCCESSFULLY!");
@@ -3305,6 +3421,18 @@ export class ProcurementService {
       if (!options?.automatic) await VendorGateService.assertTransactable(invoice.vendorId, "INVOICE");
 
       console.log("\n🔒 Step 2: Validating invoice status...");
+      // Safe retry: the same approver re-sending an approval that already committed (lost acknowledgement) gets the
+      // existing result back; nothing is written twice.
+      if (invoice.status === "APPROVED" && approvedById && (invoice as any).approvedById === approvedById) {
+        console.log("   ℹ️  Invoice already approved by this user; returning existing approval (idempotent retry)");
+        try {
+          const { ProcurementAccountingSyncService } = await import("./ProcurementAccountingSyncService");
+          await ProcurementAccountingSyncService.syncApprovedInvoice(invoiceId, approvedById, { trigger: "APPROVAL_RETRY" });
+        } catch (syncErr: any) {
+          console.error("   Accounting sync retry failed (approval stands, retryable):", syncErr?.message || syncErr);
+        }
+        return await prisma.procurementInvoice.findUnique({ where: { id: invoiceId }, include: { vendor: true, currency: true, items: true, journalEntry: { select: { id: true, referenceNumber: true, status: true } } } });
+      }
       if (invoice.status !== "MATCHED" && invoice.status !== "DISCREPANCY" && invoice.status !== "DRAFT") {
         console.error(`❌ VALIDATION FAILED: Invoice status is "${invoice.status}", must be "MATCHED", "DISCREPANCY", or "DRAFT"`);
         throw new Error("Invoice is not ready for approval");
@@ -3426,8 +3554,29 @@ export class ProcurementService {
       });
       console.log("   ✅ Audit log created");
 
+      // MAC-INT-004: the committed approval is the source event for Accounting. A failure here never rolls the approval
+      // back; it is logged (INTEGRATION_SYNC_FAILED) and the same sync can be run again from the invoice.
+      try {
+        const { ProcurementAccountingSyncService } = await import("./ProcurementAccountingSyncService");
+        await ProcurementAccountingSyncService.syncApprovedInvoice(invoiceId, approvedById, { trigger: "APPROVAL" });
+      } catch (syncErr: any) {
+        console.error("   Accounting sync failed (approval stands, retryable):", syncErr?.message || syncErr);
+      }
+
+      // QA-only (inert unless armed, see utils/qaFaults.ts): the approval is committed but the caller sees a timeout.
+      // MAC-INT-008: the source records the lost acknowledgement as a retryable, traceable status.
+      try {
+        qaFaultPoint("integration.ackLostAfterWrite", 1, `procurement invoice ${invoiceId} approved and committed, acknowledgement lost`);
+      } catch (ackErr: any) {
+        const { ProcurementAccountingSyncService } = await import("./ProcurementAccountingSyncService");
+        await ProcurementAccountingSyncService.recordAckLost(invoiceId, approvedById, String(ackErr?.message || ackErr)).catch(() => undefined);
+        throw ackErr;
+      }
+
       // Send approval email to vendor (best-effort: never roll back the APPROVE on email/PDF failure)
       console.log("\n📧 Step 6: Sending approval email to vendor with PDF copy...");
+      // Not awaited: building the PDF and talking to the mail server must not hold up the approver's click.
+      void (async () => {
       try {
         const vendorEmail = String(invoice.vendor?.email || "").trim();
         if (!vendorEmail) {
@@ -3496,6 +3645,7 @@ export class ProcurementService {
       } catch (emailError: any) {
         console.error("   ⚠️  Failed to send approval email:", emailError?.message || emailError);
       }
+      })();
 
       console.log("\n════════════════════════════════════════════════════════════════");
       console.log("✅ INVOICE APPROVED SUCCESSFULLY!");
@@ -3650,7 +3800,7 @@ export class ProcurementService {
       
       if (paymentData.paymentAmount > remainingInvoiceBalance) {
         console.error(`❌ VALIDATION FAILED: Payment amount ($${paymentData.paymentAmount}) exceeds remaining balance ($${remainingInvoiceBalance})`);
-        throw new Error(`Payment amount ($${paymentData.paymentAmount}) cannot exceed remaining balance ($${remainingInvoiceBalance})`);
+        throw new Error(`Payment amount ${Number(paymentData.paymentAmount).toFixed(2)} cannot exceed the invoice total ${remainingInvoiceBalance.toFixed(2)}.`);
       }
       console.log(`   ✅ Payment amount valid ($${paymentData.paymentAmount.toFixed(2)} <= $${remainingInvoiceBalance.toFixed(2)})`);
 
@@ -3663,6 +3813,12 @@ export class ProcurementService {
         console.log(`   ℹ️  Remaining Balance: $${remainingBalance.toFixed(2)}`);
       } else {
         console.log(`   ℹ️  FULL PAYMENT: Paying entire invoice amount`);
+      }
+
+      // The linked AP bill (created at approval) must not already be settled from the Accounting side.
+      {
+        const { ProcurementAccountingSyncService } = await import("./ProcurementAccountingSyncService");
+        await ProcurementAccountingSyncService.assertBillNotAlreadySettled(invoiceId, paymentData.paymentAmount);
       }
 
       console.log("\n💰 Step 3: Creating accounting entries...");
@@ -3886,6 +4042,26 @@ export class ProcurementService {
       });
       console.log("   ✅ Invoice updated successfully");
 
+      // The same payment settles the linked AP bill (Dr AP / Cr Bank was posted once, above).
+      let accountingSettlement: { status: "OK" | "FAILED"; message?: string } = { status: "OK" };
+      try {
+        const { ProcurementAccountingSyncService } = await import("./ProcurementAccountingSyncService");
+        await ProcurementAccountingSyncService.settleLinkedBill(invoiceId, {
+          amount: paymentData.paymentAmount,
+          date: paymentData.paymentDate,
+          reference: paymentData.paymentReference || receiptNumber,
+          cashbookEntryId: cashbookResult.transaction.id,
+          paymentJournalEntryId: journalEntryResult.journalEntry?.id ?? null,
+          actorId: processedById,
+        });
+      } catch (settleErr: any) {
+        console.error("   Linked AP bill could not be marked paid:", settleErr?.message || settleErr);
+        // Cash is already out; make the gap visible (response flag + INTEGRATION audit row) so finance can reconcile and retry.
+        accountingSettlement = { status: "FAILED", message: "Payment was posted but the linked accounts-payable bill was not marked paid. Reconcile it in Payables." };
+        const { ProcurementAccountingSyncService } = await import("./ProcurementAccountingSyncService");
+        await ProcurementAccountingSyncService.recordSettlementFailed(invoiceId, processedById, String(settleErr?.message || settleErr), cashbookResult.transaction.id);
+      }
+
       // Audit log
       console.log("\n📊 Step 6: Creating audit log...");
       await AuditService.log({
@@ -3903,27 +4079,29 @@ export class ProcurementService {
       });
       console.log("   ✅ Audit log created");
 
-      // Send email notification to vendor (simulated for testing)
-      console.log("\n📧 Step 7: Sending payment confirmation email to vendor...");
-      try {
-        const { EmailNotificationService } = await import('./EmailNotificationService');
-        await EmailNotificationService.sendInvoicePaidEmail({
-          vendorName: invoice.vendor.name,
-          vendorEmail: invoice.vendor.email || '',
-          invoiceNumber: invoice.invoiceNumber,
-          invoiceAmount: paymentData.paymentAmount,
-          currencyCode: invoice.currency?.code || "USD",
-          paymentDate: paymentData.paymentDate,
-          paymentReference: paymentData.paymentReference || receiptNumber,
-          paymentMethod: paymentData.paymentMethod,
-          isPartialPayment: isPartialPayment,
-          remainingBalance: isPartialPayment ? remainingBalance : 0
-        });
-        console.log("   ✅ Payment confirmation email sent to vendor");
-      } catch (emailError: any) {
-        console.error("   ⚠️  Failed to send payment confirmation email:", emailError.message);
-        // Don't fail the entire payment if email fails
-      }
+      // Payment Runs settle through this legacy procurement service rather than
+      // PurchaseInvoiceService. Send the same branded, idempotent receipt after
+      // the cashbook entry and invoice update have been committed. Delivery is
+      // best-effort and cannot roll back the payment.
+      console.log("\n📧 Step 7: Sending payment receipt to vendor...");
+      const { VendorPaymentReceiptService } = await import("./VendorPaymentReceiptService");
+      await VendorPaymentReceiptService.sendForAllocation({
+        deliveryKey: `procurement-invoice:${invoiceId}:cashbook:${cashbookResult.transaction.id}`,
+        vendorId: updatedInvoice.vendorId,
+        vendorName: invoice.vendor?.name || "Supplier",
+        vendorEmail: invoice.vendor?.email,
+        invoiceId: updatedInvoice.id,
+        invoiceNumber: updatedInvoice.invoiceNumber,
+        cashbookEntryId: cashbookResult.transaction.id,
+        receiptNumber: `RCP-${updatedInvoice.invoiceNumber}-${cashbookResult.transaction.id.slice(-8).toUpperCase()}`,
+        currencyCode: invoice.currency?.code || "USD",
+        amountAllocated: Number(paymentData.paymentAmount),
+        remainingBalance: Number(remainingBalance),
+        paymentDate: paymentData.paymentDate,
+        paymentMethod: paymentData.paymentMethod,
+        paymentReference: paymentData.paymentReference || receiptNumber,
+        journalReference: journalEntryResult.journalEntry?.referenceNumber || null,
+      });
 
       console.log("\n════════════════════════════════════════════════════════════════");
       console.log("✅ PAYMENT PROCESSED SUCCESSFULLY!");
@@ -3946,7 +4124,8 @@ export class ProcurementService {
         invoice: updatedInvoice,
         journalEntry: journalEntryResult.journalEntry,
         paymentAmount: paymentData.paymentAmount,
-        remainingBalance: invoiceTotal - paymentData.paymentAmount
+        remainingBalance: invoiceTotal - paymentData.paymentAmount,
+        accountingSettlement
       };
     } catch (error) {
       console.error("\n════════════════════════════════════════════════════════════════");
@@ -4086,8 +4265,12 @@ export class ProcurementService {
       // stated means invoice date plus the order's payment terms (e.g. "Net 30", "30 days from invoice").
       const orderTerms = await prisma.purchaseOrder.findUnique({
         where: { id: resolvedPurchaseOrderId },
-        select: { currencyId: true, paymentTerms: true, rfqId: true, subtotal: true, taxAmount: true, currency: { select: { code: true } } },
+        select: { vendorId: true, currencyId: true, paymentTerms: true, rfqId: true, subtotal: true, taxAmount: true, currency: { select: { code: true } } },
       });
+      if (!orderTerms) throw new Error("Purchase order not found: the invoice cannot be matched to an order that does not exist.");
+      if (orderTerms?.vendorId && orderTerms.vendorId !== resolvedVendorId) {
+        throw new Error("This invoice names a different supplier from the purchase order. Capture it against the order's own supplier, or against the right order.");
+      }
       await invoiceRules.assertNotDuplicate(resolvedVendorId, supplierInvoiceKey);
       const linkedReceipt = await invoiceRules.assertReceiptBelongs(params.grnId, resolvedPurchaseOrderId);
       const effectivePaymentTerms = (params.paymentTerms && String(params.paymentTerms).trim()) || orderTerms?.paymentTerms || null;
@@ -4302,23 +4485,28 @@ export class ProcurementService {
       });
 
       if (!createdById) {
-        try {
-          const recipients = await this.resolveProcurementDeskNotifyRecipients();
-          const { EmailNotificationService } = await import("./EmailNotificationService");
-          await EmailNotificationService.sendProcurementInvoiceCreatedForReview({
-            recipients,
-            vendorName: invoice.vendor?.name ?? "Vendor",
-            invoiceNumber: invoice.invoiceNumber,
-            poNumber: invoice.purchaseOrder?.poNumber ?? null,
-            totalAmount: Number(invoice.totalAmount),
-            currencyCode: invoice.currency?.code ?? "USD",
-          });
-        } catch (notifyErr) {
-          console.error(
-            "⚠️  Failed to notify desk of vendor-submitted procurement invoice:",
-            (notifyErr as Error)?.message || notifyErr
-          );
-        }
+        // Sent after the response: a supplier must not wait on SMTP (each send can run to the transport's 20-30 s
+        // timeouts per recipient when the mail server is slow).
+        const notified = invoice;
+        void (async () => {
+          try {
+            const recipients = await this.resolveProcurementDeskNotifyRecipients();
+            const { EmailNotificationService } = await import("./EmailNotificationService");
+            await EmailNotificationService.sendProcurementInvoiceCreatedForReview({
+              recipients,
+              vendorName: notified.vendor?.name ?? "Vendor",
+              invoiceNumber: notified.invoiceNumber,
+              poNumber: notified.purchaseOrder?.poNumber ?? null,
+              totalAmount: Number(notified.totalAmount),
+              currencyCode: notified.currency?.code ?? "USD",
+            });
+          } catch (notifyErr) {
+            console.error(
+              "⚠️  Failed to notify desk of vendor-submitted procurement invoice:",
+              (notifyErr as Error)?.message || notifyErr
+            );
+          }
+        })();
       }
 
       return invoice;

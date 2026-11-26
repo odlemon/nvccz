@@ -12,7 +12,12 @@ const WRITE_KEYS = ["performance.scorecards.manage"]
 const guard = methodGuard(READ_KEYS, WRITE_KEYS)
 
 router.use(authenticate);
-router.use(guard);
+// Self-service: GET /user only ever returns the caller's own scorecard (controller uses req.user.id,
+// no userId parameter), so any authenticated employee may read it without scorecards.view.
+router.use((req: any, res: any, next: any) => {
+  if ((req.method === "GET" || req.method === "HEAD") && req.path === "/user") return next();
+  return guard(req, res, next);
+});
 
 /*
  * Row scope (PerformanceScope), on top of scorecards.view / .manage:
@@ -285,6 +290,23 @@ const byIdRule = (mode: "view" | "write") => scoped(async (req, a) => {
  *             schema:
  *               $ref: '#/components/schemas/StandardErrorEnvelope'
  */
+/**
+ * @swagger
+ * /api/performance/scorecards/employees:
+ *   get:
+ *     summary: List active employees available in the employee scorecard selector
+ *     tags: [Performance Scorecards]
+ *     security:
+ *       - bearerAuth: []
+ *     responses:
+ *       200:
+ *         description: Active, non-terminated employee directory entries. IDs are for internal API use only.
+ */
+router.get(
+  "/employees",
+  PerformanceScorecardController.listEmployeesForScorecardSelector
+);
+
 /**
  * @swagger
  * /api/performance/scorecards/employees-for-generation:
@@ -1329,45 +1351,6 @@ router.post("/board/generate", orgRule, PerformanceScorecardController.generateB
 
 router.get("/board/persisted", orgRule, PerformanceScorecardController.getBoardScorecardPersisted);
 router.put("/board/edit", orgRule, PerformanceScorecardController.editBoardScorecardPersisted);
-
-/**
- * @swagger
- * /api/performance/scorecards/org-bsc:
- *   get:
- *     summary: Live organisational BSC dashboard (authenticated users)
- *     tags: [Performance Scorecards]
- *     security:
- *       - bearerAuth: []
- *     parameters:
- *       - in: query
- *         name: periodStart
- *         schema:
- *           type: string
- *           format: date-time
- *       - in: query
- *         name: periodEnd
- *         schema:
- *           type: string
- *           format: date-time
- *       - in: query
- *         name: periodLabel
- *         schema:
- *           type: string
- *     responses:
- *       200:
- *         description: Organisational BSC dashboard retrieved successfully
- *         content:
- *           application/json:
- *             schema:
- *               $ref: '#/components/schemas/PerformanceOrgBscEnvelope'
- *       403:
- *         description: Unauthenticated request rejected by service layer
- *         content:
- *           application/json:
- *             schema:
- *               $ref: '#/components/schemas/StandardErrorEnvelope'
- */
-router.get("/org-bsc", PerformanceScorecardController.getOrgBSCDashboard);
 
 router.get("/:scorecardId", byIdRule("view"), PerformanceScorecardController.getScorecardById);
 router.put("/:scorecardId/edit", byIdRule("write"), PerformanceScorecardController.editScorecard);

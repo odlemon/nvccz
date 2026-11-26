@@ -8,6 +8,7 @@ import { PortfolioCompanyAccountingService } from "../services/PortfolioCompanyA
 import { ReportingReminderService } from "../services/ReportingReminderService";
 import { ReportingCalendarService } from "../services/ReportingCalendarService";
 import { parseDate } from "../utils/dateHelper";
+import { canReadPortfolioData } from "../middleware/permissionAuth";
 import {
   MANDATORY_REPORTING_ATTACHMENTS,
   parseMandatoryAttachmentsInput,
@@ -134,6 +135,18 @@ export class PortfolioCompanyController {
   // Create portfolio company by admin (internal creation)
   static async createPortfolioCompanyByAdmin(req: Request, res: Response, next: NextFunction) {
     try {
+      // Stage C4 (INV-001): a company record is only created for an IC-approved deal, with a real registration number.
+      const { loadApprovedDeal, assertRegistrationNumber, MasterRuleError } = await import("../services/portfolio/portfolioCompanyMaster");
+      let approvedDeal: any;
+      try {
+        approvedDeal = await loadApprovedDeal(req.body.initial_deal_id || req.body.initialDealId);
+        req.body.registrationNumber = await assertRegistrationNumber(req.body.registrationNumber);
+      } catch (ruleError: any) {
+        if (ruleError instanceof MasterRuleError) {
+          return res.status(ruleError.status).json({ success: false, code: ruleError.code, message: ruleError.message });
+        }
+        throw ruleError;
+      }
       const request: CreatePortfolioCompanyByAdminRequest = {
         // User details (optional)
         firstName: req.body.firstName,
@@ -172,6 +185,12 @@ export class PortfolioCompanyController {
       };
 
       const portfolioCompany = await PortfolioCompanyService.createPortfolioCompanyByAdmin(request);
+      try {
+        const { prisma: linkPrisma } = await import("../utils/database");
+        await linkPrisma.$executeRawUnsafe("UPDATE portfolio_companies SET initialDealId = ? WHERE id = ?", approvedDeal.id, portfolioCompany.id);
+      } catch (linkError: any) {
+        console.error(`Could not link portfolio company to its originating deal: ${linkError.message}`);
+      }
 
       res.status(201).json({
         success: true,
@@ -336,8 +355,20 @@ export class PortfolioCompanyController {
     try {
       const page = Math.max(1, Number(req.query.page) || 1);
       const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 25));
-      const portfolioCompanies = await PortfolioCompanyService.getAllPortfolioCompaniesWithInvestments();
-      const search = String(req.query.search || "").trim().toLocaleLowerCase();
+      let portfolioCompanies = await PortfolioCompanyService.getAllPortfolioCompaniesWithInvestments({ includeNoInvestment: true });
+      // Staff without portfolio access (e.g. a procurement requestor choosing a company on a requisition) get only what
+      // the picker needs: no owner contact details, invested amounts, ownership or disbursements.
+      if (!(await canReadPortfolioData((req as any).user))) {
+        portfolioCompanies = portfolioCompanies.map((c: any) => ({
+          id: c.id,
+          name: c.name,
+          registrationNumber: c.registrationNumber,
+          industry: c.industry,
+          status: c.status,
+          fund: c.fund ? { id: c.fund.id, name: c.fund.name } : null,
+        }));
+      }
+      const search =String(req.query.search || "").trim().toLocaleLowerCase();
       const industry = String(req.query.industry || "").trim().toLocaleLowerCase();
       const fundId = String(req.query.fundId || "").trim();
       const status = String(req.query.status || "").trim().toLocaleUpperCase();
@@ -507,6 +538,14 @@ export class PortfolioCompanyController {
 
   static async recordValuationAdjustment(req: Request, res: Response, next: NextFunction) {
     try {
+      {
+        // Approving a valuation moves AUM and posts to the ledger: CIO, fund manager, CEO or an administrator only.
+        const u: any = (req as any).user || {};
+        const code = String(u.roleCode || "").toUpperCase();
+        const name = String(u.role?.name || "").toLowerCase().replace(/\s+/g, "_");
+        const allowed = ["CIO", "PORTFOLIO_ADMINISTRATOR", "FUND_MANAGER", "CEO"].includes(code) || ["admin", "administrator", "system_administrator", "sysadmin", "fund_manager"].includes(name);
+        if (!allowed) return res.status(403).json({ success: false, code: "PORTFOLIO_PERMISSION_DENIED", message: "Only the CIO, a fund manager or an administrator can approve a valuation." });
+      }
       const { id } = req.params;
       const userId = (req as any).user.id;
       const authHeader = String(req.headers.authorization || "");
@@ -541,7 +580,8 @@ export class PortfolioCompanyController {
         approvedById: userId,
         reasonForAdjustment: reasonRaw,
         notes: reasonRaw,
-        authToken: jwt
+        authToken: jwt,
+        deferJournalOnFailure: true
       });
 
       res.status(201).json({
@@ -550,6 +590,13 @@ export class PortfolioCompanyController {
         data: result
       });
     } catch (error: any) {
+      // Business-rule refusals are client errors, not server faults.
+      if (/^Cannot update valuation until/i.test(String(error?.message))) {
+        return res.status(409).json({ success: false, code: "REPORT_NOT_APPROVED", message: error.message });
+      }
+      if (/^Valuation date .* is before the last approved report date/i.test(String(error?.message))) {
+        return res.status(400).json({ success: false, code: "VALUATION_DATE_OUT_OF_SEQUENCE", message: error.message });
+      }
       next(error);
     }
   }
@@ -650,7 +697,7 @@ export class PortfolioCompanyController {
         return res.status(401).json({ success: false, message: "Unauthorized" });
       }
 
-      const { reportingPeriod, dueDate, phase } = req.body || {};
+      const { reportingPeriod, dueDate, phase, portfolioCompanyId } = req.body || {};
       if (!reportingPeriod || !dueDate) {
         return res.status(400).json({ success: false, message: "reportingPeriod and dueDate are required" });
       }
@@ -662,7 +709,7 @@ export class PortfolioCompanyController {
       }
       const reportingIso = periodDate.toISOString().split("T")[0];
 
-      if (effectivePhase === "REQUEST") {
+      if (effectivePhase === "REQUEST" && !portfolioCompanyId) {
         const already = await ReportingCalendarService.isReportingCalendarPeriodAlreadyOpen(reportingIso);
         if (already) {
           return res.status(409).json({
@@ -706,8 +753,19 @@ export class PortfolioCompanyController {
         dueDate,
         asOfDate: new Date().toISOString().split("T")[0],
         phase: effectivePhase as any,
+        portfolioCompanyId: portfolioCompanyId ? String(portfolioCompanyId) : undefined,
         mandatoryAttachments: attachmentList!,
       });
+
+      // C12: a request aimed at one company that reached nobody must not read as success.
+      if (effectivePhase === "REQUEST" && portfolioCompanyId && Number((result as any)?.reminded || 0) === 0) {
+        return res.status(409).json({
+          success: false,
+          message:
+            "No request was sent. The company already has a report submitted for this period, or it has no contact email. Choose another period or check the company contact.",
+          data: result,
+        });
+      }
 
       return res.status(200).json({
         success: true,

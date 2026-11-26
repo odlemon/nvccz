@@ -1,8 +1,9 @@
 // @ts-nocheck
+import { isRequesterScoped } from "../utils/procurementRequesterScope";
 import { Request, Response } from "express";
 import { prisma } from "../utils/database";
 import AuditService from "../services/AuditService";
-import { isModulePrivilegedUser } from "../config/cfoModulePermissions";
+import { isModulePrivilegedUser, userHasEffectivePermission } from "../config/cfoModulePermissions";
 import { ProcurementRequisitionApprovalService as Approvals } from "../services/ProcurementRequisitionApprovalService";
 import { ProcurementRequisitionRulesService as Rules, BUDGET_CHECK_MODES } from "../services/ProcurementRequisitionRulesService";
 import { publicErrorMessage } from "../utils/publicErrorMessage";
@@ -28,9 +29,12 @@ async function canSee(req: Request, requisitionId: string) {
   if (r.requestedById === user.id || isModulePrivilegedUser(user)) return { r, allowed: true };
   const onRoute = await prisma.approval.count({ where: { approverId: user.id, request: { entityId: requisitionId, stageType: "PURCHASE_REQUISITION" } } });
   if (onRoute) return { r, allowed: true };
+  if (isRequesterScoped(user)) return { r, allowed: false };
   const view = await prisma.user.findUnique({ where: { id: user.id }, select: { role: { select: { permissions: true } } } });
   const perms = Array.isArray(view?.role?.permissions) ? view.role.permissions : [];
-  return { r, allowed: perms.some((p: any) => p?.name === "procurement.requisitions.view" && p?.value === true) };
+  // Procurement roles carry their grants on the module role assignment, not on the legacy permission list.
+  const effective = userHasEffectivePermission(user, "procurement.requisitions.view");
+  return { r, allowed: effective || perms.some((p: any) => p?.name === "procurement.requisitions.view" && p?.value === true) };
 }
 
 export class ProcurementRequisitionFlowController {
@@ -116,17 +120,25 @@ export class ProcurementRequisitionFlowController {
       const ids = (Array.isArray(req.body?.ids) ? req.body.ids : []).map(String).slice(0, 120);
       const out: Record<string, any> = {};
       const year = String(new Date().getFullYear());
-      for (const id of ids) {
+      const sharedStaff: { staff?: Promise<any[]> } = {};
+      const one = async (id: string) => {
         const { r, allowed } = await canSee(req, id);
-        if (!r || !allowed) continue;
+        if (!r || !allowed) return;
         const pr = await prisma.purchaseRequisition.findUnique({ where: { id }, include: { currency: { select: { code: true } } } });
         const budget = pr.budgetCode ? await Rules.budgetPosition(pr.budgetCode, pr.costCentre, year, pr.id) : null;
         const plan = pr.planItemId ? await Rules.planLineConsumption(pr.planItemId, pr.id) : null;
         let delegate = null;
         if (r.status === "PENDING_APPROVAL") {
-          delegate = await Approvals.delegateCandidates(id, uid(req)).catch(() => null);
+          delegate = await Approvals.delegateCandidates(id, uid(req), sharedStaff).catch(() => null);
         }
+        // The order(s) raised from this requisition, so the requester can follow it past approval.
+        const pos = await prisma.purchaseOrder.findMany({
+          where: { requisitionId: id },
+          orderBy: { createdAt: "asc" },
+          select: { id: true, poNumber: true, status: true, totalAmount: true, orderDate: true, vendor: { select: { name: true } }, currency: { select: { code: true } } },
+        }).catch(() => []);
         out[id] = {
+          purchaseOrders: pos.map((o: any) => ({ id: o.id, poNumber: o.poNumber, status: o.status, totalAmount: Number(o.totalAmount), currency: o.currency?.code ?? null, vendor: o.vendor?.name ?? null, orderDate: o.orderDate ?? null })),
           decisions: await Approvals.decisions(id),
           attachments: await prisma.purchaseRequisitionAttachment.findMany({ where: { requisitionId: id }, orderBy: { createdAt: "asc" }, select: { id: true, fileName: true, fileUrl: true, mimeType: true, fileSizeBytes: true, createdAt: true } }),
           position: {
@@ -137,10 +149,24 @@ export class ProcurementRequisitionFlowController {
           },
           delegate,
         };
-      }
+      };
+      // Each id is independent: read them in small parallel batches (sequential reads cost ~130 ms per requisition).
+      const BATCH = 8;
+      for (let i = 0; i < ids.length; i += BATCH) await Promise.all(ids.slice(i, i + BATCH).map(one));
       return ok(res, out);
     } catch (e) {
       return fail(res, e, "Failed to load requisition context");
+    }
+  }
+
+  /** Names of vendors suggested on requisitions, so a requester who cannot open the vendor register still sees who was suggested. */
+  static async vendorNames(req: Request, res: Response) {
+    try {
+      const ids = [...new Set((Array.isArray(req.body?.ids) ? req.body.ids : []).map(String))].slice(0, 300) as string[];
+      const rows = ids.length ? await prisma.vendor.findMany({ where: { id: { in: ids } }, select: { id: true, name: true } }) : [];
+      return ok(res, Object.fromEntries(rows.map((v: any) => [v.id, v.name])));
+    } catch (e) {
+      return fail(res, e, "Failed to load vendor names");
     }
   }
 
@@ -224,7 +250,13 @@ export class ProcurementRequisitionFlowController {
       const where: any = {};
       if (req.query.financialYear) where.financialYear = { contains: String(req.query.financialYear) };
       if (req.query.status) where.status = String(req.query.status);
-      const rows = await prisma.procurementBudget.findMany({ where, orderBy: [{ financialYear: "desc" }, { budgetCode: "asc" }, { costCentre: "asc" }], take: 500 });
+      const bq = String(req.query.q ?? req.query.search ?? "").trim();
+      if (bq) where.OR = [{ budgetCode: { contains: bq } }, { costCentre: { contains: bq } }];
+      if (req.query.costCentre) where.costCentre = String(req.query.costCentre);
+      const btake = Math.min(Math.max(parseInt(String(req.query.limit ?? ""), 10) || 500, 1), 1000);
+      const boffset = Math.max(parseInt(String(req.query.offset ?? ""), 10) || 0, 0);
+      res.setHeader("X-Total-Count", String(await prisma.procurementBudget.count({ where })));
+      const rows = await prisma.procurementBudget.findMany({ where, orderBy: [{ financialYear: "desc" }, { budgetCode: "asc" }, { costCentre: "asc" }], take: btake, skip: boffset });
       const out = [];
       for (const b of rows) {
         const year = String(b.financialYear).match(/(\d{4})/)?.[1] ?? String(new Date().getFullYear());
@@ -314,11 +346,16 @@ export class ProcurementRequisitionFlowController {
   static async options(_req: Request, res: Response) {
     try {
       const R = await import("../services/ProcurementRequisitionRulesService");
-      const [currencies, staff] = await Promise.all([
+      const [currencies, staff, vendorRows] = await Promise.all([
         prisma.currency.findMany({ where: { isActive: true }, select: { id: true, code: true, name: true, symbol: true, isDefault: true }, orderBy: { code: "asc" } }),
         Approvals.internalStaff(),
+        prisma.vendor.findMany({ where: { isActive: true, isBlacklisted: false, approvalStatus: "APPROVED" }, select: { id: true, name: true, lifecycleStatus: true }, orderBy: { name: "asc" } }),
       ]);
+      const { normalizeVendorStatus } = await import("../config/vendorStatus");
+      // Approved, usable suppliers by name only, so a requester (who cannot open the vendor register) can name a suggested vendor.
+      const approvedVendors = vendorRows.filter((v: any) => normalizeVendorStatus(v.lifecycleStatus) === "APPROVED").map((v: any) => ({ id: v.id, name: v.name }));
       return ok(res, {
+        approvedVendors,
         procurementMethods: R.PROCUREMENT_METHODS, riskLevels: R.RISK_LEVELS, exceptionTypes: R.EXCEPTION_TYPES, currencies,
         // Named in pickers (a plan line's responsible officer); names and departments only.
         people: staff.map((u) => ({ id: u.id, name: [u.firstName, u.lastName].filter(Boolean).join(" ") || u.email, department: u.userDepartment ?? null })),

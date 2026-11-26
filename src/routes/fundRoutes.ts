@@ -3,7 +3,7 @@ import express from "express";
 import { FundController } from "../controllers/FundController";
 import { CapitalCallController } from "../controllers/CapitalCallController";
 import { authenticate } from "../middleware/authenticate";
-import { requirePortfolioPermission } from "../middleware/permissionAuth";
+import { requirePortfolioPermission, requireAnyPortfolioPermission } from "../middleware/permissionAuth";
 import multer from "multer";
 
 const router = express.Router();
@@ -104,7 +104,7 @@ router.post("/", authenticate, requirePortfolioPermission("funds", "create", ["a
  *                     page: { type: integer, example: 1 }
  *                     totalPages: { type: integer, example: 1 }
  */
-router.get("/", authenticate, requirePortfolioPermission("funds", "view", ["admin", "fund_manager", "portfolio_mgr", "inv_analyst"]), FundController.getAllFunds);
+router.get("/", authenticate, requireAnyPortfolioPermission([["funds", "view"], ["dashboard", "view"], ["fund_performance", "view"]], ["admin", "fund_manager", "portfolio_mgr", "inv_analyst"]), FundController.getAllFunds);
 
 /**
  * @swagger

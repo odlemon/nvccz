@@ -1,7 +1,8 @@
 // @ts-nocheck
+import { computePercentDiscount, parseDiscountPercent, DiscountPercentError } from "../utils/percentDiscount";
 import { Request, Response } from "express";
 import { AuthRequest } from "../middleware/authenticate";
-import { parseDate } from "../utils/dateHelper";
+import { parseDate, toRangeBound } from "../utils/dateHelper";
 import {
   PurchaseInvoiceService,
   CreatePurchaseInvoiceParams,
@@ -10,15 +11,56 @@ import {
   POVarianceOverrideForbiddenError,
 } from "../services/PurchaseInvoiceService";
 import { CreditorsAgeAnalysisService } from "../services/CreditorsAgeAnalysisService";
+import { VendorPaymentReceiptError, VendorPaymentReceiptService } from "../services/VendorPaymentReceiptService";
+import { RecurringPurchaseInvoiceService } from "../services/RecurringPurchaseInvoiceService";
 import { ResponseHelper } from "../utils/responseHelper";
+import { purchaseInvoiceCreateErrorResponse } from "../utils/purchaseInvoiceCreateError";
 import { logger } from "../utils/logger";
+import AuditService from "../services/AuditService";
 import { isModulePrivilegedUser } from "../config/cfoModulePermissions";
+import {
+  PurchaseInvoicePaymentRequestService,
+  PaymentRequestError,
+  pendingRequestsByInvoice,
+} from "../services/PurchaseInvoicePaymentRequestService";
 import {
   evaluateSinglePaymentThreshold,
   evaluateBatchPaymentThreshold,
 } from "../services/PaymentInvestmentApprovalService";
 
 export class PurchaseInvoiceController {
+  static async createRecurringSchedule(req: AuthRequest, res: Response): Promise<void> {
+    try {
+      const createdById = (req as any).user?.id;
+      if (!createdById) { ResponseHelper.error(res, "User not authenticated", undefined, 401); return; }
+      const schedule = await RecurringPurchaseInvoiceService.create({ ...req.body, createdById });
+      ResponseHelper.success(res, "Recurring draft bill schedule created", schedule, 201);
+    } catch (error: any) {
+      ResponseHelper.badRequest(res, error?.message || "Could not create recurring bill schedule");
+    }
+  }
+
+  static async listRecurringSchedules(req: AuthRequest, res: Response): Promise<void> {
+    try {
+      const createdById = (req as any).user?.id;
+      if (!createdById) { ResponseHelper.error(res, "User not authenticated", undefined, 401); return; }
+      ResponseHelper.success(res, "Recurring bill schedules retrieved", await RecurringPurchaseInvoiceService.list(createdById));
+    } catch (error: any) {
+      ResponseHelper.error(res, "Could not load recurring bill schedules", undefined, 500);
+    }
+  }
+
+  static async setRecurringScheduleActive(req: AuthRequest, res: Response): Promise<void> {
+    try {
+      const createdById = (req as any).user?.id;
+      if (!createdById) { ResponseHelper.error(res, "User not authenticated", undefined, 401); return; }
+      if (typeof req.body?.isActive !== "boolean") { ResponseHelper.badRequest(res, "isActive must be true or false"); return; }
+      ResponseHelper.success(res, "Recurring bill schedule updated", await RecurringPurchaseInvoiceService.setActive(req.params.scheduleId, createdById, req.body.isActive));
+    } catch (error: any) {
+      ResponseHelper.notFound(res, error?.message || "Recurring bill schedule not found");
+    }
+  }
+
   /**
    * Create a new purchase invoice
    */
@@ -53,6 +95,22 @@ export class PurchaseInvoiceController {
           `Missing required fields: ${missing.join(", ")}`,
           JSON.stringify({ missingFields: missing })
         );
+        return;
+      }
+
+      // Line-level validation: a bad line is the caller's mistake (400 with the line and field), not a server fault.
+      const lineErrors: string[] = [];
+      (items as any[]).forEach((it, i) => {
+        const n = i + 1;
+        if (!it || typeof it !== "object") { lineErrors.push(`Line ${n}: not a valid line`); return; }
+        if (typeof it.itemName !== "string" || !it.itemName.trim()) lineErrors.push(`Line ${n}: itemName is required`);
+        const qty = Number(it.quantity);
+        if (it.quantity === undefined || it.quantity === null || it.quantity === "" || !Number.isFinite(qty) || qty <= 0) lineErrors.push(`Line ${n}: quantity must be a number above zero`);
+        const price = Number(it.unitPrice);
+        if (it.unitPrice === undefined || it.unitPrice === null || it.unitPrice === "" || !Number.isFinite(price) || price < 0) lineErrors.push(`Line ${n}: unitPrice must be a number of zero or more`);
+      });
+      if (lineErrors.length) {
+        ResponseHelper.badRequest(res, lineErrors.join("; "), JSON.stringify({ lineErrors }));
         return;
       }
 
@@ -99,8 +157,19 @@ export class PurchaseInvoiceController {
 
       ResponseHelper.success(res, "Purchase invoice created successfully", invoice, 201);
     } catch (error: any) {
-      if (error?.message === DUPLICATE_VENDOR_BILL_REFERENCE_MESSAGE) {
-        ResponseHelper.badRequest(res, DUPLICATE_VENDOR_BILL_REFERENCE_MESSAGE);
+      const vendorPolicyResponse = purchaseInvoiceCreateErrorResponse(error);
+      if (vendorPolicyResponse) {
+        ResponseHelper.error(
+          res,
+          vendorPolicyResponse.message,
+          undefined,
+          vendorPolicyResponse.statusCode,
+          { code: vendorPolicyResponse.code },
+        );
+        return;
+      }
+      if (String(error?.message || "").startsWith(DUPLICATE_VENDOR_BILL_REFERENCE_MESSAGE)) {
+        ResponseHelper.badRequest(res, error.message);
         return;
       }
       logger.error("Error creating purchase invoice", { error: error.message });
@@ -146,8 +215,8 @@ export class PurchaseInvoiceController {
 
       ResponseHelper.success(res, "Vendor bill created from purchase order", invoice, 201);
     } catch (error: any) {
-      if (error?.message === DUPLICATE_VENDOR_BILL_REFERENCE_MESSAGE) {
-        ResponseHelper.badRequest(res, DUPLICATE_VENDOR_BILL_REFERENCE_MESSAGE);
+      if (String(error?.message || "").startsWith(DUPLICATE_VENDOR_BILL_REFERENCE_MESSAGE)) {
+        ResponseHelper.badRequest(res, error.message);
         return;
       }
       logger.error("Error converting PO to vendor bill", { error: error.message });
@@ -183,6 +252,62 @@ export class PurchaseInvoiceController {
     }
   }
 
+  /** Read safe receipt email delivery status for a purchase invoice. */
+  static async getReceiptDeliveryStatus(req: AuthRequest, res: Response): Promise<void> {
+    try {
+      const invoice = await PurchaseInvoiceService.getPurchaseInvoiceById(req.params.id);
+      if (!invoice) {
+        ResponseHelper.notFound(res, "Purchase invoice not found");
+        return;
+      }
+      const deliveries = await VendorPaymentReceiptService.getDeliveryStatus(req.params.id);
+      ResponseHelper.success(res, "Receipt email status retrieved", deliveries);
+    } catch (error: any) {
+      logger.error("Error getting vendor receipt email status", { invoiceId: req.params.id, message: error?.message });
+      ResponseHelper.error(res, "Could not load receipt email status", undefined, 500);
+    }
+  }
+
+  /** Retry a receipt only when the last attempt is a confirmed SMTP 535 auth rejection. */
+  static async retryReceiptDelivery(req: AuthRequest, res: Response): Promise<void> {
+    const invoiceId = req.params.id;
+    const receiptNumber = req.params.receiptNumber;
+    const userId = (req as any).user?.id;
+    try {
+      const invoice = await PurchaseInvoiceService.getPurchaseInvoiceById(invoiceId);
+      if (!invoice) {
+        ResponseHelper.notFound(res, "Purchase invoice not found");
+        return;
+      }
+      // Persist an audit record before attempting any resend; if the audit service is
+      // unavailable, no email is sent.
+      await AuditService.log({
+        userId,
+        action: "VENDOR_RECEIPT_RETRY_REQUESTED",
+        entityType: "VendorPaymentReceiptDelivery",
+        entityId: invoiceId,
+        newValues: { receiptNumber },
+      });
+      const deliveries = await VendorPaymentReceiptService.retryDelivery(invoiceId, receiptNumber);
+      const delivery = deliveries[0];
+      await AuditService.log({
+        userId,
+        action: delivery?.status === "SENT" ? "VENDOR_RECEIPT_RETRY_SENT" : "VENDOR_RECEIPT_RETRY_FAILED",
+        entityType: "VendorPaymentReceiptDelivery",
+        entityId: invoiceId,
+        newValues: { receiptNumber, status: delivery?.status || "UNKNOWN" },
+      }).catch(() => undefined);
+      ResponseHelper.success(res, delivery?.status === "SENT" ? "Receipt email sent" : "Receipt email retry completed", delivery);
+    } catch (error: any) {
+      if (error instanceof VendorPaymentReceiptError) {
+        ResponseHelper.error(res, error.message, undefined, error.statusCode, { code: error.code });
+        return;
+      }
+      logger.error("Vendor receipt email retry failed", { invoiceId, receiptNumber, message: error?.message });
+      ResponseHelper.error(res, "Could not retry receipt email", undefined, 500);
+    }
+  }
+
   /**
    * Get all purchase invoices
    */
@@ -193,13 +318,25 @@ export class PurchaseInvoiceController {
       const status = req.query.status as string | undefined;
       const paymentStatus = req.query.paymentStatus as string | undefined;
       const currencyId = req.query.currencyId as string | undefined;
+      const rangeStart = toRangeBound(req.query.startDate, "start");
+      const rangeEnd = toRangeBound(req.query.endDate, "end");
+      if (rangeStart && rangeEnd && rangeEnd < rangeStart) {
+        ResponseHelper.error(res, "End date must be on or after the start date", undefined, 400);
+        return;
+      }
 
       const result = await PurchaseInvoiceService.getAllPurchaseInvoices(
         page,
         limit,
         status,
         paymentStatus,
-        currencyId
+        currencyId,
+        {
+          vendorId: (req.query.vendorId as string | undefined) || undefined,
+          search: (req.query.search as string | undefined) || undefined,
+          startDate: toRangeBound(req.query.startDate, "start"),
+          endDate: toRangeBound(req.query.endDate, "end"),
+        }
       );
       // Ensure each invoice in list includes auto-generated invoiceNumber
       const data = {
@@ -286,8 +423,12 @@ export class PurchaseInvoiceController {
 
       ResponseHelper.success(res, "Purchase invoice updated successfully", invoice);
     } catch (error: any) {
-      if (error?.message === DUPLICATE_VENDOR_BILL_REFERENCE_MESSAGE) {
-        ResponseHelper.badRequest(res, DUPLICATE_VENDOR_BILL_REFERENCE_MESSAGE);
+      if (String(error?.message || "").startsWith(DUPLICATE_VENDOR_BILL_REFERENCE_MESSAGE)) {
+        ResponseHelper.badRequest(res, error.message);
+        return;
+      }
+      if (error?.statusCode === 409) {
+        ResponseHelper.conflict(res, error.message);
         return;
       }
       logger.error("Error updating purchase invoice", { error: error.message });
@@ -329,6 +470,31 @@ export class PurchaseInvoiceController {
   }
 
   /**
+   * Void purchase invoice (PATCH /:id/void). Approvers only (route guard: manage_ledger).
+   */
+  static async voidPurchaseInvoice(req: AuthRequest, res: Response): Promise<void> {
+    try {
+      const { id } = req.params;
+      const actorId = (req as any).user?.id;
+      if (!actorId) {
+        ResponseHelper.error(res, "User not authenticated", undefined, 401);
+        return;
+      }
+      const reason = typeof req.body?.reason === "string" ? req.body.reason.trim() : "";
+      if (reason.length < 5) {
+        ResponseHelper.error(res, "A reason of at least 5 characters is required to void a purchase invoice.", undefined, 400);
+        return;
+      }
+      const invoice = await PurchaseInvoiceService.voidPurchaseInvoice(id, reason, actorId);
+      logger.info("Purchase invoice voided", { invoiceId: id, userId: actorId, reason });
+      ResponseHelper.success(res, "Purchase invoice voided successfully", invoice);
+    } catch (error: any) {
+      logger.error("Error voiding purchase invoice", { error: error.message });
+      ResponseHelper.error(res, error.message, undefined, Number(error.statusCode) || 500);
+    }
+  }
+
+  /**
    * Submit invoice - creates journal entries based on payment method
    */
   static async submitInvoice(req: AuthRequest, res: Response): Promise<void> {
@@ -340,11 +506,25 @@ export class PurchaseInvoiceController {
         bankId,
         acknowledgePoVarianceOverride,
         paymentDate,
+        amountPaid,
       } = req.body;
 
       if (!id) {
         ResponseHelper.badRequest(res, "Invoice ID is required");
         return;
+      }
+
+      let amountPaidNum: number | undefined;
+      if (amountPaid !== undefined && amountPaid !== null && String(amountPaid).trim() !== "") {
+        amountPaidNum = Number(amountPaid);
+        if (!Number.isFinite(amountPaidNum) || amountPaidNum <= 0) {
+          ResponseHelper.badRequest(res, "amountPaid must be a number greater than zero");
+          return;
+        }
+        if (paymentMethod === "CREDIT") {
+          ResponseHelper.badRequest(res, "amountPaid cannot be provided with On Credit; use Bank Transfer or Cash for a partial payment");
+          return;
+        }
       }
 
       if (!paymentMethod) {
@@ -374,6 +554,42 @@ export class PurchaseInvoiceController {
         return;
       }
 
+      // Maker-checker: without manage_ledger a BANK/CASH submit posts like On Credit and queues the payment for approval.
+      if (paymentMethod !== "CREDIT" && !PurchaseInvoicePaymentRequestService.canApprove((req as any).user)) {
+        const queued = await PurchaseInvoicePaymentRequestService.requestSubmitWithPayment(
+          id,
+          {
+            paymentMethod,
+            expenseAccountId,
+            bankId,
+            acknowledgePoVarianceOverride: Boolean(acknowledgePoVarianceOverride),
+            ...(amountPaidNum !== undefined ? { amountPaid: amountPaidNum } : {}),
+            ...(paymentDate != null && String(paymentDate).trim() ? { paymentDate: String(paymentDate).trim() } : {}),
+          },
+          (req as any).user
+        );
+        ResponseHelper.success(
+          res,
+          "Purchase invoice submitted; the payment was sent for approval",
+          {
+            ...queued.invoice,
+            approvalRequired: true,
+            paymentApprovalPending: true,
+            paymentRequest: queued.request,
+            pendingPaymentRequest: {
+              id: queued.request.id,
+              amount: queued.request.amount,
+              method: queued.request.method,
+              source: queued.request.source,
+              requestedBy: { id: queued.request.requestedBy.id, name: queued.request.requestedBy.name },
+              requestedAt: queued.request.requestedAt,
+            },
+          },
+          202
+        );
+        return;
+      }
+
       const invoice = await PurchaseInvoiceService.submitInvoice(
         id,
         {
@@ -381,6 +597,7 @@ export class PurchaseInvoiceController {
           expenseAccountId,
           bankId,
           acknowledgePoVarianceOverride: Boolean(acknowledgePoVarianceOverride),
+          ...(amountPaidNum !== undefined ? { amountPaid: amountPaidNum } : {}),
           ...(paymentDate != null && String(paymentDate).trim()
             ? { paymentDate: String(paymentDate).trim() }
             : {}),
@@ -411,6 +628,18 @@ export class PurchaseInvoiceController {
         ResponseHelper.forbidden(res, error.message);
         return;
       }
+      if (error && error.code === "PARTIAL_PAYMENT_INVALID") {
+        ResponseHelper.badRequest(res, error.message);
+        return;
+      }
+      if (error instanceof PaymentRequestError) {
+        res.status(error.status).json({ success: false, code: error.code, message: error.message, timestamp: new Date().toISOString() });
+        return;
+      }
+      if (/cannot exceed the outstanding balance|Choose either the settlement policy|Idempotency key was already|settlement discount account|Invalid expense account|Expense account ID is required|must be submitted before payment|cannot be paid until Finance has accepted/i.test(String(error?.message || ""))) {
+        ResponseHelper.badRequest(res, String(error.message).replace(/^(Failed to (pay|submit) invoice: )+/i, ""));
+        return;
+      }
       logger.error("Error submitting invoice", { error: error.message });
       ResponseHelper.error(res, `Failed to submit invoice: ${error.message}`, undefined, 500);
     }
@@ -424,11 +653,17 @@ export class PurchaseInvoiceController {
       const { id } = req.params;
       const {
         paymentMethod,
+        amount,
         bankId,
         paymentDate,
         paymentReference,
-        notes
+        notes,
+        discountAmount: rawDiscount,
+        discountPercent: rawDiscountPercent,
+        applySettlementPolicy: rawApplyPolicy
       } = req.body;
+      const applySettlementPolicy = rawApplyPolicy === true || rawApplyPolicy === "true";
+      const idempotencyKey = String(req.body?.idempotencyKey || req.headers["idempotency-key"] || "").trim() || undefined;
 
       if (!id) {
         ResponseHelper.badRequest(res, "Invoice ID is required");
@@ -455,11 +690,93 @@ export class PurchaseInvoiceController {
         return;
       }
 
+      let requestedAmount = Number(amount);
+      if (!Number.isFinite(requestedAmount) || requestedAmount <= 0) {
+        ResponseHelper.badRequest(res, "A positive payment amount is required");
+        return;
+      }
+
+      // Typed percentage discount: `amount` is then the part of the bill settled and the server works out the discount amount
+      // (cent-exact, never taken from the client) and the cash paid = settled - discount. Not combinable with a typed amount.
+      let percentDiscountAmount: number | null = null;
+      try {
+        const pct = parseDiscountPercent(rawDiscountPercent);
+        if (pct !== null && pct.gt(0)) {
+          if (rawDiscount != null && rawDiscount !== "" && Number(rawDiscount) > 0) {
+            ResponseHelper.badRequest(res, "Send either discountPercent or discountAmount, not both");
+            return;
+          }
+          if (applySettlementPolicy) {
+            ResponseHelper.badRequest(res, "Choose either the settlement policy or a typed discount, not both");
+            return;
+          }
+          const q = computePercentDiscount({ settleAmount: requestedAmount, percent: pct });
+          percentDiscountAmount = q.discountAmount;
+          requestedAmount = q.cashAmount;
+        }
+      } catch (e: any) {
+        if (e instanceof DiscountPercentError) {
+          ResponseHelper.badRequest(res, e.message);
+          return;
+        }
+        throw e;
+      }
+
+      // Settlement discount received from the supplier with this payment (the cash paid stays `amount`).
+      const settlementDiscount = percentDiscountAmount != null ? percentDiscountAmount : rawDiscount == null || rawDiscount === "" ? 0 : Number(rawDiscount);
+      if (!Number.isFinite(settlementDiscount) || settlementDiscount < 0) {
+        ResponseHelper.badRequest(res, "Settlement discount must be zero or a positive amount");
+        return;
+      }
+
       // Get user ID from request
       const processedById = (req as any).user?.id;
       if (!processedById) {
         ResponseHelper.error(res, "User not authenticated", undefined, 401);
         return;
+      }
+
+      // Taking a discount writes income to the ledger, so it is approver authority (manage_ledger): a preparer's payment request
+      // carries cash only. An approver records the payment and the discount together.
+      // A preparer cannot type a discount, but may ask for the policy discount: the request is queued and the approver's posting computes it.
+      if (settlementDiscount > 0 && !PurchaseInvoicePaymentRequestService.canApprove((req as any).user)) {
+        ResponseHelper.error(res, "A settlement discount needs a finance manager (manage_ledger). Ask an approver to record this payment with the discount.", undefined, 403);
+        return;
+      }
+
+      // Maker-checker: without manage_ledger no money moves; a payment request is queued for an approver instead.
+      if (!PurchaseInvoicePaymentRequestService.canApprove((req as any).user)) {
+        const request = await PurchaseInvoicePaymentRequestService.requestPay(
+          id,
+          { paymentMethod, amount: requestedAmount, bankId, paymentDate: parseDate(paymentDate), paymentReference, notes, applySettlementPolicy },
+          (req as any).user
+        );
+        ResponseHelper.success(
+          res,
+          "Payment sent for approval",
+          { status: "pending_approval", approvalType: "PAYMENT_REQUEST", paymentRequestId: request.id, purchaseInvoiceId: id, paymentRequest: request },
+          202
+        );
+        return;
+      }
+
+      // An approver paying directly must leave room for any open request on the same invoice.
+      {
+        const openMap = await pendingRequestsByInvoice([id]);
+        const open = openMap.get(id);
+        if (open) {
+          const inv = await PurchaseInvoiceService.getPurchaseInvoiceById(id);
+          const free = Number(inv?.outstandingAmount ?? 0) - Number(open.amount);
+          if (requestedAmount + settlementDiscount > free + 0.0001) {
+            res.status(409).json({
+              success: false,
+              code: "PAYMENT_REQUEST_OPEN_EXISTS",
+              message: "This invoice has a payment request awaiting approval; approve or reject it first (or pay no more than the unrequested balance).",
+              timestamp: new Date().toISOString(),
+            });
+            return;
+          }
+        }
       }
 
       // Payment-approval gate (mirrors MASTER_DATA_COA / ChartOfAccountsController): privileged
@@ -468,7 +785,7 @@ export class PurchaseInvoiceController {
       // gets the payment queued for CFO approval (ApprovalRequest, stageType "PAYMENT_EXECUTION")
       // instead of executed here — see PaymentInvestmentApprovalService and
       // ApprovalService.updateEntityStatusAfterApproval.
-      const { requiresApproval, amountUsd, currencyCode } = await evaluateSinglePaymentThreshold(id);
+      const { requiresApproval, amountUsd, currencyCode } = await evaluateSinglePaymentThreshold(id, requestedAmount);
       if (requiresApproval && !isModulePrivilegedUser((req as any).user)) {
         const { ApprovalService } = await import("../services/ApprovalService");
         const approvalResult = await ApprovalService.createApprovalRequest({
@@ -477,12 +794,17 @@ export class PurchaseInvoiceController {
           entityData: {
             kind: "SINGLE",
             paymentMethod,
+            amount: requestedAmount,
             bankId,
             paymentDateIso: parseDate(paymentDate).toISOString(),
             paymentReference,
             notes,
+            allocations,
             amountUsd,
             currencyCode,
+            discountAmount: settlementDiscount || undefined,
+            applySettlementPolicy,
+            idempotencyKey,
           },
           requestedById: processedById,
           department: "Finance",
@@ -508,7 +830,7 @@ export class PurchaseInvoiceController {
             status: "pending_approval",
             approvalRequestId: approvalResult.approvalRequest.id,
             purchaseInvoiceId: id,
-            proposedPayment: { paymentMethod, bankId, paymentDate, paymentReference, notes },
+            proposedPayment: { paymentMethod, amount: requestedAmount, bankId, paymentDate, paymentReference, notes },
             amountUsd,
             currencyCode,
           },
@@ -521,10 +843,14 @@ export class PurchaseInvoiceController {
         id,
         {
           paymentMethod,
+          amount: requestedAmount,
           bankId,
           paymentDate: parseDate(paymentDate),
           paymentReference,
-          notes
+          notes,
+          discountAmount: settlementDiscount || undefined,
+          applySettlementPolicy,
+          idempotencyKey
         },
         processedById
       );
@@ -538,6 +864,14 @@ export class PurchaseInvoiceController {
 
       ResponseHelper.success(res, "Purchase invoice paid successfully", invoice);
     } catch (error: any) {
+      if (error instanceof PaymentRequestError) {
+        res.status(error.status).json({ success: false, code: error.code, message: error.message, timestamp: new Date().toISOString() });
+        return;
+      }
+      if (/cannot exceed the outstanding balance|Choose either the settlement policy|Idempotency key was already|settlement discount account|Invalid expense account|Expense account ID is required|must be submitted before payment|cannot be paid until Finance has accepted/i.test(String(error?.message || ""))) {
+        ResponseHelper.badRequest(res, String(error.message).replace(/^(Failed to (pay|submit) invoice: )+/i, ""));
+        return;
+      }
       logger.error("Error paying invoice", { error: error.message });
       ResponseHelper.error(res, `Failed to pay invoice: ${error.message}`, undefined, 500);
     }
@@ -555,7 +889,11 @@ export class PurchaseInvoiceController {
         paymentDate,
         paymentReference,
         notes,
+        allocations,
+        applySettlementPolicy: rawBatchPolicy,
       } = req.body;
+      const applyBatchPolicy = rawBatchPolicy === true || rawBatchPolicy === "true";
+      const batchIdempotencyKey = String(req.body?.idempotencyKey || req.headers["idempotency-key"] || "").trim() || undefined;
 
       if (!Array.isArray(invoiceIds) || invoiceIds.length === 0) {
         ResponseHelper.badRequest(res, "invoiceIds must be a non-empty array");
@@ -588,6 +926,17 @@ export class PurchaseInvoiceController {
         return;
       }
 
+      // Batch payment moves money for several bills at once and has no per-bill request: approvers only.
+      if (!PurchaseInvoicePaymentRequestService.canApprove((req as any).user)) {
+        res.status(403).json({
+          success: false,
+          code: "PAYMENT_APPROVAL_REQUIRED",
+          message: "Paying several supplier bills at once requires the manage_ledger permission. Request each payment from the invoice instead.",
+          timestamp: new Date().toISOString(),
+        });
+        return;
+      }
+
       // Same payment-approval gate as payInvoice, applied to the batch total (see
       // PaymentInvestmentApprovalService.evaluateBatchPaymentThreshold). Gating batch-pay
       // separately from single-pay matters: without it, a non-privileged user could route a
@@ -607,6 +956,9 @@ export class PurchaseInvoiceController {
             paymentDateIso: parseDate(paymentDate).toISOString(),
             paymentReference,
             notes,
+            allocations,
+            applySettlementPolicy: applyBatchPolicy,
+            idempotencyKey: batchIdempotencyKey,
             amountUsd,
             currencyCode,
           },
@@ -647,6 +999,9 @@ export class PurchaseInvoiceController {
           paymentDate: parseDate(paymentDate),
           paymentReference,
           notes,
+          allocations,
+          applySettlementPolicy: applyBatchPolicy,
+          idempotencyKey: batchIdempotencyKey,
         },
         processedById
       );
@@ -661,6 +1016,10 @@ export class PurchaseInvoiceController {
       ResponseHelper.success(res, "Batch payment posted successfully", result);
     } catch (error: any) {
       logger.error("Error in batch pay", { error: error.message });
+      if (/Idempotency key was already|settlement discount account|must be greater than zero|exceeds its outstanding|cannot exceed the outstanding/i.test(String(error?.message || ""))) {
+        ResponseHelper.badRequest(res, String(error.message));
+        return;
+      }
       ResponseHelper.error(res, `Failed to batch pay invoices: ${error.message}`, undefined, 500);
     }
   }
@@ -670,7 +1029,7 @@ export class PurchaseInvoiceController {
    */
   static async getExpenseAccounts(req: AuthRequest, res: Response): Promise<void> {
     try {
-      const expenseAccounts = await PurchaseInvoiceService.getExpenseAccounts();
+      const expenseAccounts = await PurchaseInvoiceService.getExpenseAccounts({ includeFixedAssets: String(req.query?.includeFixedAssets || '') === 'true' });
 
       logger.info("Expense accounts retrieved successfully", {
         count: expenseAccounts.length
@@ -710,7 +1069,7 @@ export class PurchaseInvoiceController {
       const raw = req.query.asOfDate as string | undefined;
       const asOfDate =
         raw && !Number.isNaN(Date.parse(raw)) ? new Date(raw) : undefined;
-      const report = await CreditorsAgeAnalysisService.generate({ asOfDate });
+      const report = await CreditorsAgeAnalysisService.generate({ asOfDate, vendorId: (req.query.vendorId as string) || undefined });
       ResponseHelper.success(res, "Creditors age analysis generated successfully", report);
     } catch (error: any) {
       logger.error("Error generating creditors age analysis", { error: error.message });

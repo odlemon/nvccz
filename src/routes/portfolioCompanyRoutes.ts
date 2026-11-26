@@ -4,12 +4,18 @@ import multer from "multer";
 import { PortfolioCompanyController } from "../controllers/PortfolioCompanyController";
 import { ReportingScheduleConfigController } from "../controllers/ReportingScheduleConfigController";
 import { authenticate } from "../middleware/authenticate";
-import { authorize } from "../middleware/permissionAuth";
+import { authorize, requirePortfolioPermission, requirePortfolioDataRead } from "../middleware/permissionAuth";
+import { investeeCompanyScopeParam, denyInvesteeOnStaffApi } from "../middleware/investeeCompanyScope";
 
 const router = express.Router();
 const letterheadUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
 const companyDocumentUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 15 * 1024 * 1024 } });
+const reportingScheduleView = requirePortfolioPermission("reporting_schedules", "view", ["admin", "fund_manager", "portfolio_mgr", "inv_analyst"]);
+const reportingScheduleCreate = requirePortfolioPermission("reporting_schedules", "create", ["admin", "fund_manager", "portfolio_mgr"]);
+const reportingScheduleEdit = requirePortfolioPermission("reporting_schedules", "edit", ["admin", "fund_manager", "portfolio_mgr"]);
+const reportingScheduleDelete = requirePortfolioPermission("reporting_schedules", "delete", ["admin", "fund_manager"]);
 
+router.param("id", investeeCompanyScopeParam);
 router.get("/:id/company-documents", authenticate, PortfolioCompanyController.listCompanyDocuments);
 router.post("/:id/company-documents", authenticate, companyDocumentUpload.single("file"), PortfolioCompanyController.uploadCompanyDocument);
 router.post("/:id/company-document-requests", authenticate, PortfolioCompanyController.requestCompanyDocument);
@@ -305,7 +311,7 @@ router.post("/admin", authenticate, PortfolioCompanyController.createPortfolioCo
  *                   items:
  *                     $ref: '#/components/schemas/PortfolioCompany'
  */
-router.get("/", authenticate, PortfolioCompanyController.getAllPortfolioCompanies);
+router.get("/", authenticate, denyInvesteeOnStaffApi, requirePortfolioDataRead(), PortfolioCompanyController.getAllPortfolioCompanies);
 
 /**
  * @swagger
@@ -692,6 +698,7 @@ router.post(
 router.get(
   "/reporting/mandatory-attachment-options",
   authenticate,
+  reportingScheduleView,
   PortfolioCompanyController.getMandatoryAttachmentOptions
 );
 
@@ -858,6 +865,7 @@ router.post(
 router.get(
   "/reporting/calendar",
   authenticate,
+  reportingScheduleView,
   PortfolioCompanyController.getReportingCalendar
 );
 
@@ -889,6 +897,7 @@ router.get(
 router.get(
   "/reporting/calendar/detail",
   authenticate,
+  reportingScheduleView,
   PortfolioCompanyController.getReportingCalendarPeriodDetail
 );
 
@@ -948,11 +957,13 @@ router.get(
 router.get(
   "/reporting/schedule-configs",
   authenticate,
+  reportingScheduleView,
   ReportingScheduleConfigController.list
 );
 router.post(
   "/reporting/schedule-configs",
   authenticate,
+  reportingScheduleCreate,
   ReportingScheduleConfigController.create
 );
 
@@ -996,21 +1007,25 @@ router.post(
 router.get(
   "/reporting/schedule-configs/:id",
   authenticate,
+  reportingScheduleView,
   ReportingScheduleConfigController.getById
 );
 router.get(
   "/reporting/schedule-configs/:id/preview",
   authenticate,
+  reportingScheduleView,
   ReportingScheduleConfigController.previewById
 );
 router.put(
   "/reporting/schedule-configs/:id",
   authenticate,
+  reportingScheduleEdit,
   ReportingScheduleConfigController.update
 );
 router.delete(
   "/reporting/schedule-configs/:id",
   authenticate,
+  reportingScheduleDelete,
   ReportingScheduleConfigController.remove
 );
 
@@ -1227,7 +1242,7 @@ router.post(
  *                         type: string
  *                         format: date-time
  */
-router.get("/with-investments", authenticate, authorize(["admin", "fund_manager", "portfolio_mgr", "inv_analyst"]), PortfolioCompanyController.getAllPortfolioCompaniesWithInvestments);
+router.get("/with-investments", authenticate, denyInvesteeOnStaffApi, PortfolioCompanyController.getAllPortfolioCompaniesWithInvestments);
 
 /**
  * @swagger
@@ -1350,7 +1365,17 @@ router.post(
  *                 data:
  *                   $ref: '#/components/schemas/PortfolioCompany'
  */
-router.get("/:id", authenticate, authorize(["admin", "applicant"]), PortfolioCompanyController.getPortfolioCompanyById);
+// Stage C4: portfolio staff open the company record from the register (the list route above is open to any signed-in user).
+router.get(
+  "/:id",
+  authenticate,
+  authorize([
+    "admin", "applicant", "fund_manager", "portfolio_mgr", "inv_analyst", "cio", "cfo", "investment_analyst",
+    "investment_committee_member", "investment_committee_chair", "portfolio_administrator", "portfolio_read_only",
+    "compliance_officer", "risk_officer", "fund_accountant",
+  ]),
+  PortfolioCompanyController.getPortfolioCompanyById
+);
 
 /**
  * @swagger
