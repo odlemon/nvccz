@@ -11,6 +11,45 @@ const router = Router();
 router.use(authenticate);
 
 /**
+ * VAT rate per currency (Accounting Settings > VAT rates). The default VAT on invoices, bills, cashbook entries and expenses
+ * is the document currency's rate here (15% when a currency has no row); a rate chosen on the document overrides it.
+ * GET  /accounting/vat-rates/by-currency               -> [{ currencyId, code, name, isDefault, rateDecimal, ratePercent, stored, updatedAt }]
+ * PUT  /accounting/vat-rates/by-currency/:currencyId   { ratePercent } (0-100) or { rateDecimal } (0-1)
+ */
+router.get("/by-currency", async (_req, res) => {
+  try {
+    const { VATService } = await import("../services/VATService");
+    res.json({ success: true, data: await VATService.listCurrencyRates() });
+  } catch (e) {
+    res.status(500).json({ success: false, message: "VAT rates by currency could not be loaded" });
+  }
+});
+router.put("/by-currency/:currencyId", async (req, res) => {
+  try {
+    const user = req.user || {};
+    const { isModulePrivilegedUser, userHasEffectivePermission } = await import("../config/cfoModulePermissions");
+    const allowed = /admin/i.test(String(user.role?.name || user.role || "")) || isModulePrivilegedUser(user) || userHasEffectivePermission(user, "manage_accounting");
+    if (!allowed) return res.status(403).json({ success: false, message: "Only the CFO, an administrator or someone who manages Accounting can change VAT rates." });
+    const body = req.body || {};
+    const rate = body.ratePercent != null && body.ratePercent !== "" ? Number(body.ratePercent) / 100 : Number(body.rateDecimal);
+    if (!Number.isFinite(rate) || rate < 0 || rate > 1) return res.status(400).json({ success: false, message: "ratePercent must be a number from 0 to 100" });
+    const { prisma } = await import("../utils/database");
+    const cur = await prisma.currency.findUnique({ where: { id: req.params.currencyId }, select: { id: true, code: true } });
+    if (!cur) return res.status(400).json({ success: false, message: "currencyId does not match a currency" });
+    const { VATService } = await import("../services/VATService");
+    const before = (await VATService.listCurrencyRates()).find((r) => r.currencyId === cur.id);
+    const rounded = Math.round(rate * 1e6) / 1e6;
+    await VATService.setCurrencyRate(cur.id, rounded, user.id);
+    const { default: AuditService } = await import("../services/AuditService");
+    await AuditService.log({ userId: user.id, action: "UPDATE", entityType: "CurrencyVatRate", entityId: cur.id, oldValues: { currency: cur.code, ratePercent: before?.ratePercent }, newValues: { currency: cur.code, ratePercent: Math.round(rounded * 1e6) / 1e4 } }).catch(() => undefined);
+    const after = (await VATService.listCurrencyRates()).find((r) => r.currencyId === cur.id);
+    res.json({ success: true, message: `${cur.code} VAT rate set to ${after?.ratePercent}%`, data: after });
+  } catch (e) {
+    res.status(500).json({ success: false, message: "The VAT rate could not be saved" });
+  }
+});
+
+/**
  * @swagger
  * tags:
  *   name: VAT Rates

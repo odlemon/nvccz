@@ -13,6 +13,8 @@ import {
   resolveSdlPayableAccount,
 } from './payrollLiabilityAccountHelpers';
 import { classifyDeductionForPayrollJournal } from './payrollJournalDeductionClassification';
+import { isEmployeeLoanRepaymentCode } from './payroll/loanRepaymentClassification';
+import { shouldSendPayrollPayslipEmail } from './payroll/payrollUatEmailGuard';
 import { loadCapitalCallAccountingLetterhead } from "../utils/capitalCallAccountingLetterhead";
 import { buildPayslipPdfBuffer, safePayslipPdfFileBaseName } from "../utils/payslipPdf";
 import { PayrollRunApprovalService } from './payroll/PayrollRunApprovalService';
@@ -24,7 +26,38 @@ import {
   resolveRunFxRate,
   usesDualCurrency,
 } from './payroll/PayrollDualCurrencyService';
-import { resolvePayrollUsdZigRate } from './payroll/PayrollFxService';
+import {
+  resolveHistoricalPayrollUsdZigAskRate,
+  resolvePayrollUsdZigRate,
+} from './payroll/PayrollFxService';
+import { ACCOUNTING_ASK_SOURCES } from '../config/accountingRateBasis';
+import {
+  effectiveSalaryStructuresForPayrollPeriod,
+  isEmployeeEligibleForPayrollPeriod,
+  type PayrollEmployeeLifecycleEvent,
+} from './payroll/payrollPeriodRoster';
+
+async function loadPayrollEmployeeLifecycleEvents(employeeIds: string[]): Promise<PayrollEmployeeLifecycleEvent[]> {
+  if (employeeIds.length === 0) return [];
+  const placeholders = employeeIds.map(() => '?').join(', ');
+  try {
+    return await prisma.$queryRawUnsafe<PayrollEmployeeLifecycleEvent[]>(
+      `SELECT entity_id AS employeeId, action, occurred_at AS occurredAt
+         FROM payroll_audit_events
+        WHERE entity_type = 'payroll_employee'
+          AND entity_id IN (${placeholders})
+          AND action IN ('EMPLOYEE_SUSPENDED', 'EMPLOYEE_REINSTATED', 'EMPLOYEE_TERMINATED')
+        ORDER BY occurred_at ASC`,
+      ...employeeIds,
+    );
+  } catch (error: any) {
+    // The lifecycle audit table is managed by a manual SQL script. If a local
+    // database has not received it, the roster helper fails closed for a
+    // currently non-active employee whose historical state cannot be proven.
+    console.warn('[Payroll] lifecycle history unavailable; historical status checks will fail closed.', error?.message || error);
+    return [];
+  }
+}
 
 export interface PayrollCalculationResult {
   basicSalary: Decimal;
@@ -574,18 +607,113 @@ export class PayrollService {
 
       PayrollRunApprovalService.assertCanProcess(payrollRun);
 
-      const employeeIds = (
-        await prisma.employee.findMany({
-          where: { isActive: true, terminated: false, lifecycleStatus: 'ACTIVE' },
-          select: { id: true },
-        })
-      ).map((e) => e.id);
+      const linkedPeriodRows = await prisma.$queryRawUnsafe(
+        `SELECT cp.id, cp.pay_group_id AS payGroupId, cp.period_label AS periodLabel,
+                cp.period_start AS periodStart, cp.period_end AS periodEnd, cp.status AS periodStatus,
+                pr.startDate AS runStartDate, pr.endDate AS runEndDate, pr.payPeriod AS runPeriodLabel
+           FROM payroll_runs pr
+           LEFT JOIN payroll_calendar_periods cp ON cp.id = pr.calendar_period_id
+          WHERE pr.id = ? LIMIT 1`,
+        payrollRunId,
+      ) as Array<{ id: string | null; payGroupId: string | null; periodLabel: string | null; periodStart: Date | null; periodEnd: Date | null; periodStatus: string | null; runStartDate: Date; runEndDate: Date; runPeriodLabel: string }>;
+      const linkedPeriod = linkedPeriodRows[0];
+      if (!linkedPeriod?.id || linkedPeriod.periodStatus !== 'OPEN' || !linkedPeriod.payGroupId) {
+        throw new Error('This payroll run is not linked to an open pay-group calendar period. Create the run from an open calendar period before processing.');
+      }
+      const day = (value: Date | string | null) => value ? new Date(value).toISOString().slice(0, 10) : null;
+      if (day(linkedPeriod.periodStart) !== day(linkedPeriod.runStartDate) ||
+          day(linkedPeriod.periodEnd) !== day(linkedPeriod.runEndDate) ||
+          linkedPeriod.periodLabel !== linkedPeriod.runPeriodLabel) {
+        throw new Error('The payroll run dates or label no longer match its pay-group calendar period. No payroll was changed.');
+      }
+      const payGroup = await prisma.payrollPayGroup.findUnique({
+        where: { id: linkedPeriod.payGroupId },
+        include: { currencies: true },
+      });
+      if (!payGroup?.isActive) throw new Error('The pay group for this calendar period is inactive. No payroll was changed.');
+
+      // Employee.pay_group_id is nullable for legacy records. Query the new
+      // link with SQL so the installed Prisma client can remain read-only until
+      // its package junction is moved back into this assigned worktree.
+      const groupEmployeeRows = await prisma.$queryRawUnsafe(
+        `SELECT id FROM employees WHERE pay_group_id = ? AND \`isActive\` = 1 AND \`terminated\` = 0`,
+        payGroup.id,
+      ) as Array<{ id: string }>;
+      const groupEmployeeIds = groupEmployeeRows.map((row) => row.id);
+      const rosterCandidates = groupEmployeeIds.length ? await prisma.employee.findMany({
+        // Current lifecycle flags are not enough for historical dates, so
+        // retain employment events and salary timelines for period checks.
+        where: { id: { in: groupEmployeeIds } },
+        include: { user: true, salaryStructures: { include: { allowanceType: true, currency: true } } },
+      }) : [];
+      if (!rosterCandidates.length) {
+        throw new Error(`No active employees are assigned to ${payGroup.name}. Assign eligible employees to this pay group before processing.`);
+      }
+      const lifecycleEvents = await loadPayrollEmployeeLifecycleEvents(rosterCandidates.map((employee) => employee.id));
+      const periodBounds = { startDate: payrollRun.startDate, endDate: payrollRun.endDate };
+      const asOfDate = new Date();
+      const lifecycleByEmployee = new Map<string, typeof lifecycleEvents>();
+      for (const event of lifecycleEvents) {
+        const events = lifecycleByEmployee.get(event.employeeId) ?? [];
+        events.push(event);
+        lifecycleByEmployee.set(event.employeeId, events);
+      }
+      const periodEmployees = rosterCandidates.filter((employee) =>
+        isEmployeeEligibleForPayrollPeriod(employee, periodBounds, lifecycleByEmployee.get(employee.id) ?? [], asOfDate).eligible
+      );
+      const missingSalary = periodEmployees.filter((employee) => new Decimal(employee.basicSalary?.toString() || '0').lte(0));
+      if (missingSalary.length) {
+        throw new Error(`Cannot process ${payGroup.name}: ${missingSalary.map((employee) => employee.employeeNumber).join(', ')} have no configured basic salary.`);
+      }
+      const enabledCurrencies = new Set(
+        (payGroup.currencies?.length ? payGroup.currencies.map((currency) => String(currency.currencyCode).toUpperCase()) : [String(payGroup.currencyCode).toUpperCase()])
+      );
+      const unsupportedCurrencyEmployees = periodEmployees.filter((employee) => {
+        const usdPct = new Decimal(employee.salarySplitUsdPct?.toString() || '0');
+        const zigPct = new Decimal(employee.salarySplitZigPct?.toString() || '0');
+        return (usdPct.gt(0) && !enabledCurrencies.has('USD')) || (zigPct.gt(0) && !enabledCurrencies.has('ZIG'));
+      });
+      if (unsupportedCurrencyEmployees.length) {
+        throw new Error(`Cannot process ${payGroup.name}: enable the salary currencies required by ${unsupportedCurrencyEmployees.map((employee) => employee.employeeNumber).join(', ')} in the pay-group setup.`);
+      }
+      if (!periodEmployees.length) {
+        throw new Error(`No employees assigned to ${payGroup.name} are eligible for ${payrollRun.payPeriod}.`);
+      }
+      const eligibleEmployees = periodEmployees.map((employee) => ({
+        ...employee,
+        salaryStructures: effectiveSalaryStructuresForPayrollPeriod(employee.salaryStructures, periodBounds, asOfDate),
+      }));
+      const employeeIds = eligibleEmployees.map((employee) => employee.id);
+      const excludedCount = rosterCandidates.length - eligibleEmployees.length;
+      if (excludedCount > 0) {
+        console.info(`[Payroll] Excluded ${excludedCount} employee record(s) outside the fully covered payroll period or without verifiable lifecycle history.`);
+      }
       const hasPending = await EmployeeChangeRequestService.hasPendingForEmployees(employeeIds);
       if (hasPending) {
         throw new Error('Cannot process payroll: pending employee change requests exist');
       }
 
-      const fxRate = await resolveRunFxRate(payrollRun);
+      const isHistoricalPeriod = payrollRun.endDate.toISOString().slice(0, 10) < asOfDate.toISOString().slice(0, 10);
+      const periodUsesZig = Boolean(payrollRun.dualCurrency) || eligibleEmployees.some((employee) =>
+        new Decimal(employee.salarySplitZigPct?.toString() || '0').gt(0) ||
+        employee.salaryStructures.some((structure) => String(structure.currency?.code || '').toUpperCase() === 'ZIG')
+      );
+      let fxRate: Decimal;
+      if (isHistoricalPeriod && periodUsesZig) {
+        // Historical payroll must use a source-classified period ask quote;
+        // never trust the legacy run snapshot or fall back to today's quote.
+        const periodAskRate = await resolveHistoricalPayrollUsdZigAskRate(payrollRun.endDate);
+        const storedRunRate = payrollRun.fxRateUsdZig ? new Decimal(payrollRun.fxRateUsdZig.toString()) : null;
+        if (storedRunRate && !storedRunRate.eq(periodAskRate)) {
+          throw new Error(
+            `The stored ${payrollRun.payPeriod} FX rate is not the verified period ask rate. ` +
+              'Review the historical rate and update the draft before processing; no payroll data was changed.'
+          );
+        }
+        fxRate = periodAskRate;
+      } else {
+        fxRate = await resolveRunFxRate(payrollRun);
+      }
       PayrollService.setPayrollFxRate(fxRate);
       if (!payrollRun.fxRateUsdZig) {
         await prisma.payrollRun.update({
@@ -600,10 +728,7 @@ export class PayrollService {
         data: { status: 'PROCESSING', processError: null }
       });
 
-      const employees = await prisma.employee.findMany({
-        where: { isActive: true, terminated: false, lifecycleStatus: 'ACTIVE' },
-        include: { user: true, salaryStructures: { include: { allowanceType: true } } }
-      });
+      const employees = eligibleEmployees;
 
       let totalGrossPay = new Decimal(0);
       let totalDeductions = new Decimal(0);
@@ -626,7 +751,8 @@ export class PayrollService {
         const calculation = await calculateEmployeePayrollWithLegs(
           employee,
           effectiveDate,
-          fxRate
+          fxRate,
+          { periodStartDate: payrollRun.startDate, asOfDate }
         );
 
         // Create or update employee payroll record
@@ -721,10 +847,14 @@ export class PayrollService {
           throw pdfError;
         }
 
-        try {
-          await this.sendPayslipEmail(employee.id, payrollRunId);
-        } catch (emailError) {
-          console.error(`Failed to send payslip email to ${employee.id}:`, emailError);
+        if (shouldSendPayrollPayslipEmail(payrollRun.name)) {
+          try {
+            await this.sendPayslipEmail(employee.id, payrollRunId);
+          } catch (emailError) {
+            console.error(`Failed to send payslip email to ${employee.id}:`, emailError);
+          }
+        } else {
+          console.info(`[PayrollEmail] Payslip email suppressed for local UAT run ${payrollRun.name}.`);
         }
 
         totalGrossPay = totalGrossPay.add(calculation.grossPay);
@@ -870,6 +1000,7 @@ export class PayrollService {
       let totalNSSA = new Decimal(0);
       let totalPension = new Decimal(0);
       let totalSDL = new Decimal(0);
+      let totalEmployerNSSA = new Decimal(0);
       let totalOther = new Decimal(0);
       const liabilityParts: Array<{ code: string; accountId?: string | null; amount: Decimal }> = [];
 
@@ -908,6 +1039,8 @@ export class PayrollService {
             liabilityParts.push({ code: 'SDL', amount: toRunCurrency(leg.sdlAmount, cc) });
             totalNSSA = totalNSSA.add(toRunCurrency(leg.nssaAmount, cc));
             totalSDL = totalSDL.add(toRunCurrency(leg.sdlAmount, cc));
+            // SRD §7.3 requires an employer NSSA mirror of the employee share.
+            totalEmployerNSSA = totalEmployerNSSA.add(toRunCurrency(leg.nssaAmount, cc));
             totalOther = totalOther.add(toRunCurrency(leg.otherDeductions, cc));
           }
           for (const deduction of employeePayroll.deductions) {
@@ -915,7 +1048,7 @@ export class PayrollService {
             const code = String(dt.code || '').toUpperCase();
             if (/PAYE|NSSA|AIDS|^SDL/.test(code)) continue;
             liabilityParts.push({
-              code: 'OTHER',
+              code: isEmployeeLoanRepaymentCode(code) ? 'LOAN_REPAYMENT' : 'OTHER',
               accountId: dt.glAccountId,
               amount: toRunCurrency(deduction.amount, String(deduction.currency?.code || payrollRun.currency?.code || 'USD')),
             });
@@ -957,7 +1090,7 @@ export class PayrollService {
           } else {
             const amount = toRunCurrency(deduction.amount, String(deduction.currency?.code || payrollRun.currency?.code || 'USD'));
             totalOther = totalOther.add(amount);
-            liabilityParts.push({ code: 'OTHER', accountId: dt.glAccountId, amount });
+            liabilityParts.push({ code: isEmployeeLoanRepaymentCode(deductionTypeCode) ? 'LOAN_REPAYMENT' : 'OTHER', accountId: dt.glAccountId, amount });
           }
         }
       }
@@ -981,9 +1114,9 @@ export class PayrollService {
       console.log(`   Total Net Wages Payable: $${totalNetPay.toString()}`);
       
       // Verify: PAYE + NSSA/Pension + Net Pay = Gross Pay (within rounding tolerance)
-      const calculatedTotal = totalPAYE.add(totalNSSAPension).add(totalSDL).add(totalOther).add(totalNetPay);
+      const calculatedTotal = totalPAYE.add(totalNSSAPension).add(totalOther).add(totalNetPay);
       const difference = totalGrossPay.sub(calculatedTotal).abs();
-      console.log(`   Verification: Gross Pay ($${totalGrossPay.toString()}) = PAYE + NSSA/Pension + SDL + Net Pay ($${calculatedTotal.toString()})`);
+      console.log(`   Verification: Gross Pay ($${totalGrossPay.toString()}) = PAYE + employee NSSA/Pension + other deductions + net pay ($${calculatedTotal.toString()})`);
       console.log(`   Difference: $${difference.toString()}`);
       
       // The credit side is derived from the liability components, not accepted
@@ -999,7 +1132,6 @@ export class PayrollService {
       const netWagesPayable = totalGrossPay
         .sub(totalPAYE)
         .sub(totalNSSAPension)
-        .sub(totalSDL)
         .sub(totalOther);
 
       if (netWagesPayable.lt(0)) {
@@ -1093,6 +1225,11 @@ export class PayrollService {
 
       const expenses = new Map<string, Decimal>();
       let mappedEarnings = new Decimal(0);
+      const basicPayComponent = await prisma.allowanceTypes.findFirst({
+        where: { code: 'BASIC', isActive: true },
+        select: { glAccountId: true },
+      });
+      const basicPayAccountId = basicPayComponent?.glAccountId || salariesExpenseAccount.id;
       for (const employeePayroll of payrollRun.employeePayrolls) {
         for (const allowance of employeePayroll.allowances) {
           const accountId = allowance.allowanceType.glAccountId;
@@ -1103,7 +1240,16 @@ export class PayrollService {
         }
       }
       if (mappedEarnings.gt(totalGrossPay.add(0.01))) throw new Error('Mapped earnings exceed payroll gross; check the calculated allowance lines before posting.');
-      expenses.set(salariesExpenseAccount.id, (expenses.get(salariesExpenseAccount.id) || new Decimal(0)).add(totalGrossPay.sub(mappedEarnings)));
+      // SDL and the employer NSSA mirror are employer costs, not employee
+      // deductions. Debit them to payroll expense and credit their statutory
+      // liabilities below while keeping them out of employee net pay.
+      expenses.set(
+        basicPayAccountId,
+        (expenses.get(basicPayAccountId) || new Decimal(0))
+          .add(totalGrossPay.sub(mappedEarnings))
+          .add(totalSDL)
+          .add(totalEmployerNSSA)
+      );
 
       const configuredTypes = await prisma.deductionTypes.findMany({
         where: { isActive: true, glAccountId: { not: null }, effectiveDate: { lte: payrollRun.endDate }, OR: [{ endDate: null }, { endDate: { gte: payrollRun.endDate } }] },
@@ -1112,16 +1258,26 @@ export class PayrollService {
       const mappedByCode = new Map(configuredTypes.map((item) => [String(item.code).toUpperCase(), item.glAccountId]));
       const defaults: Record<string, string> = { PAYE: payePayableAccount.id, AIDS_LEVY: payePayableAccount.id, NSSA: nssaPensionPayableAccount.id, SDL: sdlPayableAccount.id };
       const liabilities = new Map<string, Decimal>();
+      const loanReceivables = new Map<string, Decimal>();
       let otherLines = new Decimal(0);
+      if (totalEmployerNSSA.gt(0)) liabilityParts.push({ code: 'NSSA', amount: totalEmployerNSSA });
       for (const part of liabilityParts) {
         if (part.amount.lte(0)) continue;
+        if (part.code === 'LOAN_REPAYMENT') {
+          const configuredLoanAccount = configuredTypes.find((item) => isEmployeeLoanRepaymentCode(item.code))?.glAccountId;
+          const accountId = part.accountId || configuredLoanAccount;
+          if (!accountId) throw new Error('A staff loan repayment has no employee-loan receivable mapping. Configure the deduction before posting.');
+          loanReceivables.set(accountId, (loanReceivables.get(accountId) || new Decimal(0)).add(part.amount));
+          otherLines = otherLines.add(part.amount);
+          continue;
+        }
         if (part.code === 'OTHER') otherLines = otherLines.add(part.amount);
         const accountId = part.accountId || mappedByCode.get(part.code) || defaults[part.code];
         if (!accountId) throw new Error('A payroll deduction has no liability account mapping. Configure the deduction before posting.');
         liabilities.set(accountId, (liabilities.get(accountId) || new Decimal(0)).add(part.amount));
       }
       if (otherLines.sub(totalOther).abs().gt(0.05)) throw new Error('Payroll deduction detail does not reconcile to the currency legs. No journal was posted.');
-      const accountIds = [...new Set([...expenses.keys(), ...liabilities.keys()])];
+      const accountIds = [...new Set([...expenses.keys(), ...liabilities.keys(), ...loanReceivables.keys()])];
       const accounts = await prisma.chartOfAccounts.findMany({ where: { id: { in: accountIds }, isActive: true }, select: { id: true, accountType: true } });
       const accountTypes = new Map(accounts.map((account) => [account.id, String(account.accountType).toLowerCase()]));
       for (const [accountId, amount] of expenses) {
@@ -1143,17 +1299,41 @@ export class PayrollService {
         if (!accountTypes.get(accountId)?.includes('liabil')) throw new Error('A mapped payroll liability account is missing, inactive or not a liability account.');
         creditLine(accountId, amount, `Payroll deductions payable: ${payrollRun.payPeriod}`);
       }
+      for (const [accountId, amount] of loanReceivables) {
+        if (!accountTypes.get(accountId)?.includes('asset')) throw new Error('A staff loan repayment must map to an active employee-loan receivable asset account.');
+        creditLine(accountId, amount, `Employee loan repayment: ${payrollRun.payPeriod}`);
+      }
       creditLine(
         netWagesPayableAccount.id,
         totalNetPay,
         `Net Wages Payable: ${payrollRun.payPeriod}`
       );
 
+      // Money is posted at 2 dp (a 3 dp line leaves sub-cent residue in the TB). Normalize to cents
+      // storage precision before proving balance; checking full-precision
+      // values here lets MySQL round each line independently after the check.
+      for (const line of plannedLines) {
+        line.debitAmount = line.debitAmount.toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+        line.creditAmount = line.creditAmount.toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+      }
+
       // Checked against the lines themselves, not against the variables they
       // were built from.
-      const plannedDebit = plannedLines.reduce((sum, l) => sum.add(l.debitAmount), new Decimal(0));
-      const plannedCredit = plannedLines.reduce((sum, l) => sum.add(l.creditAmount), new Decimal(0));
-      const plannedDifference = plannedDebit.sub(plannedCredit).abs();
+      let plannedDebit = plannedLines.reduce((sum, l) => sum.add(l.debitAmount), new Decimal(0));
+      let plannedCredit = plannedLines.reduce((sum, l) => sum.add(l.creditAmount), new Decimal(0));
+      let signedDifference = plannedDebit.sub(plannedCredit);
+      if (!signedDifference.isZero() && signedDifference.abs().lte(0.01)) {
+        plannedLines.push({
+          chartOfAccountId: salariesExpenseAccount.id,
+          debitAmount: signedDifference.isNegative() ? signedDifference.abs() : new Decimal(0),
+          creditAmount: signedDifference.isPositive() ? signedDifference : new Decimal(0),
+          description: `Payroll rounding adjustment: ${payrollRun.payPeriod}`,
+        });
+        plannedDebit = plannedLines.reduce((sum, line) => sum.add(line.debitAmount), new Decimal(0));
+        plannedCredit = plannedLines.reduce((sum, line) => sum.add(line.creditAmount), new Decimal(0));
+        signedDifference = plannedDebit.sub(plannedCredit);
+      }
+      const plannedDifference = signedDifference.abs();
 
       console.log('   Journal Entry Balance Verification (pre-write):');
       console.log(`     Lines:  ${plannedLines.length}`);
@@ -1161,7 +1341,7 @@ export class PayrollService {
       console.log(`     Credit: ${plannedCredit.toString()}`);
       console.log(`     Difference: ${plannedDifference.toString()}`);
 
-      if (plannedDifference.gt(0.01)) {
+      if (!plannedDifference.isZero()) {
         throw new Error(
           `Payroll journal for ${payrollRun.payPeriod} does not balance: debit ` +
             `${plannedDebit.toString()} against credit ${plannedCredit.toString()} ` +
@@ -1173,7 +1353,7 @@ export class PayrollService {
         transactionDate: accountingDate,
         referenceNumber: uniqueReferenceNumber,
         description: `Payroll Journal - Gross Pay: ${payrollRun.name} (${payrollRun.payPeriod})`,
-        totalAmount: totalGrossPay,
+        totalAmount: plannedDebit,
         currencyId: finalCurrencyId,
         status: 'POSTED',
         createdById,
@@ -1427,7 +1607,111 @@ export class PayrollService {
         throw new Error('Payroll run not found');
       }
 
-      return payrollRun;
+      const calendarRows = await prisma.$queryRawUnsafe(
+        `SELECT cp.id AS calendarPeriodId, cp.period_label AS periodLabel,
+                cp.period_start AS periodStart, cp.period_end AS periodEnd, cp.status AS periodStatus,
+                pg.id AS payGroupId, pg.name AS payGroupName, pg.code AS payGroupCode, pg.frequency AS payGroupFrequency
+           FROM payroll_runs pr
+           LEFT JOIN payroll_calendar_periods cp ON cp.id = pr.calendar_period_id
+           LEFT JOIN payroll_pay_groups pg ON pg.id = cp.pay_group_id
+          WHERE pr.id = ? LIMIT 1`,
+        payrollRunId,
+      ) as Array<{ calendarPeriodId: string | null; periodLabel: string | null; periodStart: Date | null; periodEnd: Date | null; periodStatus: string | null; payGroupId: string | null; payGroupName: string | null; payGroupCode: string | null; payGroupFrequency: string | null }>;
+      const calendar = calendarRows[0];
+
+      // Processing actor is recorded in the immutable payroll audit trail, not
+      // in `createdById` (which is the preparer). Keep it null when an older
+      // run has no matching processing event; never label the preparer as the
+      // processor by inference.
+      let processedBy: { userId: string | null; name: string | null; role: string | null; at: Date | null } | null = null;
+      try {
+        const processedRows = await prisma.$queryRawUnsafe<Array<{ userId: string | null; name: string | null; role: string | null; at: Date | null }>>(
+          `SELECT actor_user_id AS userId, actor_name AS name, actor_role AS role, occurred_at AS at
+             FROM payroll_audit_events
+            WHERE entity_type = 'payroll_run' AND entity_id = ? AND action = 'PAYROLL_RUN_PROCESSED'
+            ORDER BY occurred_at DESC, id DESC LIMIT 1`,
+          payrollRunId,
+        );
+        processedBy = processedRows[0] ?? null;
+      } catch (auditError: any) {
+        console.warn('[Payroll] run processing audit is unavailable:', auditError?.message || auditError);
+      }
+
+      // Show a quote effective date only when the exact stored run rate matches
+      // the same classified historical ask quote the payroll resolver selects.
+      // A rate date must never be guessed from the period end date alone.
+      let fxRateQuote: { effectiveDate: Date; source: string; pair: string } | null = null;
+      if (payrollRun.fxRateUsdZig && payrollRun.endDate) {
+        try {
+          const currencies = await prisma.currency.findMany({
+            where: { isActive: true },
+            select: { id: true, code: true },
+          });
+          const usd = currencies.find((currency) => currency.code.toUpperCase() === 'USD');
+          const zigIds = currencies
+            .filter((currency) => ['ZIG', 'ZWG'].includes(currency.code.toUpperCase()))
+            .map((currency) => currency.id);
+          const rateFilter = {
+            isActive: true,
+            date: { lte: payrollRun.endDate },
+            source: { in: ACCOUNTING_ASK_SOURCES },
+          };
+          let quote: any = null;
+          let direction: 'direct' | 'inverse' | null = null;
+          if (usd && zigIds.length) {
+            quote = await prisma.exchangeRate.findFirst({
+              where: { ...rateFilter, fromCurrencyId: usd.id, toCurrencyId: { in: zigIds } },
+              orderBy: [{ date: 'desc' }, { createdAt: 'desc' }],
+              include: { fromCurrency: { select: { code: true } }, toCurrency: { select: { code: true } } },
+            });
+            direction = quote ? 'direct' : null;
+            if (!quote) {
+              quote = await prisma.exchangeRate.findFirst({
+                where: { ...rateFilter, fromCurrencyId: { in: zigIds }, toCurrencyId: usd.id },
+                orderBy: [{ date: 'desc' }, { createdAt: 'desc' }],
+                include: { fromCurrency: { select: { code: true } }, toCurrency: { select: { code: true } } },
+              });
+              direction = quote ? 'inverse' : null;
+            }
+          }
+          if (quote && direction) {
+            const selectedRate = direction === 'direct'
+              ? new Decimal(quote.rate.toString())
+              : new Decimal(1).div(new Decimal(quote.rate.toString()));
+            const storedRate = new Decimal(payrollRun.fxRateUsdZig.toString());
+            if (selectedRate.isFinite() && selectedRate.gt(0) && selectedRate.minus(storedRate).abs().lte('0.00000001')) {
+              fxRateQuote = {
+                effectiveDate: quote.date,
+                source: quote.source,
+                pair: `${quote.fromCurrency.code}/${quote.toCurrency.code}`,
+              };
+            }
+          }
+        } catch (rateError: any) {
+          console.warn('[Payroll] historical FX quote metadata is unavailable:', rateError?.message || rateError);
+        }
+      }
+
+      return {
+        ...payrollRun,
+        processedBy,
+        fxRateEffectiveDate: fxRateQuote?.effectiveDate ?? null,
+        fxRateSource: fxRateQuote?.source ?? null,
+        fxRatePair: fxRateQuote?.pair ?? null,
+        calendarPeriod: calendar?.calendarPeriodId ? {
+          id: calendar.calendarPeriodId,
+          periodLabel: calendar.periodLabel,
+          periodStart: calendar.periodStart,
+          periodEnd: calendar.periodEnd,
+          status: calendar.periodStatus,
+          payGroup: calendar.payGroupId ? {
+            id: calendar.payGroupId,
+            name: calendar.payGroupName,
+            code: calendar.payGroupCode,
+            frequency: calendar.payGroupFrequency,
+          } : null,
+        } : null,
+      };
     } catch (error) {
       console.error('Error getting payroll run summary:', error);
       throw error;
@@ -1629,8 +1913,11 @@ export class PayrollService {
         { name: `PAYE (${leg.currencyCode})`, amount: Number(leg.payeAmount || 0), currencyCode: String(leg.currencyCode).toUpperCase() },
         { name: `AIDS Levy (${leg.currencyCode})`, amount: Number(leg.aidsLevyAmount || 0), currencyCode: String(leg.currencyCode).toUpperCase() },
         { name: `NSSA (${leg.currencyCode})`, amount: Number(leg.nssaAmount || 0), currencyCode: String(leg.currencyCode).toUpperCase() },
-        { name: `SDL (${leg.currencyCode})`, amount: Number(leg.sdlAmount || 0), currencyCode: String(leg.currencyCode).toUpperCase() },
       ]));
+      const employerContributions = (employeePayroll?.legs || []).flatMap((leg: any) => [
+        { name: `Employer NSSA (${leg.currencyCode})`, amount: Number(leg.nssaAmount || 0), currencyCode: String(leg.currencyCode).toUpperCase() },
+        { name: `Employer SDL (${leg.currencyCode})`, amount: Number(leg.sdlAmount || 0), currencyCode: String(leg.currencyCode).toUpperCase() },
+      ]);
       const pdfBuffer = await buildPayslipPdfBuffer({
         payslipNumber: payslip.id,
         payPeriod: String(payslip.payrollRun.payPeriod || ""),
@@ -1648,6 +1935,7 @@ export class PayrollService {
         basicSalary: payslip.employee.basicSalary ? Number(payslip.employee.basicSalary) : null,
         allowances,
         deductions,
+        employerContributions,
         currencyLegs,
         letterhead,
       });
@@ -1747,6 +2035,29 @@ export class PayrollService {
 
       // Step 4: Create cashbook payment entry
       console.log('Step 4: Creating cashbook payment entry...');
+      // Same rule as every cashbook entry: a payment cannot be dated after today (a future-dated payroll payment sat in the
+      // ledger but not in the cashbook position, so the bank showed a difference until that day).
+      const endOfToday = new Date(); endOfToday.setHours(23, 59, 59, 999);
+      if (paymentDate.getTime() > endOfToday.getTime()) {
+        throw new Error('A payroll payment cannot be dated after today.');
+      }
+
+      // A run's net wages can be paid once. A second call (double click, retry after a timeout) used to post
+      // a second payment and drive Net Wages Payable negative; refuse while a live (not voided) payment exists.
+      const paymentDescription = 'Payroll Payment - Net Wages: ' + payrollRun.name + ' (' + payrollRun.payPeriod + ')';
+      const alreadyPaid = await prisma.cashbookEntry.findFirst({
+        where: {
+          type: 'PAYMENT',
+          description: paymentDescription,
+          reference: { startsWith: 'PAYROLL-PAY-' },
+          status: { in: ['PENDING', 'POSTED'] },
+        },
+        select: { reference: true },
+      });
+      if (alreadyPaid) {
+        throw new Error(`Net wages for ${payrollRun.name} were already paid (${alreadyPaid.reference}). Void that payment first if it must be redone.`);
+      }
+
       const timestamp = Date.now().toString().slice(-6);
       const cashbookReference = 'PAYROLL-PAY-' + payrollRun.payPeriod.replace(/\s+/g, '-').toUpperCase() + '-' + timestamp;
       

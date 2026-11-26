@@ -6,7 +6,7 @@ import { prismaJournalEntryRateSelect } from "../config/accountingSnapshotRespon
 import VATService from "./VATService";
 import JournalEntryService, { CreateInvoiceJournalEntryParams } from "./JournalEntryService";
 import AuditService from "./AuditService";
-import { resolveUsdZwgAvgForSnapshot } from "./UsdZwgRateResolver";
+import { resolveUsdZwgAskForAccounting, readStoredAccountingAsk } from "./UsdZwgRateResolver";
 import { MultiCurrencyService } from "./MultiCurrencyService";
 import {
   buildInvoiceEquivalentAtCreation,
@@ -18,6 +18,8 @@ import { nextUnifiedInvoiceNumber } from "../utils/accountingDocumentNumbers";
 export type { InvoiceEquivalentAtCreation };
 
 export interface CreateInvoiceParams {
+  /** Document-level VAT rate (decimal); overrides the currency default for lines without their own VAT code. */
+  vatRate?: number;
   customerId: string;
   /** When payment is due; defaults to the invoice date plus the customer's payment terms (30 days if none). */
   dueDate?: Date | null;
@@ -227,10 +229,14 @@ export class InvoiceService {
   }
 
   /**
-   * Create a new invoice with automatic VAT calculation and journal entry creation
+   * Create a new DRAFT invoice with automatic VAT calculation. A draft has no ledger impact: no journal entry is
+   * created here. The sale journal is built when the invoice is submitted (see sendInvoice).
    */
   static async createInvoice(params: CreateInvoiceParams): Promise<InvoiceWithRelations> {
     try {
+      // Use the same active VAT rate shown by the invoice form, rather than the
+      // service's initial/stale fallback value.
+      await VATService.refreshActiveVatRate();
       const {
         customerId,
         amount,
@@ -251,6 +257,8 @@ export class InvoiceService {
         throw new Error("Description is required");
       }
       
+      const { CustomerApprovalService } = await import("./CustomerApprovalService");
+      await CustomerApprovalService.assertUsable(customerId);
       // Validate that customer and currency exist
       await this.validateInvoiceData(customerId, currencyId);
 
@@ -260,21 +268,24 @@ export class InvoiceService {
       }
       this.validateInvoiceLineItems(lineItems, amount);
 
-      // Calculate VAT if taxable (as number)
-      const vatAmount: number = VATService.isVATEligible(amount, isTaxable)
-        ? VATService.calculateVAT(amount)
-        : 0;
+      // VAT per line (each line's own code, else the active rate); invoice VAT is the sum.
+      const lineVat = await this.applyLineVat(lineItems, !!isTaxable && Number(amount) > 0, currencyId, params.vatRate);
+      lineItems = lineVat.items;
+      const vatAmount: number = lineVat.vatAmount;
       const totalAmount: number = Number(amount) + Number(vatAmount);
 
       // Omit exchangeRateAtCreation unless client supplied a finite number; otherwise middleware fills from Zimrate/DB snapshot.
+      // Otherwise use the stored rate in force on the invoice date (not today's rate).
+      const datedRate = await readStoredAccountingAsk(prisma as any, transactionDate).catch(() => null);
+      const datedRateDec = datedRate != null && datedRate > 0 ? new Decimal(datedRate) : undefined;
       const manualExRate =
         params.exchangeRateAtCreation != null && Number.isFinite(Number(params.exchangeRateAtCreation))
           ? new Decimal(params.exchangeRateAtCreation)
-          : undefined;
+          : datedRateDec;
       const manualUsdZwgSnap =
         params.usdZwgRateSnapshot != null && Number.isFinite(Number(params.usdZwgRateSnapshot))
           ? new Decimal(params.usdZwgRateSnapshot)
-          : undefined;
+          : datedRateDec;
 
       await PeriodLockService.assertModuleDateOpen({
         moduleCode: "AR",
@@ -284,7 +295,7 @@ export class InvoiceService {
         actionType: "CREATE_INVOICE",
       });
 
-      const { updatedInvoice, journalEntryResult } = await prisma.$transaction(
+      const { updatedInvoice } = await prisma.$transaction(
         async (tx) => {
           const finalInvoiceNumber =
             invoiceNumber ||
@@ -318,32 +329,7 @@ export class InvoiceService {
             include: this.invoiceApiInclude()
           });
 
-          const journalEntryResult = await JournalEntryService.createInvoiceJournalEntry(
-            {
-              customerId,
-              amount,
-              vatAmount,
-              totalAmount,
-              currencyId,
-              transactionDate,
-              description,
-              invoiceNumber: finalInvoiceNumber,
-              isTaxable,
-              createdById,
-              ...(manualUsdZwgSnap != null
-                ? { usdZwgRateSnapshot: Number(manualUsdZwgSnap) }
-                : {})
-            },
-            tx
-          );
-
-          const updated = await tx.invoice.update({
-            where: { id: invoice.id },
-            data: { journalEntryId: journalEntryResult.journalEntry.id },
-            include: this.invoiceApiInclude()
-          });
-
-          return { updatedInvoice: updated, journalEntryResult };
+          return { updatedInvoice: invoice };
         },
         {
           maxWait: 10000,
@@ -355,14 +341,6 @@ export class InvoiceService {
       await AuditService.log({
         userId: createdById,
         action: "CREATE",
-        entityType: "JournalEntry",
-        entityId: journalEntryResult.journalEntry.id,
-        newValues: journalEntryResult.journalEntry
-      });
-
-      await AuditService.log({
-        userId: createdById,
-        action: "CREATE",
         entityType: "Invoice",
         entityId: updatedInvoice.id,
         newValues: updatedInvoice
@@ -370,8 +348,38 @@ export class InvoiceService {
 
       return (await this.attachEquivalent(updatedInvoice)) as InvoiceWithRelations;
     } catch (error: any) {
+      if (error && typeof error.status === 'number' && error.status < 500) { error.statusCode = error.status; throw error; }
       throw new Error(`Failed to create invoice: ${error.message}`);
     }
+  }
+
+  /**
+   * Per-line VAT. Each line may carry a `vatRateId` (a code from vat_rates, for example a 15% code or an exempt 0%
+   * code); a line without one uses the active rate. Returns the lines with their rate and VAT stored, and the
+   * invoice VAT as the sum of the per-line VAT (each line rounded to cents). Not taxable: all lines carry 0.
+   */
+  private static async applyLineVat(items: any[], isTaxable: boolean, currencyId?: string | null, docRate?: number): Promise<{ items: any[]; vatAmount: number }> {
+    const rates = await prisma.vatRate.findMany({ where: { isActive: true } });
+    const byId = new Map(rates.map((r) => [r.id, Number(r.rateDecimal)]));
+    // a line without its own VAT code takes the invoice currency's rate (Settings > VAT rates)
+    const defaultRate = docRate != null && Number.isFinite(docRate) ? docRate : await VATService.rateForCurrency(currencyId);
+    let vatAmount = 0;
+    const out = items.map((row: any, i: number) => {
+      const net = Math.round(Number(row.quantity) * Number(row.unitPrice) * 100) / 100;
+      let rate = 0;
+      if (isTaxable) {
+        if (row.vatRateId) {
+          if (!byId.has(row.vatRateId)) throw new Error(`Invoice line ${i + 1}: VAT code is not active`);
+          rate = byId.get(row.vatRateId) as number;
+        } else {
+          rate = defaultRate;
+        }
+      }
+      const lineVat = Number(new Decimal(String(net)).times(String(rate)).toDecimalPlaces(2, Decimal.ROUND_HALF_UP));
+      vatAmount += lineVat;
+      return { ...row, vatRate: rate, vatAmount: lineVat };
+    });
+    return { items: out, vatAmount: Math.round(vatAmount * 100) / 100 };
   }
 
   /**
@@ -488,6 +496,9 @@ export class InvoiceService {
         } else {
           where.status = status;
         }
+      } else {
+        // a voided invoice stays reachable by asking for status VOID, but is not part of the default list
+        where.status = { not: "VOID" };
       }
       if (startDate || endDate) {
         where.transactionDate = {};
@@ -523,7 +534,32 @@ export class InvoiceService {
   /**
    * Update an invoice with proper double-entry bookkeeping
    */
+  /**
+   * Sales invoice edit lock. Only a DRAFT that has not been sent for approval may be edited; anything awaiting approval,
+   * submitted, posted, part-paid, paid or void is locked. Throws an error carrying statusCode 409.
+   */
+  static async assertInvoiceEditable(id: string): Promise<void> {
+    const inv = await prisma.invoice.findUnique({
+      where: { id },
+      select: { invoiceNumber: true, status: true, approvalRequestedAt: true, journalEntry: { select: { status: true } } },
+    });
+    if (!inv) return; // the update itself reports "Invoice not found"
+    const status = String(inv.status);
+    const posted = inv.journalEntry?.status === "POSTED";
+    const awaiting = !!inv.approvalRequestedAt;
+    if (status === "DRAFT" && !posted && !awaiting) return;
+    const label = status === "DRAFT" ? (awaiting ? "awaiting approval" : "posted") : status === "PARTIALLY_PAID" ? "partially paid" : status === "SENT" ? "submitted" : status.toLowerCase();
+    const err: any = new Error(`Invoice ${inv.invoiceNumber || id} is ${label} and can no longer be edited. Void it or issue a credit note instead.`);
+    err.statusCode = 409;
+    throw err;
+  }
+
   static async updateInvoice(id: string, updateData: Partial<CreateInvoiceParams>): Promise<InvoiceWithRelations> {
+    await this.assertInvoiceEditable(id);
+    if (updateData?.customerId) {
+      const { CustomerApprovalService } = await import("./CustomerApprovalService");
+      await CustomerApprovalService.assertUsable(updateData.customerId);
+    }
     try {
       // Get the current invoice
       const currentInvoice = await this.getInvoiceById(id);
@@ -570,11 +606,19 @@ export class InvoiceService {
       }
 
       // Recalculate VAT and total if needed
+      let updatedLineItems: any[] | undefined;
       if (updateData.amount !== undefined || updateData.isTaxable !== undefined) {
-        newVatAmount = VATService.isVATEligible(newAmount, newIsTaxable)
-          ? VATService.calculateVAT(newAmount)
-          : 0;
-        newTotalAmount = newAmount + newVatAmount;
+        if (Array.isArray((updateData as any).items) && (updateData as any).items.length > 0) {
+          this.validateInvoiceLineItems((updateData as any).items, newAmount);
+          const lv = await this.applyLineVat((updateData as any).items, VATService.isVATEligible(newAmount, newIsTaxable), currentInvoice.currencyId);
+          updatedLineItems = lv.items;
+          newVatAmount = lv.vatAmount;
+        } else {
+          newVatAmount = VATService.isVATEligible(newAmount, newIsTaxable)
+            ? VATService.calculateVAT(newAmount, currentInvoice.currencyId)
+            : 0;
+        }
+        newTotalAmount = Math.round((newAmount + newVatAmount) * 100) / 100;
       }
 
       // Build Prisma-safe update payload — strip fields that aren't direct scalar columns
@@ -596,6 +640,9 @@ export class InvoiceService {
         vatAmount: new Decimal(newVatAmount),
         totalAmount: new Decimal(newTotalAmount),
         isTaxable: newIsTaxable,
+        ...(updatedLineItems ? { items: updatedLineItems } : {}),
+        // A draft has no receipts yet: what is owed follows the edited total (otherwise it keeps the old amount).
+        ...(currentInvoice.status === "DRAFT" ? { outstandingAmount: new Decimal(Math.max(0, newTotalAmount - Number((currentInvoice as any).paidAmount || 0))) } : {}),
       };
 
       if (newCustomerId && newCustomerId !== currentInvoice.customerId) {
@@ -746,7 +793,8 @@ export class InvoiceService {
 
       // Build where clause
       const whereClause: any = {
-        isActive: true
+        isActive: true,
+        status: { not: "VOID" }
       };
 
       if (startDate || endDate) {
@@ -845,7 +893,7 @@ export class InvoiceService {
       }
 
       if (invoice.status !== "DRAFT") {
-        throw new Error(`Cannot send invoice with status: ${invoice.status}. Only DRAFT invoices can be sent.`);
+        throw Object.assign(new Error(`Cannot send invoice with status: ${invoice.status}. Only DRAFT invoices can be sent.`), { statusCode: 409 });
       }
 
       // Validate linked stock lines before posting. Perpetual inventory uses the average
@@ -872,7 +920,7 @@ export class InvoiceService {
           throw Object.assign(new Error("Configure an active Cost of Sales account and base currency before sending an invoice with stock items."), { statusCode: 409 });
         }
         if (shortages.length && !settings.allowNegativeStock) {
-          const detail = shortages.map((s) => `${s.itemName} (SKU ${s.skuNumber}): ${s.quantityOnHand} on hand, ${s.quantityRequested} requested`).join("; ");
+          const detail = shortages.map((s) => `${s.itemName} (SKU ${s.skuNumber}): ${s.quantityOnHand} on hand, ${s.quantityRequested} requested, short by ${Math.round((Number(s.quantityRequested) - Number(s.quantityOnHand)) * 10000) / 10000}`).join("; ");
           throw Object.assign(new Error(`Insufficient inventory to send this invoice. ${detail}`), { statusCode: 409 });
         }
         if (shortages.length && settings.allowNegativeStock) {
@@ -885,31 +933,66 @@ export class InvoiceService {
       const rateAtSend =
         preSend != null && Number.isFinite(preSend) && preSend > 0
           ? preSend
-          : await resolveUsdZwgAvgForSnapshot(prisma);
+          : (Number(invoice.exchangeRateAtCreation) > 0
+              ? Number(invoice.exchangeRateAtCreation)
+              : await resolveUsdZwgAskForAccounting(prisma));
       const rateDecSend =
         rateAtSend != null && Number.isFinite(rateAtSend) && rateAtSend > 0
           ? new Decimal(rateAtSend)
           : null;
 
-      const updatedInvoice = await prisma.invoice.update({
+      // Claim the draft atomically: of two identical requests racing each other (a retry after a timeout, a double
+      // submit) only one moves DRAFT -> SENT and builds the journal; the other is refused like any later repeat.
+      // Prisma's updateMany on MySQL selects matching ids and then updates by id, so the status guard is not re-checked
+      // at write time (two requests both pass). A single raw UPDATE ... WHERE status = 'DRAFT' is the real atomic claim.
+      const claimedRows: number = rateDecSend != null
+        ? await prisma.$executeRaw`UPDATE invoices SET status = 'SENT', exchange_rate_at_sent = ${rateDecSend.toString()}, usd_zwg_rate_snapshot_sent = ${rateDecSend.toString()}, updatedAt = NOW(3) WHERE id = ${id} AND status = 'DRAFT'`
+        : await prisma.$executeRaw`UPDATE invoices SET status = 'SENT', updatedAt = NOW(3) WHERE id = ${id} AND status = 'DRAFT'`;
+      const claimed = { count: Number(claimedRows) };
+      if (claimed.count === 0) {
+        throw Object.assign(new Error(`${invoice.invoiceNumber || "This invoice"} has already been submitted by another request. Refresh to see its current status.`), { statusCode: 409 });
+      }
+      const updatedInvoice = await prisma.invoice.findUniqueOrThrow({
         where: { id },
-        data: {
-          status: "SENT",
-          ...(rateDecSend != null
-            ? {
-                exchangeRateAtSent: rateDecSend,
-                usdZwgRateSnapshotSent: rateDecSend
-              }
-            : {})
-        },
         include: this.invoiceApiInclude()
       });
 
-      // Post linked journal so GL Debtors Control (e.g. 1200) moves with the same amount as customer open balance
-      if (updatedInvoice.journalEntryId) {
-        const je = await prisma.journalEntry.findUnique({
-          where: { id: updatedInvoice.journalEntryId }
-        });
+      // A draft carries no journal. Build the sale journal now from the invoice as it stands, then post it so GL
+      // Debtors Control (e.g. 1200) moves with the same amount as customer open balance. A stale PENDING journal
+      // left on the draft by older code is withdrawn first and rebuilt from the current lines.
+      {
+        let linkedJe = updatedInvoice.journalEntryId
+          ? await prisma.journalEntry.findUnique({ where: { id: updatedInvoice.journalEntryId } })
+          : null;
+        if (linkedJe?.status === "PENDING") {
+          await prisma.journalEntry.update({ where: { id: linkedJe.id }, data: { status: "VOID" } });
+          await prisma.invoice.update({ where: { id }, data: { journalEntryId: null } });
+          linkedJe = null;
+        }
+        let je: any = linkedJe;
+        if (!je) {
+          const snap = (invoice as any).usdZwgRateSnapshot;
+          const built = await JournalEntryService.createInvoiceJournalEntry({
+            customerId: invoice.customerId,
+            amount: Number(invoice.amount),
+            vatAmount: Number(invoice.vatAmount),
+            totalAmount: Number(invoice.totalAmount),
+            currencyId: invoice.currencyId,
+            transactionDate: invoice.transactionDate,
+            description: invoice.description,
+            invoiceNumber: invoice.invoiceNumber || "",
+            isTaxable: invoice.isTaxable,
+            createdById: options?.performedById || invoice.createdById,
+            ...(snap != null && Number.isFinite(Number(snap)) ? { usdZwgRateSnapshot: Number(snap) } : {}),
+            // a line may name its revenue account (integrations such as management fees); otherwise the default income account
+            ...((Array.isArray(invoice.items) ? invoice.items : []).find((l: any) => typeof l?.revenueAccountId === "string" && l.revenueAccountId)?.revenueAccountId
+              ? { incomeAccountId: (invoice.items as any[]).find((l: any) => typeof l?.revenueAccountId === "string" && l.revenueAccountId).revenueAccountId }
+              : {}),
+          });
+          je = built.journalEntry;
+          await prisma.invoice.update({ where: { id }, data: { journalEntryId: je.id } });
+          updatedInvoice.journalEntryId = je.id;
+        }
         if (je?.status === "PENDING") {
           try {
             // Pass the acting user (not only createdById): postJournalEntry requires options.user for
@@ -921,9 +1004,12 @@ export class InvoiceService {
               allowCreatorPost: true,
             });
           } catch (postErr: any) {
+            // the invoice goes back to a journal-free draft: withdraw the journal built a moment ago
+            await prisma.journalEntry.update({ where: { id: je.id }, data: { status: "VOID" } }).catch(() => undefined);
             await prisma.invoice.update({
               where: { id },
               data: {
+                journalEntryId: null,
                 status: "DRAFT",
                 ...(rateDecSend != null
                   ? {
@@ -933,6 +1019,13 @@ export class InvoiceService {
                   : {})
               }
             });
+            // a refusal for lack of authority is a 403 with a plain message, not a 500 about the ledger
+            if (/do not have authority to post/i.test(String(postErr?.message || ""))) {
+              throw Object.assign(
+                new Error("Only an approver can send an invoice. Submit it for approval and a Finance Manager will send it."),
+                { statusCode: 403 }
+              );
+            }
             throw new Error(
               `Failed to post invoice to the ledger (Debtors Control must match customer balance): ${postErr?.message || postErr}`
             );
@@ -969,13 +1062,31 @@ export class InvoiceService {
         where: { id },
         include: this.invoiceApiInclude()
       });
+      // Record where the rate used at send came from, and whether it is a fallback (no rate recorded for the invoice date).
+      let rateSourceNote: string | undefined;
+      try {
+        const code = String((afterSend as any)?.currency?.code || (updatedInvoice as any)?.currency?.code || "").toUpperCase();
+        if (code === "USD" && rateDecSend != null) {
+          const { readStoredAccountingAskDetail } = await import("./UsdZwgRateResolver");
+          const detail = await readStoredAccountingAskDetail(prisma as any, invoice.transactionDate);
+          const day = (d: Date) => d.toISOString().slice(0, 10);
+          if (detail) {
+            const exact = day(detail.rateDate) === day(new Date(invoice.transactionDate));
+            rateSourceNote = `${detail.source || "stored"} ${day(detail.rateDate)}${exact ? "" : ` FALLBACK for ${day(new Date(invoice.transactionDate))}`}`;
+          } else {
+            rateSourceNote = "live resolver rate (no stored rate)";
+          }
+        }
+      } catch {
+        rateSourceNote = undefined;
+      }
       await AuditService.log({
-        userId: updatedInvoice.createdById,
+        userId: options?.performedById || updatedInvoice.createdById,
         action: "SEND",
         entityType: "Invoice",
         entityId: id,
         oldValues: before,
-        newValues: afterSend ?? updatedInvoice,
+        newValues: { ...((afterSend ?? updatedInvoice) as any), ...(rateSourceNote ? { exchangeRateSource: rateSourceNote } : {}) },
       });
 
       // Best-effort: email the customer a branded PDF copy. Failures here must NOT roll back the SEND.
@@ -1049,7 +1160,7 @@ export class InvoiceService {
 
       return (await this.attachEquivalent(afterSend ?? updatedInvoice)) as InvoiceWithRelations;
     } catch (error: any) {
-      throw Object.assign(new Error(`Failed to send invoice: ${error.message}`), {
+      throw Object.assign(new Error(error?.statusCode && error.statusCode < 500 ? error.message : `Failed to send invoice: ${error.message}`), {
         statusCode: error?.statusCode || 500,
       });
     }
@@ -1090,7 +1201,7 @@ export class InvoiceService {
         paymentCurCode = pc?.code?.toUpperCase() ?? null;
       }
 
-      const rateAtPaid = await resolveUsdZwgAvgForSnapshot(prisma);
+      const rateAtPaid = await resolveUsdZwgAskForAccounting(prisma);
       const rateDecPaid =
         rateAtPaid != null && Number.isFinite(rateAtPaid) && rateAtPaid > 0
           ? new Decimal(rateAtPaid)
@@ -1209,17 +1320,30 @@ export class InvoiceService {
           paymentAmount != null && Number.isFinite(Number(paymentAmount)) && Number(paymentAmount) > 0
             ? Number(paymentAmount)
             : Number(invoice.totalAmount) * Number(invoice.exchangeRateAtCreation);
+        // Prefer an explicitly entered actual settlement rate; otherwise use the ask rate already
+        // resolved for this payment. Do not fall back to an unclassified legacy table quote.
+        const paymentRateForRecord =
+          paymentExchangeRate != null && Number.isFinite(Number(paymentExchangeRate)) && Number(paymentExchangeRate) > 0
+            ? Number(paymentExchangeRate)
+            : rateDecPaid?.toNumber();
+        if (paymentRateForRecord == null || !Number.isFinite(paymentRateForRecord) || paymentRateForRecord <= 0) {
+          throw new Error("An actual payment rate or the official USD/ZiG ask rate is required to record this cross-currency payment.");
+        }
+
+        // A foreign-currency payment may not settle more than the invoice balance: the excess would otherwise be booked as a forex gain.
+        const outstandingUsd = Number((invoice as any).outstandingAmount ?? invoice.totalAmount);
+        const settledUsd = payZwl / paymentRateForRecord;
+        if (paymentAmount != null && Number(paymentAmount) > 0 && Number.isFinite(outstandingUsd) && settledUsd > outstandingUsd + 0.01) {
+          throw new Error(
+            `At the ${paymentRateForRecord} rate this payment settles ${settledUsd.toFixed(2)}, which exceeds the invoice balance of ${outstandingUsd.toFixed(2)}.`
+          );
+        }
 
         const mc = await MultiCurrencyService.processMultiCurrencyPayment({
           invoiceId: id,
           paymentCurrencyId,
           paymentAmount: payZwl,
-          exchangeRate:
-            paymentExchangeRate != null &&
-            Number.isFinite(Number(paymentExchangeRate)) &&
-            Number(paymentExchangeRate) > 0
-              ? Number(paymentExchangeRate)
-              : undefined,
+          exchangeRate: paymentRateForRecord,
           createdById: invoice.createdById
         });
 
@@ -1502,18 +1626,27 @@ export class InvoiceService {
         include: this.invoiceApiInclude()
       });
 
+      const voidFail = (msg: string, statusCode: number): never => { throw Object.assign(new Error(msg), { statusCode }); };
       if (!invoice) {
-        throw new Error("Invoice not found");
+        throw Object.assign(new Error("Invoice not found"), { statusCode: 404 });
       }
 
       if (invoice.status === "VOID") {
-        throw new Error("Invoice is already voided");
+        voidFail("Invoice is already voided", 409);
+      }
+      // a credit note against this invoice (draft, posted or applied) would be orphaned by the void
+      const liveCredit = await prisma.creditNote.findFirst({
+        where: { invoiceId: id, isActive: true, voidedAt: null, status: { notIn: ["VOID", "VOIDED", "CANCELLED"] } },
+        select: { creditNoteNumber: true, status: true }
+      });
+      if (liveCredit) {
+        voidFail(`Credit note ${liveCredit.creditNoteNumber} (${String(liveCredit.status).toLowerCase().replace(/_/g, " ")}) is raised against this invoice; void that credit note before voiding the invoice.`, 409);
       }
       if (invoice.status === "PAID" || invoice.status === "PARTIALLY_PAID" || Number(invoice.paidAmount || 0) > 0.005) {
-        throw new Error("Receipts are allocated to this invoice; undo those allocations (or issue a credit note) before voiding it.");
+        voidFail("Receipts are allocated to this invoice; undo those allocations before voiding it.", 409);
       }
       const saleLines = await prisma.salesInvoiceItem.count({ where: { invoiceId: id } });
-      if (saleLines > 0) {
+      if (saleLines > 0 && invoice.status !== "DRAFT") {
         const { InventoryService } = await import("./InventoryService");
         await InventoryService.reverseSalesInvoice(id, actorId || invoice.createdById);
       }
@@ -1525,6 +1658,12 @@ export class InvoiceService {
         const updatedInvoice = await prisma.invoice.update({ where: { id }, data: { status: "VOID", outstandingAmount: new Decimal(0) }, include: this.invoiceApiInclude() });
         await AuditService.log({ userId: actorId || updatedInvoice.createdById, action: "VOID", entityType: "Invoice", entityId: id, oldValues: invoice, newValues: { ...updatedInvoice, voidReason: reason || null } });
         return (await this.attachEquivalent(updatedInvoice)) as InvoiceWithRelations;
+      }
+      // a draft never posted anything: voiding it just retires the document (no journal to reverse)
+      if (invoice.status === "DRAFT") {
+        const updatedDraft = await prisma.invoice.update({ where: { id }, data: { status: "VOID", outstandingAmount: new Decimal(0) }, include: this.invoiceApiInclude() });
+        await AuditService.log({ userId: actorId || updatedDraft.createdById, action: "VOID", entityType: "Invoice", entityId: id, oldValues: invoice, newValues: { ...updatedDraft, voidReason: reason || null } });
+        return (await this.attachEquivalent(updatedDraft)) as InvoiceWithRelations;
       }
 
       // Create reversal journal entry
@@ -1564,7 +1703,7 @@ export class InvoiceService {
 
       return (await this.attachEquivalent(updatedInvoice)) as InvoiceWithRelations;
     } catch (error: any) {
-      throw new Error(`Failed to void invoice: ${error.message}`);
+      throw Object.assign(new Error(`Failed to void invoice: ${error.message}`), { statusCode: error.statusCode });
     }
   }
 }

@@ -28,6 +28,22 @@ import {
   evaluateBatchPaymentThreshold,
 } from "../services/PaymentInvestmentApprovalService";
 
+/** Per-line checks shared by create and update: a missing itemName, quantity or unitPrice is a 400 naming the line and field. */
+function purchaseInvoiceLineErrors(items: any[]): string[] {
+  const lineErrors: string[] = [];
+  items.forEach((it, i) => {
+    const n = i + 1;
+    if (!it || typeof it !== "object") { lineErrors.push(`Line ${n}: not a valid line`); return; }
+    if (typeof it.itemName !== "string" || !it.itemName.trim()) lineErrors.push(`Line ${n}: itemName is required`);
+    const qty = Number(it.quantity);
+    if (it.quantity === undefined || it.quantity === null || it.quantity === "" || !Number.isFinite(qty) || qty <= 0) lineErrors.push(`Line ${n}: quantity must be a number above zero`);
+    const price = Number(it.unitPrice);
+    if (it.unitPrice === undefined || it.unitPrice === null || it.unitPrice === "" || !Number.isFinite(price) || price < 0) lineErrors.push(`Line ${n}: unitPrice must be a number of zero or more`);
+    if (it.vatRate !== undefined && it.vatRate !== null && it.vatRate !== "" && !(Number(it.vatRate) >= 0 && Number(it.vatRate) <= 1)) lineErrors.push(`Line ${n}: vatRate must be a decimal between 0 and 1`);
+  });
+  return lineErrors;
+}
+
 export class PurchaseInvoiceController {
   static async createRecurringSchedule(req: AuthRequest, res: Response): Promise<void> {
     try {
@@ -98,17 +114,14 @@ export class PurchaseInvoiceController {
         return;
       }
 
+      const badDates = [["invoiceDate", invoiceDate], ["dueDate", dueDate]].filter(([, v]) => v && Number.isNaN(parseDate(v).getTime())).map(([k]) => k);
+      if (badDates.length) {
+        ResponseHelper.badRequest(res, `Invalid date: ${badDates.join(", ")} (use YYYY-MM-DD)`, JSON.stringify({ invalidFields: badDates }));
+        return;
+      }
+
       // Line-level validation: a bad line is the caller's mistake (400 with the line and field), not a server fault.
-      const lineErrors: string[] = [];
-      (items as any[]).forEach((it, i) => {
-        const n = i + 1;
-        if (!it || typeof it !== "object") { lineErrors.push(`Line ${n}: not a valid line`); return; }
-        if (typeof it.itemName !== "string" || !it.itemName.trim()) lineErrors.push(`Line ${n}: itemName is required`);
-        const qty = Number(it.quantity);
-        if (it.quantity === undefined || it.quantity === null || it.quantity === "" || !Number.isFinite(qty) || qty <= 0) lineErrors.push(`Line ${n}: quantity must be a number above zero`);
-        const price = Number(it.unitPrice);
-        if (it.unitPrice === undefined || it.unitPrice === null || it.unitPrice === "" || !Number.isFinite(price) || price < 0) lineErrors.push(`Line ${n}: unitPrice must be a number of zero or more`);
-      });
+      const lineErrors = purchaseInvoiceLineErrors(items);
       if (lineErrors.length) {
         ResponseHelper.badRequest(res, lineErrors.join("; "), JSON.stringify({ lineErrors }));
         return;
@@ -144,6 +157,7 @@ export class PurchaseInvoiceController {
             ? String(sourceGoodsReceivedNoteId)
             : undefined,
         attachmentIds: Array.isArray(attachmentIds) ? attachmentIds : undefined,
+        vatRate: req.body?.vatRate != null && req.body.vatRate !== "" && Number(req.body.vatRate) >= 0 && Number(req.body.vatRate) <= 1 ? Number(req.body.vatRate) : undefined,
       };
 
       const invoice = await PurchaseInvoiceService.createPurchaseInvoice(invoiceParams);
@@ -388,7 +402,18 @@ export class PurchaseInvoiceController {
       if (dueDate !== undefined) updateParams.dueDate = dueDate ? parseDate(dueDate) : undefined;
       // currencyId cannot be changed after invoice creation - explicitly excluded
       if (description !== undefined) updateParams.description = description;
-      if (items) updateParams.items = items;
+      if (items !== undefined) {
+        if (!Array.isArray(items) || items.length === 0) {
+          ResponseHelper.badRequest(res, "Missing required fields: items", JSON.stringify({ missingFields: ["items"] }));
+          return;
+        }
+        const lineErrors = purchaseInvoiceLineErrors(items);
+        if (lineErrors.length) {
+          ResponseHelper.badRequest(res, lineErrors.join("; "), JSON.stringify({ lineErrors }));
+          return;
+        }
+        updateParams.items = items;
+      }
       if (isTaxable !== undefined) updateParams.isTaxable = Boolean(isTaxable);
       if (notes !== undefined) updateParams.notes = notes;
       if (vendorInvoiceReference !== undefined) {

@@ -1,5 +1,6 @@
 import { Decimal } from "@prisma/client/runtime/library";
 import { prisma } from "../utils/database";
+import { FxService } from "./fx/FxService";
 import { VendorGateService } from "./VendorGateService";
 
 /**
@@ -107,22 +108,30 @@ export class ProcurementRequisitionRulesService {
   }
 
   /** How much of a plan line is drawn, by whom, and what is left. `excludeRequisitionId` leaves out the requisition being checked. */
-  static async planLineConsumption(planItemId: string, excludeRequisitionId?: string) {
-    const item = await prisma.procurementPlanItem.findUnique({ where: { id: planItemId }, include: { plan: true } });
+  static async planLineConsumption(planItemId: string, excludeRequisitionId?: string, cache?: Map<string, Promise<any>>) {
+    // A bulk caller (requisition context) passes `cache` so each plan line is read once per call, not once per requisition.
+    const load = async () => {
+      const item = await prisma.procurementPlanItem.findUnique({ where: { id: planItemId }, include: { plan: true } });
+      if (!item) return { item: null, rows: [] as any[] };
+      const rows = await prisma.purchaseRequisition.findMany({
+        where: { planItemId, status: { notIn: RELEASED_STATUSES } },
+        select: { id: true, requisitionNumber: true, title: true, status: true, totalAmount: true },
+        orderBy: { createdAt: "asc" },
+      });
+      return { item, rows };
+    };
+    const key = `plan|${planItemId}`;
+    const { item, rows } = cache ? await (cache.get(key) ?? (cache.set(key, load()), cache.get(key))) : await load();
     if (!item) return null;
-    const drawn = await prisma.purchaseRequisition.findMany({
-      where: { planItemId, status: { notIn: RELEASED_STATUSES }, ...(excludeRequisitionId ? { id: { not: excludeRequisitionId } } : {}) },
-      select: { id: true, requisitionNumber: true, title: true, status: true, totalAmount: true },
-      orderBy: { createdAt: "asc" },
-    });
-    const consumed = drawn.reduce((s, r) => s.plus(new Decimal(r.totalAmount.toString())), new Decimal(0));
+    const drawn = excludeRequisitionId ? rows.filter((r: any) => r.id !== excludeRequisitionId) : rows;
+    const consumed = drawn.reduce((s: Decimal, r: any) => s.plus(new Decimal(r.totalAmount.toString())), new Decimal(0));
     const planned = new Decimal(item.estimatedValue.toString());
     return {
       item,
       planned: planned.toNumber(),
       consumed: consumed.toNumber(),
       remaining: planned.minus(consumed).toNumber(),
-      requisitions: drawn.map((r) => ({ id: r.id, requisitionNumber: r.requisitionNumber, title: r.title, status: r.status, amount: Number(r.totalAmount) })),
+      requisitions: drawn.map((r: any) => ({ id: r.id, requisitionNumber: r.requisitionNumber, title: r.title, status: r.status, amount: Number(r.totalAmount) })),
     };
   }
 
@@ -171,22 +180,34 @@ export class ProcurementRequisitionRulesService {
     return rows.find((r) => r.costCentre === clean(costCentre) && r.costCentre !== "") ?? rows.find((r) => r.costCentre === "") ?? null;
   }
 
-  static async budgetPosition(budgetCode: string, costCentre: string | null | undefined, year: string, excludeRequisitionId?: string) {
-    const line = await this.budgetLineFor(budgetCode, costCentre, year);
+  static async budgetPosition(budgetCode: string, costCentre: string | null | undefined, year: string, excludeRequisitionId?: string, cache?: Map<string, Promise<any>>) {
+    // A bulk caller (requisition context) passes `cache` so each budget line and its draws are read once per call.
+    const load = async () => {
+      const line = await this.budgetLineFor(budgetCode, costCentre, year);
+      if (!line) return { line: null, rows: [] as any[] };
+      const rows = await prisma.purchaseRequisition.findMany({
+        where: {
+          budgetCode,
+          status: { notIn: RELEASED_STATUSES },
+          ...(line.costCentre ? { costCentre: line.costCentre } : {}),
+          createdAt: { gte: new Date(`${year}-01-01T00:00:00.000Z`), lt: new Date(`${Number(year) + 1}-01-01T00:00:00.000Z`) },
+        },
+        select: { id: true, totalAmount: true, status: true, currency: { select: { code: true } }, purchaseOrders: { select: { status: true } } },
+      });
+      return { line, rows };
+    };
+    const key = `budget|${budgetCode}|${clean(costCentre)}|${year}`;
+    const { line, rows } = cache ? await (cache.get(key) ?? (cache.set(key, load()), cache.get(key))) : await load();
     if (!line) return null;
-    const drawn = await prisma.purchaseRequisition.findMany({
-      where: {
-        budgetCode,
-        status: { notIn: RELEASED_STATUSES },
-        ...(line.costCentre ? { costCentre: line.costCentre } : {}),
-        createdAt: { gte: new Date(`${year}-01-01T00:00:00.000Z`), lt: new Date(`${Number(year) + 1}-01-01T00:00:00.000Z`) },
-        ...(excludeRequisitionId ? { id: { not: excludeRequisitionId } } : {}),
-      },
-      select: { totalAmount: true },
-    });
-    const committed = drawn.reduce((s, r) => s + Number(r.totalAmount), 0);
+    const drawn = excludeRequisitionId ? rows.filter((r: any) => r.id !== excludeRequisitionId) : rows;
+    // The commitment moves to the purchase order when the requisition is ordered (it is not counted twice); an order that is
+    // cancelled in full releases it again.
+    const live = drawn.filter((r: any) => !(r.purchaseOrders?.length && r.purchaseOrders.every((o: any) => o.status === "CANCELLED")));
     const amount = Number(line.amount);
-    return { line, amount, committed, available: amount - committed };
+    const targetCurrency = String(line.currencyCode || (await FxService.settings()).reportingCurrency).toUpperCase();
+    const converted = await FxService.consolidate(live.map((r: any) => ({ amount: r.totalAmount, currency: r.currency?.code ?? null })), { to: targetCurrency });
+    const committed = converted.hasUnconverted ? null : converted.converted.total;
+    return { line, amount, targetCurrency, committed, available: committed === null ? null : amount - committed, unconverted: converted.unconverted };
   }
 
   static async assertBudget(pr: {
@@ -218,6 +239,14 @@ export class ProcurementRequisitionRulesService {
     }
     if (pos.line.currencyCode && pr.currencyCode && pos.line.currencyCode.toUpperCase() !== pr.currencyCode.toUpperCase()) {
       fail(`The budget ${code} is held in ${pos.line.currencyCode}; the requisition is in ${pr.currencyCode}.`);
+    }
+    if (pos.committed === null) {
+      fail(`The current budget commitment cannot be compared in ${pos.targetCurrency}; no current exchange rate is available for ${Object.keys(pos.unconverted).join(", ")}.`);
+      return { warnings };
+    }
+    if (pos.available === null) {
+      fail(`The current budget commitment cannot be compared in ${pos.targetCurrency}.`);
+      return { warnings };
     }
     const total = Number(pr.totalAmount);
     if (!(total > 0)) fail("Enter an estimated unit price on each line so the budget can be checked.");

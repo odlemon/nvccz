@@ -7,6 +7,8 @@ import { authenticate } from "../middleware/authenticate";
 import { requireAnyPermission, requireInternalStaffUser } from "../middleware/permissionAuth";
 import { PROCUREMENT_PERMISSIONS as PROC_PERMS } from "../config/procurementPermissions";
 const router = express.Router();
+// Finance approvers who can move a vendor through its status workflow (POST /:id/status) must be able to read its KYC documents.
+const KYC_READ_ACCOUNTING_GRANTS = ["manage_accounting", "manage_ledger"];
 
 const uploadKyc = multer({
   storage: multer.memoryStorage(),
@@ -41,6 +43,7 @@ router.use(requireInternalStaffUser());
  *         description: OK
  */
 router.get("/for-rfq", VendorController.listVendorsForRfq);
+router.get("/for-rfq/summary", VendorController.rfqEligibilitySummary);
 
 // UI option lists (statuses, document types, risk) and the vendor lifecycle. Declared before "/:id" routes.
 router.get("/status-options", requireAnyPermission([PROC_PERMS.vendorsView]), VendorController.getStatusOptions);
@@ -51,7 +54,7 @@ router.get("/compliance-assessment", requireAnyPermission([PROC_PERMS.vendorsVie
 router.put("/kyc-documents/:documentId", requireAnyPermission([PROC_PERMS.vendorsManage]), VendorController.updateVendorKyc);
 // Every status change (submit, approve, suspend, block, reinstate, deactivate) goes through here: permission by move,
 // reason where required, segregation of duties on approval, audited.
-router.post("/:id/status", requireAnyPermission([PROC_PERMS.vendorsManage, PROC_PERMS.vendorsApprove]), VendorController.changeVendorStatus);
+router.post("/:id/status", requireAnyPermission([PROC_PERMS.vendorsManage, PROC_PERMS.vendorsApprove, "manage_accounting", "manage_ledger"]), VendorController.changeVendorStatus);
 
 /**
  * @swagger
@@ -66,6 +69,7 @@ router.post("/:id/status", requireAnyPermission([PROC_PERMS.vendorsManage, PROC_
  *         description: OK
  */
 router.get("/pending-review", requireAnyPermission([PROC_PERMS.vendorsView]), VendorController.listPendingReviewVendors);
+router.get("/pending-approval", requireAnyPermission([PROC_PERMS.vendorsView]), VendorController.listPendingApprovalVendors);
 
 /**
  * @swagger
@@ -85,7 +89,7 @@ router.get("/pending-review", requireAnyPermission([PROC_PERMS.vendorsView]), Ve
  *       200:
  *         description: File stream
  */
-router.get("/kyc-documents/:documentId/download", requireAnyPermission([PROC_PERMS.vendorsView]), VendorController.downloadVendorKyc);
+router.get("/kyc-documents/:documentId/download", requireAnyPermission([PROC_PERMS.vendorsView, ...KYC_READ_ACCOUNTING_GRANTS]), VendorController.downloadVendorKyc);
 
 /**
  * @swagger
@@ -317,7 +321,7 @@ router.put("/:id/banks/:bankId", requireAnyPermission([PROC_PERMS.vendorBanksMan
  *         description: OK
  */
 router.post("/:id/kyc-documents", requireAnyPermission([PROC_PERMS.vendorsManage]), uploadKyc.single("file"), VendorController.uploadVendorKyc);
-router.get("/:id/kyc-documents", requireAnyPermission([PROC_PERMS.vendorsView]), VendorController.listVendorKyc);
+router.get("/:id/kyc-documents", requireAnyPermission([PROC_PERMS.vendorsView, ...KYC_READ_ACCOUNTING_GRANTS]), VendorController.listVendorKyc);
 
 /**
  * @swagger
@@ -388,7 +392,9 @@ router.get("/:id/kyc-documents", requireAnyPermission([PROC_PERMS.vendorsView]),
  */
 // Vendor master data is maintained by roles that hold procurement.vendors.manage; `authenticate` alone let any internal
 // staff account create a vendor. (Self-registration from the vendor portal has its own route.)
-router.post("/", requireAnyPermission([PROC_PERMS.vendorsManage]), VendorController.createVendor);
+// Accounting preparers (manage_accounting, e.g. the Accounts Payable Clerk) may register a supplier: it is created as a Draft and
+// still needs a different user to approve it before bills can use it.
+router.post("/", requireAnyPermission([PROC_PERMS.vendorsCreate, PROC_PERMS.vendorsManage, "manage_accounting"]), VendorController.createVendor);
 
 /**
  * @swagger
@@ -428,7 +434,8 @@ router.post("/", requireAnyPermission([PROC_PERMS.vendorsManage]), VendorControl
  *       401:
  *         description: Unauthorized
  */
-router.get("/", VendorController.getVendors);
+// Vendor master list (UAT 2026-11-26): was open to any staff user. Accounting or procurement vendor readers only.
+router.get("/", requireAnyPermission([PROC_PERMS.vendorsView, "view_accounting", "manage_accounting", "manage_ledger"]), VendorController.getVendors);
 
 /**
  * @swagger
@@ -464,6 +471,7 @@ router.get("/", VendorController.getVendors);
  *       401:
  *         description: Unauthorized
  */
+router.get("/control-account", VendorController.getControlAccount);
 router.get("/:id", VendorController.getVendorById);
 
 /**

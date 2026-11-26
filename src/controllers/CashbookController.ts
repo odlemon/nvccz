@@ -1,10 +1,13 @@
 // @ts-nocheck
+import { computePercentDiscount, parseDiscountPercent } from "../utils/percentDiscount";
+import { ProjectService } from "../services/ProjectService";
 // Comprehensive Cashbook Controller
 // API endpoints for complete cashbook functionality
 
 import { Request, Response } from "express";
 import { ResponseHelper } from "../utils/responseHelper";
 import CashbookService from "../services/CashbookService";
+import { cashbookOverdraftWarning, withWarnings } from "../utils/cashbookOverdraftWarning";
 import { prisma } from "../utils/database";
 import AuditService from "../services/AuditService";
 import { createJournalEntryWithAuditSequence } from "../services/AuditTrailSequenceService";
@@ -41,6 +44,7 @@ export default class CashbookController {
       ? 'A receipt must be from a customer or a GL account.'
       : 'A payment must be to a vendor or a GL account.';
     if (!['number', 'string'].includes(typeof body.amount) || !Number.isFinite(Number(body.amount)) || Number(body.amount) <= 0) return 'Amount must be a positive number.';
+    if (Math.abs(Number(body.amount) * 100 - Math.round(Number(body.amount) * 100)) > 1e-6) return 'Amount must have no more than two decimal places.';
     if (typeof body.description !== 'string' || !body.description.trim()) return 'Description is required.';
     if (typeof body.transactionDate !== 'string' || !body.transactionDate.trim() || Number.isNaN(new Date(body.transactionDate).getTime())) return 'A valid transaction date is required.';
     const key = body.counterpartyType === 'GL' ? 'glAccountId' : receipt ? 'customerId' : 'vendorId';
@@ -122,8 +126,16 @@ export default class CashbookController {
         discount
       } = req.body;
 
+      // Discount is a percentage (0-100, 2 decimals); the amount is always computed here from `amount`, never taken from the client.
+      let discountPct: ReturnType<typeof parseDiscountPercent> = null;
+      try { discountPct = parseDiscountPercent(req.body?.discountPercent); } catch (e: any) { return ResponseHelper.badRequest(res, e.message); }
+      const discountCalc = discountPct !== null && Number(amount) > 0 ? computePercentDiscount({ settleAmount: Number(amount), percent: discountPct }) : null;
+
       const inputError = CashbookController.entryInputError(req.body, true);
       if (inputError) return ResponseHelper.badRequest(res, inputError);
+      const projectCheck = await ProjectService.resolveCode(req.body?.projectCode);
+      if (projectCheck.error) return ResponseHelper.badRequest(res, projectCheck.error);
+      const resolvedProjectCode = projectCheck.code || undefined;
       const resolvedBankId = await CashbookController.resolveCashbookBankId(bankId);
       if (resolvedBankId) {
         const selectionError = await CashbookController.entrySelectionError(req.body, resolvedBankId);
@@ -154,7 +166,11 @@ export default class CashbookController {
         return ResponseHelper.badRequest(res, 'A cashbook entry cannot be dated after today.');
       }
 
+      const { canPostLedger: canPost, CashbookApprovalService, findDuplicateReference } = await import('../services/CashbookApprovalService');
+      const duplicate = await findDuplicateReference(reference, resolvedBankId);
+      if (duplicate) return ResponseHelper.badRequest(res, `Reference "${String(reference).trim()}" is already used by another entry on this bank account (dated ${new Date(duplicate.transactionDate).toISOString().slice(0, 10)}). Use a different reference.`);
       const result = await CashbookService.createCashReceipt({
+        requestApproval: !canPost((req as any).user),
         bankId: resolvedBankId,
         transactionDate: parseDate(transactionDate),
         description,
@@ -167,11 +183,15 @@ export default class CashbookController {
         // VAT is charged on the invoice, not on the money that settles it: a customer or supplier receipt/payment carries none,
         // and an entry against an account carries VAT only when a VAT code is given
         vatCode: counterpartyType === 'CUSTOMER' || counterpartyType === 'SUPPLIER' ? 'EXEMPT' : (vatCode || 'EXEMPT'),
-        projectCode,
-        discount: discount ? parseFloat(discount) : undefined,
+        projectCode: resolvedProjectCode,
+        discount: discountCalc ? discountCalc.discountAmount : (discount ? parseFloat(discount) : undefined),
         createdById: userId
       });
 
+      if (result.success && (result as any).pendingApproval) {
+        await CashbookApprovalService.announce('entry', result.transaction.id, String(reference || description), (req as any).user).catch(() => undefined);
+        return ResponseHelper.success(res, result.message, result);
+      }
       if (result.success) {
       return ResponseHelper.success(res, 'Cash receipt created successfully', result);
       } else {
@@ -185,12 +205,59 @@ export default class CashbookController {
   }
 
   /**
+   * Create a customer cashbook receipt and allocate the full receipt to one invoice.
+   * The service performs both operations atomically so invoice collection cannot
+   * leave behind a posted but unallocated receipt.
+   * POST /api/cashbook/receipts/allocate
+   */
+  static async createAndAllocateCustomerReceipt(req: Request, res: Response) {
+    try {
+      const userId = (req as AuthRequest).user?.id;
+      if (!userId) return ResponseHelper.unauthorized(res, 'User not authenticated.');
+
+      const { bankId, transactionDate, description, amount, reference, counterpartyType, customerId, invoiceId } = req.body || {};
+      const inputError = CashbookController.entryInputError({ ...req.body, counterpartyType: 'CUSTOMER' }, true);
+      if (inputError) return ResponseHelper.badRequest(res, inputError);
+      if (!invoiceId || typeof invoiceId !== 'string') return ResponseHelper.badRequest(res, 'Select the invoice this receipt will settle.');
+      if (typeof reference !== 'string' || !reference.trim()) return ResponseHelper.badRequest(res, 'Receipt reference is required.');
+
+      const resolvedBankId = await CashbookController.resolveCashbookBankId(bankId);
+      if (!resolvedBankId) return ResponseHelper.badRequest(res, 'Select an active bank account.');
+      const selectionError = await CashbookController.entrySelectionError({ ...req.body, counterpartyType: 'CUSTOMER' }, resolvedBankId);
+      if (selectionError) return ResponseHelper.badRequest(res, selectionError);
+      if (await isAfterToday(parseDate(transactionDate))) return ResponseHelper.badRequest(res, 'A cashbook entry cannot be dated after today.');
+
+      const result = await CashbookService.createCustomerReceiptAndAllocate({
+        bankId: resolvedBankId,
+        customerId,
+        invoiceId,
+        transactionDate: parseDate(transactionDate),
+        amount: Number(amount),
+        description: String(description).trim(),
+        reference: reference.trim(),
+        createdById: userId,
+      });
+
+      return ResponseHelper.success(res, 'Customer receipt recorded and allocated to the invoice.', result, 201);
+    } catch (error: any) {
+      console.error('Error in CashbookController.createAndAllocateCustomerReceipt:', error);
+      const message = error?.message || 'Failed to record and allocate customer receipt.';
+      const isValidationError = error?.code === 'CASHBOOK_RECEIPT_VALIDATION';
+      return isValidationError
+        ? ResponseHelper.badRequest(res, message)
+        : ResponseHelper.error(res, 'Failed to record and allocate customer receipt.', message);
+    }
+  }
+
+  /**
    * Create Cash Payment
    * POST /api/cashbook/payments
    */
   static async createPayment(req: Request, res: Response) {
     try {
       const userId = (req as AuthRequest).user?.id;
+      // "Vendor" is how the business names this party; the cashbook ledger stores the same party as SUPPLIER.
+      if (req.body?.counterpartyType === 'VENDOR') req.body.counterpartyType = 'SUPPLIER';
       
       if (!userId) {
         return ResponseHelper.unauthorized(res, 'User not authenticated.');
@@ -211,8 +278,16 @@ export default class CashbookController {
         discount
       } = req.body;
 
+      // Discount is a percentage (0-100, 2 decimals); the amount is always computed here from `amount`, never taken from the client.
+      let discountPct: ReturnType<typeof parseDiscountPercent> = null;
+      try { discountPct = parseDiscountPercent(req.body?.discountPercent); } catch (e: any) { return ResponseHelper.badRequest(res, e.message); }
+      const discountCalc = discountPct !== null && Number(amount) > 0 ? computePercentDiscount({ settleAmount: Number(amount), percent: discountPct }) : null;
+
       const inputError = CashbookController.entryInputError(req.body, false);
       if (inputError) return ResponseHelper.badRequest(res, inputError);
+      const projectCheck = await ProjectService.resolveCode(req.body?.projectCode);
+      if (projectCheck.error) return ResponseHelper.badRequest(res, projectCheck.error);
+      const resolvedProjectCode = projectCheck.code || undefined;
       const resolvedBankId = await CashbookController.resolveCashbookBankId(bankId);
       if (resolvedBankId) {
         const selectionError = await CashbookController.entrySelectionError(req.body, resolvedBankId);
@@ -243,7 +318,13 @@ export default class CashbookController {
         return ResponseHelper.badRequest(res, 'A cashbook entry cannot be dated after today.');
       }
 
+      const { canPostLedger: canPost, CashbookApprovalService, findDuplicateReference } = await import('../services/CashbookApprovalService');
+      const duplicate = await findDuplicateReference(reference, resolvedBankId);
+      if (duplicate) return ResponseHelper.badRequest(res, `Reference "${String(reference).trim()}" is already used by another entry on this bank account (dated ${new Date(duplicate.transactionDate).toISOString().slice(0, 10)}). Use a different reference.`);
+      // allowed, but warned: computed before the payment so the balance it starts from excludes it
+      const overdraft = await cashbookOverdraftWarning(resolvedBankId, Number(amount)).catch(() => null);
       const result = await CashbookService.createCashPayment({
+        requestApproval: !canPost((req as any).user),
         bankId: resolvedBankId,
         transactionDate: parseDate(transactionDate),
         description,
@@ -256,13 +337,17 @@ export default class CashbookController {
         // VAT is charged on the invoice, not on the money that settles it: a customer or supplier receipt/payment carries none,
         // and an entry against an account carries VAT only when a VAT code is given
         vatCode: counterpartyType === 'CUSTOMER' || counterpartyType === 'SUPPLIER' ? 'EXEMPT' : (vatCode || 'EXEMPT'),
-        projectCode,
-        discount: discount ? parseFloat(discount) : undefined,
+        projectCode: resolvedProjectCode,
+        discount: discountCalc ? discountCalc.discountAmount : (discount ? parseFloat(discount) : undefined),
         createdById: userId
       });
 
+      if (result.success && (result as any).pendingApproval) {
+        await CashbookApprovalService.announce('entry', result.transaction.id, String(reference || description), (req as any).user).catch(() => undefined);
+        return ResponseHelper.success(res, result.message, withWarnings(result, overdraft));
+      }
       if (result.success) {
-      return ResponseHelper.success(res, 'Cash payment created successfully', result);
+      return ResponseHelper.success(res, overdraft ? `Cash payment created successfully. ${overdraft.message}.` : 'Cash payment created successfully', withWarnings(result, overdraft));
       } else {
         return ResponseHelper.badRequest(res, result.message);
       }
@@ -270,6 +355,39 @@ export default class CashbookController {
     } catch (error: any) {
       console.error('Error in CashbookController.createPayment:', error);
       return ResponseHelper.error(res, 'Failed to create cash payment', error.message);
+    }
+  }
+
+  /**
+   * Split payment / receipt: ONE bank movement for the header total allocated across several lines.
+   * POST /api/cashbook/splits  { bankId, type: RECEIPT|PAYMENT, transactionDate, reference, description, headerTotal, lines: [...] }
+   */
+  static async createSplit(req: Request, res: Response) {
+    try {
+      const userId = (req as AuthRequest).user?.id;
+      if (!userId) return ResponseHelper.unauthorized(res, 'User not authenticated.');
+      const { bankId, type, transactionDate, reference, description, headerTotal, lines } = req.body || {};
+      const kind = String(type || '').toUpperCase();
+      if (!['RECEIPT', 'PAYMENT'].includes(kind)) return ResponseHelper.badRequest(res, 'Choose whether the split is a receipt or a payment.');
+      if (typeof transactionDate !== 'string' || !transactionDate.trim() || Number.isNaN(new Date(transactionDate).getTime())) return ResponseHelper.badRequest(res, 'A valid transaction date is required.');
+      if (await isAfterToday(parseDate(transactionDate))) return ResponseHelper.badRequest(res, 'A cashbook entry cannot be dated after today.');
+      const resolvedBankId = await CashbookController.resolveCashbookBankId(bankId);
+      if (!resolvedBankId) return ResponseHelper.badRequest(res, 'Select the bank account.');
+      if (!String(reference || '').trim()) return ResponseHelper.badRequest(res, 'Reference is required.');
+      const { canPostLedger: canPost, CashbookApprovalService, findDuplicateReference } = await import('../services/CashbookApprovalService');
+      const duplicate = await findDuplicateReference(reference, resolvedBankId);
+      if (duplicate) return ResponseHelper.badRequest(res, `Reference "${String(reference).trim()}" is already used by another entry on this bank account (dated ${new Date(duplicate.transactionDate).toISOString().slice(0, 10)}). Use a different reference.`);
+      const { CashbookSplitService } = await import('../services/CashbookSplitService');
+      const result: any = await CashbookSplitService.create({
+        userId, requestApproval: !canPost((req as any).user), bankId: resolvedBankId, type: kind as any,
+        transactionDate: parseDate(transactionDate), reference: String(reference).trim(), description: String(description || ''), headerTotal, lines,
+      });
+      if (result.pendingApproval) await CashbookApprovalService.announce('entry', result.transaction.id, String(reference || description), (req as any).user).catch(() => undefined);
+      return ResponseHelper.success(res, result.message, result);
+    } catch (error: any) {
+      if (error?.statusCode && error.statusCode < 500) return ResponseHelper.badRequest(res, error.message);
+      console.error('Error in CashbookController.createSplit:', error);
+      return ResponseHelper.error(res, 'Failed to save split entry', error.message);
     }
   }
 
@@ -307,7 +425,7 @@ export default class CashbookController {
   static async createBatch(req: Request, res: Response) {
     try {
       const userId = (req as AuthRequest).user?.id;
-      const { batchName } = req.body;
+      const { batchName, batchType = 'NORMAL' } = req.body;
       
       if (!userId) {
         return ResponseHelper.unauthorized(res, 'User not authenticated.');
@@ -316,8 +434,11 @@ export default class CashbookController {
       if (!batchName) {
         return ResponseHelper.badRequest(res, 'Batch name is required');
       }
+      if (batchType !== 'NORMAL') {
+        return ResponseHelper.badRequest(res, 'Only NORMAL batches can be created directly; RECURRING batches come from a schedule.');
+      }
       
-      const batchId = await CashbookService.createBatch(batchName, userId);
+      const batchId = await CashbookService.createBatch(batchName, userId, batchType);
       
       return ResponseHelper.success(res, 'Batch created successfully', { batchId });
       
@@ -358,11 +479,17 @@ export default class CashbookController {
         return ResponseHelper.unauthorized(res, 'User not authenticated.');
       }
       
+      const { canPostLedger, CashbookApprovalService } = await import('../services/CashbookApprovalService');
+      if (!canPostLedger((req as any).user)) {
+        const batch = await CashbookApprovalService.requestBatchPost(id, (req as any).user);
+        return ResponseHelper.success(res, 'Batch sent for approval. Nothing is posted until an approver approves it.', { batchId: id, status: batch.status, pendingApproval: true });
+      }
       const result = await CashbookService.postBatch(id, userId);
       
       if (result.success) {
         return ResponseHelper.success(res, 'Batch posted successfully', result);
       } else {
+        if (result.code === 'BANK_PERIOD_RECONCILED') return res.status(409).json({ success: false, message: result.message, code: result.code });
         return ResponseHelper.badRequest(res, result.message);
       }
       
@@ -405,6 +532,7 @@ export default class CashbookController {
         startDate,
         endDate,
         search,
+        projectCode,
         limit,
         offset,
         page,
@@ -415,10 +543,23 @@ export default class CashbookController {
       if (bankId) filters.bankId = bankId as string;
       if (currencyId) filters.currencyId = currencyId as string;
       if (transactionType || type) filters.transactionType = (transactionType || type) as string;
-      if (status) filters.status = status as string;
-      if (dateFrom || startDate) filters.dateFrom = parseDate((dateFrom || startDate) as string);
-      if (dateTo || endDate) filters.dateTo = parseDate((dateTo || endDate) as string);
+      if (status) filters.status = String(status).toUpperCase();
+      // whole calendar days, inclusive at both ends (an entry stored at noon on the end date is still in range)
+      const { toRangeBound } = await import('../utils/dateHelper');
+      if (dateFrom || startDate) {
+        const b = toRangeBound((dateFrom || startDate) as string, 'start');
+        if (!b) return ResponseHelper.badRequest(res, 'The "from" date is not a valid date. Use YYYY-MM-DD.');
+        filters.dateFrom = b;
+      }
+      if (dateTo || endDate) {
+        const b = toRangeBound((dateTo || endDate) as string, 'end');
+        if (!b) return ResponseHelper.badRequest(res, 'The "to" date is not a valid date. Use YYYY-MM-DD.');
+        filters.dateTo = b;
+      }
+      if (filters.dateFrom && filters.dateTo && filters.dateFrom > filters.dateTo) return ResponseHelper.badRequest(res, 'The "from" date is after the "to" date.');
+      if (status && !['PENDING', 'POSTED', 'VOIDED'].includes(String(status).toUpperCase())) return ResponseHelper.badRequest(res, 'Status must be PENDING, POSTED or VOIDED.');
       if (search) filters.search = String(search).slice(0, 160);
+      if (projectCode) filters.projectCode = String(projectCode).slice(0, 32);
       const pageNumber = Math.max(1, Number.parseInt(String(page || '1'), 10) || 1);
       const pageLimit = Math.min(100, Math.max(1, Number.parseInt(String(limit || '9'), 10) || 9));
       filters.limit = pageLimit;
@@ -428,6 +569,7 @@ export default class CashbookController {
 
       return ResponseHelper.success(res, 'Cashbook entries retrieved successfully', {
         entries: result.entries,
+        summary: result.summary || null,
         pagination: { page: pageNumber, limit: pageLimit, total: result.total, pages: Math.max(1, Math.ceil(result.total / pageLimit)) },
       });
 
@@ -567,184 +709,20 @@ export default class CashbookController {
   static async voidTransaction(req: Request, res: Response) {
     try {
       const userId = (req as AuthRequest).user?.id;
-      const { id } = req.params;
-      const { reason } = req.body;
-
-      if (!userId) {
-        return ResponseHelper.unauthorized(res, 'User not authenticated.');
-      }
-
-      if (!reason) {
-        return ResponseHelper.badRequest(res, 'Void reason is required');
-      }
-      
-      // Get transaction with journal entry and lines
-      const transaction = await prisma.cashbookEntry.findUnique({
-        where: { id },
-        include: { 
-          journalEntry: {
-            include: {
-              journalEntryLines: {
-                include: {
-                  chartOfAccount: true
-                }
-              },
-              currency: true
-            }
-          }
-        }
-      });
-      
-      if (!transaction) {
-        return ResponseHelper.notFound(res, 'Transaction not found');
-      }
-      
-      if (transaction.status === 'VOIDED') {
-        return ResponseHelper.badRequest(res, 'Transaction already voided');
-      }
-      
-      // UAT Requirement: Prevent voiding reconciled transactions
-      if (transaction.isReconciled) {
-        return ResponseHelper.badRequest(res, 'Transaction must be unreconciled before voiding.');
-      }
-      
-      // Store original status before updating
-      const originalStatus = transaction.status;
-      
-      // UAT Requirement: Create reversing journal entry with opposite CR/DR balance
-      let reversalJournalEntry = null;
-      // Create reversal if transaction was posted (has journal entry with lines)
-      if (transaction.journalEntry && originalStatus === 'POSTED' && transaction.journalEntry.journalEntryLines && transaction.journalEntry.journalEntryLines.length > 0) {
-        try {
-          const originalEntry = transaction.journalEntry;
-          const originalLines = originalEntry.journalEntryLines;
-          
-          // Create reversal journal entry
-          reversalJournalEntry = await createJournalEntryWithAuditSequence({
-            transactionDate: new Date(),
-            referenceNumber: `VR-${originalEntry.referenceNumber}`,
-            description: `REVERSAL of CB Transaction ${id}: ${originalEntry.description}`,
-            totalAmount: originalEntry.totalAmount,
-            currencyId: originalEntry.currencyId,
-            status: 'POSTED',
-            createdById: userId,
-          });
-          
-          // Create reversal journal entry lines (opposite debits/credits)
-          for (const line of originalLines) {
-            await prisma.journalEntryLine.create({
-              data: {
-                journalEntryId: reversalJournalEntry.id,
-                chartOfAccountId: line.chartOfAccountId,
-                debitAmount: line.creditAmount, // Swap: original credit becomes debit
-                creditAmount: line.debitAmount, // Swap: original debit becomes credit
-                description: `REVERSAL: ${line.description}`,
-                vatAmount: line.vatAmount ? line.vatAmount : null
-              }
-            });
-          }
-          
-          console.log(`✅ Reversing journal entry created: ${reversalJournalEntry.referenceNumber}`);
-        } catch (reversalError: any) {
-          console.error('❌ Error creating reversing journal entry:', reversalError);
-          // Don't fail the void if reversal fails - log it
-        }
-      }
-      
-      const voidTimestamp = new Date();
-      
-      // Update transaction status to VOIDED (after creating reversal)
-      const updatedTransaction = await prisma.cashbookEntry.update({
-        where: { id },
-        data: {
-          status: 'VOIDED',
-          description: `${transaction.description} [VOIDED: ${reason}]`
-        }
-      });
-
-      // Comprehensive audit log with all required fields:
-      // 1. Original transaction details (complete)
-      // 2. Date/time of void
-      // 3. User ID who performed the void
-      // 4. Reference to Reversing Journal ID
-      await AuditService.log({
-        userId: userId,
-        action: "VOID",
-        entityType: "CashbookEntry",
-        entityId: id,
-        oldValues: {
-          // Complete original transaction details
-          cashbookEntry: {
-            id: transaction.id,
-            referenceNumber: transaction.referenceNumber,
-            description: transaction.description,
-            transactionDate: transaction.transactionDate,
-            transactionType: transaction.transactionType,
-            amount: transaction.amount,
-            status: originalStatus,
-            isReconciled: transaction.isReconciled,
-            createdAt: transaction.createdAt,
-            createdById: transaction.createdById
-          },
-          journalEntry: transaction.journalEntry ? {
-            id: transaction.journalEntry.id,
-            referenceNumber: transaction.journalEntry.referenceNumber,
-            description: transaction.journalEntry.description,
-            transactionDate: transaction.journalEntry.transactionDate,
-            totalAmount: transaction.journalEntry.totalAmount,
-            status: transaction.journalEntry.status
-          } : null,
-          journalEntryLines: transaction.journalEntry?.journalEntryLines ? transaction.journalEntry.journalEntryLines.map(line => ({
-            id: line.id,
-            chartOfAccountId: line.chartOfAccountId,
-            chartOfAccountName: line.chartOfAccount?.accountName,
-            debitAmount: line.debitAmount,
-            creditAmount: line.creditAmount,
-            description: line.description,
-            vatAmount: line.vatAmount
-          })) : []
-        },
-        newValues: {
-          // Updated transaction with void status
-          cashbookEntry: {
-            id: updatedTransaction.id,
-            referenceNumber: updatedTransaction.referenceNumber,
-            status: updatedTransaction.status,
-            description: updatedTransaction.description,
-            updatedAt: updatedTransaction.updatedAt
-          },
-          // Audit trail metadata
-          voidDetails: {
-            voidedAt: voidTimestamp.toISOString(),
-            voidedBy: userId,
-            voidReason: reason,
-            originalStatus: originalStatus,
-            reversalJournalEntry: reversalJournalEntry ? {
-              id: reversalJournalEntry.id,
-              referenceNumber: reversalJournalEntry.referenceNumber,
-              description: reversalJournalEntry.description,
-              transactionDate: reversalJournalEntry.transactionDate
-            } : null
-          }
-        }
-      });
-      
-      return ResponseHelper.success(res, 'Transaction voided successfully', {
-        transactionId: id,
-        status: 'VOIDED',
-        reversalJournalEntry: reversalJournalEntry ? {
-          id: reversalJournalEntry.id,
-          referenceNumber: reversalJournalEntry.referenceNumber,
-          description: reversalJournalEntry.description
-        } : null
-      });
-      
+      if (!userId) return ResponseHelper.unauthorized(res, 'User not authenticated.');
+      const reason = String(req.body?.reason || '').trim();
+      if (!reason) return ResponseHelper.badRequest(res, 'Void reason is required');
+      const { CashbookVoidService } = await import('../services/CashbookVoidService');
+      const result = await CashbookVoidService.voidEntry({ entryId: req.params.id, reason, userId });
+      return ResponseHelper.success(res, result.message, result);
     } catch (error: any) {
+      const status = Number(error?.statusCode) || 500;
+      if (status >= 400 && status < 500) return res.status(status).json({ success: false, message: error.message });
       console.error('Error in CashbookController.voidTransaction:', error);
       return ResponseHelper.error(res, 'Failed to void transaction', error.message);
     }
   }
-  
+
   /**
    * Get Bank Accounts (dynamic from DB)
    * GET /api/cashbook/banks
@@ -853,6 +831,7 @@ export default class CashbookController {
       // Handle validation errors from service
       if (error.message.includes('already associated') || 
           error.message.includes('already exists') ||
+          error.message.includes('already linked') ||
           error.message.includes('not found')) {
         return ResponseHelper.badRequest(res, error.message);
       }

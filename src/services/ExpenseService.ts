@@ -6,11 +6,15 @@ import { prismaJournalEntryRateSelect } from "../config/accountingSnapshotRespon
 import VATService from "./VATService";
 import JournalEntryService, { CreateExpenseJournalEntryParams } from "./JournalEntryService";
 import AuditService from "./AuditService";
+import { VendorGateService } from "./VendorGateService";
 import { VcCacSyncService } from "./VcCacSyncService";
 
 export interface CreateExpenseParams {
+  /** Expense-level VAT rate (decimal); overrides the currency default from Settings > VAT rates. */
+  vatRate?: number;
   vendorId: string;
   category: string; // Changed from categoryId to category (name)
+  categoryId?: string;
   amount: number;
   currencyId: string;
   transactionDate: Date;
@@ -19,6 +23,8 @@ export interface CreateExpenseParams {
   isTaxable: boolean;
   paymentMethod?: "CASH" | "BANK" | "CREDIT";
   createdById: string;
+  recurringScheduleId?: string;
+  recurrenceDate?: Date;
 }
 
 export interface ExpenseWithRelations extends Expense {
@@ -58,25 +64,28 @@ export class ExpenseService {
       if (!description || description.trim().length === 0) {
         throw new Error("Description is required");
       }
-      // Find or create the category by name
-      const expenseCategory = await prisma.expenseCategory.upsert({
-        where: { name: category },
-        update: { isActive: true },
-        create: {
-          name: category,
-          description: `Auto-created category: ${category}`,
-          isActive: true
-        }
+      // Categories and their GL mappings are configured by Accounting. Do not silently
+      // create an unmapped category or let the journal writer choose an arbitrary account.
+      const expenseCategory = await prisma.expenseCategory.findUnique({
+        where: params.categoryId ? { id: params.categoryId } : { name: category },
+        include: { glAccount: true }
       });
+      if (!expenseCategory || !expenseCategory.isActive) {
+        throw new Error(`Expense category "${category}" is not configured. Ask an Accounting administrator to configure it in Settings > Expense Categories.`);
+      }
+      if (!expenseCategory.glAccountId || !expenseCategory.glAccount || !expenseCategory.glAccount.isActive || !/expense/i.test(String(expenseCategory.glAccount.accountType || ""))) {
+        throw new Error(`Expense category "${category}" has no active expense GL account. Configure its account in Settings > Expense Categories before submitting the expense.`);
+      }
 
       // Validate that vendor and currency exist
       await this.validateExpenseData(vendorId, expenseCategory.id, currencyId);
 
-      // Calculate VAT if taxable (as number)
+      // Calculate VAT if taxable (as number), at the document currency's rate (Settings > VAT rates)
+      await VATService.refreshActiveVatRate().catch(() => undefined);
       const vatAmount: number = VATService.isVATEligible(amount, isTaxable)
-        ? VATService.calculateVAT(amount)
+        ? (params.vatRate != null ? Number(new Decimal(String(amount)).times(String(params.vatRate)).toDecimalPlaces(2, Decimal.ROUND_HALF_UP)) : VATService.calculateVAT(amount, currencyId))
         : 0;
-      const totalAmount: number = Number(amount) + Number(vatAmount);
+      const totalAmount: number = Math.round((Number(amount) + Number(vatAmount)) * 100) / 100;
 
       // Create the expense record (convert to Decimal at DB write)
       const expense = await prisma.expense.create({
@@ -92,6 +101,10 @@ export class ExpenseService {
           receiptNumber,
           isTaxable,
           paymentMethod,
+          ...(params.recurringScheduleId && params.recurrenceDate ? {
+            recurringScheduleId: params.recurringScheduleId,
+            recurrenceDate: params.recurrenceDate,
+          } : {}),
           status: "DRAFT",
           createdById
         },
@@ -113,7 +126,8 @@ export class ExpenseService {
       // Create journal entry for double-entry bookkeeping
       const journalEntryParams: CreateExpenseJournalEntryParams = {
         vendorId,
-        categoryName: category, // Use category name directly
+        categoryName: expenseCategory.name,
+        expenseAccountId: expenseCategory.glAccountId,
         amount,
         vatAmount,
         totalAmount,
@@ -185,6 +199,7 @@ export class ExpenseService {
     if (!vendor || !vendor.isActive) {
       throw new Error("Vendor not found or inactive");
     }
+    await VendorGateService.assertApprovedForUse(vendorId);
 
     if (!category || !category.isActive) {
       throw new Error("Expense category not found or inactive");
@@ -213,9 +228,18 @@ export class ExpenseService {
             id: true,
             referenceNumber: true,
             status: true,
+            journalEntryLines: {
+              select: {
+                debitAmount: true,
+                creditAmount: true,
+                description: true,
+                chartOfAccount: { select: { accountNo: true, accountName: true } },
+              },
+            },
             ...prismaJournalEntryRateSelect
           }
-        }
+        },
+        attachments: { orderBy: { createdAt: "desc" } }
       }
     });
   }
@@ -255,7 +279,9 @@ export class ExpenseService {
     if (vendorId) where.vendorId = vendorId;
     if (categoryId) where.categoryId = categoryId;
     if (currencyId) where.currencyId = currencyId;
-    if (status) where.status = status;
+    if (status === "APPROVED") where.status = { in: ["APPROVED", "POSTED"] };
+    else if (status === "VOIDED") where.status = { in: ["VOIDED", "VOID"] };
+    else if (status) where.status = status;
     if (startDate || endDate) {
       where.transactionDate = {};
       if (startDate) where.transactionDate.gte = startDate;
@@ -275,9 +301,18 @@ export class ExpenseService {
               id: true,
               referenceNumber: true,
               status: true,
+              journalEntryLines: {
+                select: {
+                  debitAmount: true,
+                  creditAmount: true,
+                  description: true,
+                  chartOfAccount: { select: { accountNo: true, accountName: true } },
+                },
+              },
               ...prismaJournalEntryRateSelect
             }
-          }
+          },
+          attachments: { orderBy: { createdAt: "desc" } }
         },
         orderBy: {
           transactionDate: 'desc'
@@ -297,6 +332,33 @@ export class ExpenseService {
     };
   }
 
+  /** Return a submitted expense to its preparer. The pending journal and cashbook line are
+   * voided together by JournalEntryService, which also records the reviewer and reason. */
+  static async returnExpenseForCorrection(id: string, actorId: string, reason: string): Promise<ExpenseWithRelations> {
+    const note = String(reason || "").trim().slice(0, 500);
+    if (!note) throw new Error("A reason is required when returning an expense for correction.");
+    const expense = await prisma.expense.findFirst({
+      where: { id, isActive: true },
+      include: { journalEntry: true },
+    });
+    if (!expense) throw new Error("Expense not found");
+    if (expense.status !== "SUBMITTED" || !expense.journalEntryId || expense.journalEntry?.status !== "PENDING") {
+      throw new Error("Only an expense awaiting approval can be returned for correction.");
+    }
+    await JournalEntryService.voidJournalEntry(expense.journalEntryId, actorId, { reason: note });
+    await AuditService.log({
+      userId: actorId,
+      action: "RETURN_FOR_CORRECTION",
+      entityType: "Expense",
+      entityId: id,
+      oldValues: { status: "SUBMITTED" },
+      newValues: { status: "REJECTED", reason: note, journalReference: expense.journalEntry?.referenceNumber },
+    });
+    const returned = await this.getExpenseById(id);
+    if (!returned) throw new Error("Expense was returned but could not be reloaded.");
+    return returned;
+  }
+
   /**
    * Update an expense with proper double-entry bookkeeping
    * For DRAFT expenses: Direct update
@@ -314,6 +376,79 @@ export class ExpenseService {
 
     // Remove journalEntryId from updateData to prevent direct manipulation
     delete updateData.journalEntryId;
+    const requestedBankId = (updateData as any).bankId ? String((updateData as any).bankId) : undefined;
+    delete (updateData as any).bankId;
+
+    // A returned expense can be corrected by its preparer and resubmitted. The old
+    // journal is retained as VOID audit history; every resubmission gets a new draft JE.
+    if (expense.status === "REJECTED") {
+      if (expense.journalEntry?.status !== "VOID") {
+        throw new Error("This returned expense has no voided review journal. Ask an Accounting administrator to review it.");
+      }
+      const amount = Number(updateData.amount ?? expense.amount);
+      if (!Number.isFinite(amount) || amount <= 0) throw new Error("Amount must be greater than zero.");
+      const isTaxable = updateData.isTaxable ?? expense.isTaxable;
+      const vatAmount = VATService.isVATEligible(amount, isTaxable) ? VATService.calculateVAT(amount, (updateData as any).currencyId ?? expense.currencyId) : 0;
+      const totalAmount = amount + vatAmount;
+      const categoryId = String(updateData.categoryId ?? expense.categoryId);
+      const category = await prisma.expenseCategory.findUnique({ where: { id: categoryId }, include: { glAccount: true } });
+      if (!category || !category.isActive || !category.glAccountId || !category.glAccount?.isActive || !/expense/i.test(String(category.glAccount.accountType || ""))) {
+        throw new Error("Choose an active expense category with an active expense ledger account before resubmitting.");
+      }
+      const currencyId = String(updateData.currencyId ?? expense.currencyId);
+      const vendorId = String(updateData.vendorId ?? expense.vendorId);
+      const paymentMethod = (updateData.paymentMethod ?? expense.paymentMethod) as "CASH" | "BANK" | "CREDIT";
+      const bankId = requestedBankId;
+      if (paymentMethod === "BANK" && !bankId) throw new Error("Choose the bank account used to pay this expense.");
+      await this.validateExpenseData(vendorId, categoryId, currencyId);
+      const transactionDate = updateData.transactionDate ?? expense.transactionDate;
+      const description = String(updateData.description ?? expense.description).trim();
+      if (!description) throw new Error("Description is required.");
+      const journal = await JournalEntryService.createExpenseJournalEntry({
+        vendorId,
+        categoryName: category.name,
+        expenseAccountId: category.glAccountId,
+        amount,
+        vatAmount,
+        totalAmount,
+        currencyId,
+        transactionDate,
+        description,
+        receiptNumber: (updateData.receiptNumber ?? expense.receiptNumber) || undefined,
+        isTaxable,
+        paymentMethod,
+        createdById: updatedById,
+        bankId,
+      });
+      const updated = await prisma.expense.update({
+        where: { id },
+        data: {
+          ...updateData,
+          vendorId,
+          categoryId,
+          amount: new Decimal(amount),
+          vatAmount: new Decimal(vatAmount),
+          totalAmount: new Decimal(totalAmount),
+          currencyId,
+          transactionDate,
+          description,
+          receiptNumber: updateData.receiptNumber ?? expense.receiptNumber,
+          isTaxable,
+          paymentMethod,
+          journalEntryId: journal.journalEntry.id,
+          status: "SUBMITTED",
+        },
+        include: {
+          vendor: true,
+          category: true,
+          currency: true,
+          journalEntry: { select: { id: true, referenceNumber: true, status: true, ...prismaJournalEntryRateSelect } },
+          attachments: { orderBy: { createdAt: "desc" } },
+        },
+      });
+      await AuditService.log({ userId: updatedById, action: "RESUBMIT", entityType: "Expense", entityId: id, oldValues: { status: "REJECTED" }, newValues: updated });
+      return updated;
+    }
 
     // For DRAFT expenses, allow direct updates
     if (expense.status === "DRAFT") {
@@ -325,7 +460,7 @@ export class ExpenseService {
         const newAmount = Number(updateData.amount ?? expense.amount);
         const newIsTaxable = updateData.isTaxable ?? expense.isTaxable;
         vatAmount = VATService.isVATEligible(newAmount, newIsTaxable)
-          ? VATService.calculateVAT(newAmount)
+          ? VATService.calculateVAT(newAmount, (updateData as any).currencyId ?? expense.currencyId)
           : 0;
         totalAmount = newAmount + vatAmount;
       }
@@ -415,13 +550,14 @@ export class ExpenseService {
       
       // Calculate new VAT and total amounts
       const newVatAmount = VATService.isVATEligible(newAmount, newIsTaxable)
-        ? VATService.calculateVAT(newAmount)
+        ? VATService.calculateVAT(newAmount, (updateData as any).currencyId ?? expense.currencyId)
         : 0;
       const newTotalAmount = newAmount + newVatAmount;
 
       // Get the original category name for reversal
       const originalCategory = await prisma.expenseCategory.findUnique({
-        where: { id: expense.categoryId }
+        where: { id: expense.categoryId },
+        include: { glAccount: true }
       });
 
       if (!originalCategory) {
@@ -432,6 +568,7 @@ export class ExpenseService {
       const reversalParams: CreateExpenseJournalEntryParams = {
         vendorId: expense.vendorId,
         categoryName: originalCategory.name,
+        expenseAccountId: originalCategory.glAccountId || undefined,
         amount: Number(expense.amount),
         vatAmount: Number(expense.vatAmount),
         totalAmount: Number(expense.totalAmount),
@@ -474,17 +611,22 @@ export class ExpenseService {
 
       // Get the new category name (if category changed)
       const newCategory = await prisma.expenseCategory.findUnique({
-        where: { id: newCategoryId }
+        where: { id: newCategoryId },
+        include: { glAccount: true }
       });
 
       if (!newCategory) {
         throw new Error("New expense category not found");
+      }
+      if (!newCategory.isActive || !newCategory.glAccountId || !newCategory.glAccount?.isActive || !/expense/i.test(String(newCategory.glAccount?.accountType || ""))) {
+        throw new Error(`Expense category "${newCategory.name}" has no active expense GL account. Configure its account in Settings > Expense Categories before changing the expense.`);
       }
 
       // Step 3: Create new journal entry with updated amounts
       const newJournalEntryParams: CreateExpenseJournalEntryParams = {
         vendorId: updatedExpense.vendorId,
         categoryName: newCategory.name,
+        expenseAccountId: newCategory.glAccountId,
         amount: newAmount,
         vatAmount: newVatAmount,
         totalAmount: newTotalAmount,
@@ -707,4 +849,4 @@ export class ExpenseService {
   }
 }
 
-export default ExpenseService; 
+export default ExpenseService;

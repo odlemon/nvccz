@@ -46,8 +46,15 @@ export class ProcurementDecisionLogService {
   }
 
   static async list(entityType: string, entityId: string) {
+    return (await this.listMany(entityType, [entityId])).get(entityId) ?? [];
+  }
+
+  /** The same history for many entities in two queries (requisition context screen), keyed by entity id. */
+  static async listMany(entityType: string, entityIds: string[]) {
+    const out = new Map<string, any[]>();
+    if (!entityIds.length) return out;
     const rows = await prisma.procurementDecisionLog.findMany({
-      where: { entityType, entityId },
+      where: { entityType, entityId: { in: entityIds } },
       orderBy: { createdAt: "asc" },
     });
     const ids = [...new Set(rows.flatMap((r) => [r.actorId, r.onBehalfOfId]).filter(Boolean) as string[])];
@@ -58,7 +65,8 @@ export class ProcurementDecisionLogService {
       const u = users.find((x) => x.id === id);
       return u ? { id: u.id, name: [u.firstName, u.lastName].filter(Boolean).join(" ") || u.email, email: u.email, roleCode: u.roleCode } : null;
     };
-    return rows.map((r) => ({
+    for (const id of entityIds) out.set(id, []);
+    for (const r of rows) out.get(r.entityId)?.push({
       id: r.id,
       action: r.action,
       stepNumber: r.stepNumber,
@@ -70,6 +78,7 @@ export class ProcurementDecisionLogService {
       resultingStatus: r.resultingStatus,
       detail: r.detail,
       at: r.createdAt.toISOString(),
-    }));
+    });
+    return out;
   }
 }

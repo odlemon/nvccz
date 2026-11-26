@@ -2,12 +2,16 @@
 // Comprehensive Cashbook Service
 // Implements Sage Pastel-style cashbook functionality with two-stage processing
 
+import { qaFaultPoint } from '../utils/qaFaults';
 import { PrismaClient, Decimal } from '@prisma/client';
 import { prisma } from '../utils/database';
 import ControlAccountIntegrationService from './ControlAccountIntegrationService';
 import VATService from './VATService';
-import { assignNextAuditIdAndCreateJournal, createJournalEntryWithAuditSequence } from './AuditTrailSequenceService';
+import { assignNextAuditIdAndCreateJournal, createJournalEntryWithAuditSequence, reserveAuditSequencesInTx, resolveDefaultForecastEntityId } from './AuditTrailSequenceService';
 import PeriodLockService from './PeriodLockService';
+import { computeCrossReceipt, invoiceCarryingRate, hasAtMostTwoDecimals, roundHalfUp2 } from '../utils/crossCurrencyReceiptMath';
+import { CustomerApprovalService } from './CustomerApprovalService';
+import { VendorGateService } from './VendorGateService';
 import { vatInputAccount as resolveVatInput, vatOutputAccount as resolveVatOutput } from '../utils/vatAccounts';
 import { configuredChartOfAccountsNumber, COA_KEYS, reportingBucketAccountNo } from '../config/chartOfAccountsMapping';
 
@@ -29,6 +33,8 @@ export interface CreateCashReceiptParams {
   projectCode?: string;
   discount?: number;
   createdById: string;
+  /** A preparer without manage_ledger: keep the entry PENDING with no journal and queue it for an approver. */
+  requestApproval?: boolean;
 }
 
 export interface CreateCashPaymentParams {
@@ -45,6 +51,8 @@ export interface CreateCashPaymentParams {
   projectCode?: string;
   discount?: number;
   createdById: string;
+  /** A preparer without manage_ledger: keep the entry PENDING with no journal and queue it for an approver. */
+  requestApproval?: boolean;
   /** Skip VATService.refreshActiveVatRate (e.g. fund disbursement GL payment, no VAT). */
   skipVatRateRefresh?: boolean;
   /** Row from prisma.bank.findUnique/include — skips duplicate bank load. */
@@ -72,6 +80,7 @@ export interface BatchPostResult {
   journalEntries: number;
   success: boolean;
   message: string;
+  code?: string;
 }
 
 export class CashbookService {
@@ -110,6 +119,11 @@ export class CashbookService {
     try {
       console.log(`💰 Creating Cash Receipt: ${params.description} - $${params.amount}`);
 
+      if (params.counterpartyType === 'GL') {
+        const vatCodeError = VATService.cashbookVatCodeError(params.vatCode, 'RECEIPT');
+        if (vatCodeError) throw new Error(vatCodeError);
+      }
+
       const [, bank] = await Promise.all([
         VATService.refreshActiveVatRate().catch(() => undefined),
         prisma.bank.findUnique({
@@ -140,10 +154,11 @@ export class CashbookService {
         actionType: 'CREATE_CASH_RECEIPT',
       });
       
-      // 3. Calculate VAT (standard code 15% / 15.5% → 15.5%)
-      const vatRate = VATService.standardRateFromVatCode(params.vatCode);
-      const vatAmount = params.amount * vatRate;
-      const netAmount = params.amount - vatAmount;
+      // 3. Calculate VAT (standard code 15% / 15.5% → the bank currency's rate under Settings > VAT rates)
+      // Customer and supplier settlements carry no VAT of their own: it was recognised on the invoice or bill.
+      const vatRate = params.counterpartyType === 'GL' ? VATService.standardRateFromVatCode(params.vatCode, (bank as any)?.currency?.id ?? (bank as any)?.currencyId) : 0;
+      const vatAmount = VATService.vatFromGross(params.amount, vatRate);
+      const netAmount = Number(roundHalfUp2(new Decimal(String(params.amount)).minus(String(vatAmount))));
       
       // 4. Create cashbook entry
       const transaction = await prisma.cashbookEntry.create({
@@ -159,11 +174,18 @@ export class CashbookService {
           glAccountId: params.glAccountId,
           customerId: params.customerId,
           vendorId: params.vendorId,
-          createdById: params.createdById
+          projectCode: params.projectCode,
+          vatCode: params.counterpartyType === 'GL' && params.vatCode ? String(params.vatCode).slice(0, 16) : null,
+          createdById: params.createdById,
+          ...(params.requestApproval ? { approvalRequestedAt: new Date(), approvalRequestedById: params.createdById } : {}),
         }
       });
       
       console.log(`✅ Cash Receipt created: ${transaction.id}`);
+      if (params.requestApproval) {
+        return { transaction, success: true, pendingApproval: true, message: 'Receipt saved and sent for approval. No journal is written until an approver posts it.' } as any;
+      }
+      try {
       
       // 5. Create journal entry for double-entry accounting
       // Pass VAT information to createJournalEntry
@@ -183,7 +205,9 @@ export class CashbookService {
         where: { id: transaction.id },
         data: { 
           journalEntryId: journalEntry.id,
-          status: 'POSTED'
+          status: 'POSTED',
+          postedAt: new Date(),
+          postedById: params.createdById,
         }
       });
       
@@ -213,6 +237,11 @@ export class CashbookService {
         message:
           'Cash receipt created; journal entry posted to the general ledger (Dr bank, Cr contra per counterparty).',
       };
+      } catch (postError: any) {
+        // never leave an orphan PENDING line behind a failed posting
+        await prisma.cashbookEntry.deleteMany({ where: { id: transaction.id, journalEntryId: null, status: 'PENDING' } }).catch(() => undefined);
+        throw postError;
+      }
       
     } catch (error: any) {
       console.error('❌ Error creating cash receipt:', error.message);
@@ -223,6 +252,257 @@ export class CashbookService {
       };
     }
   }
+
+  /**
+   * Create and allocate a customer receipt in one database transaction.
+   * This path is used by invoice settlement so a posted receipt can never be left
+   * unallocated if the invoice validation or allocation write fails.
+   */
+  static async createCustomerReceiptAndAllocate(params: {
+    bankId: string;
+    customerId: string;
+    invoiceId: string;
+    transactionDate: Date;
+    amount: number;
+    description: string;
+    reference: string;
+    createdById: string;
+    /**
+     * Early-settlement discount ALLOWED to the customer with this receipt (policy mode). `amount` stays the cash received;
+     * the receipt plus the discount settle the invoice. Booked in the same transaction as its own journal
+     * (Dr discount account net, Dr Output VAT share / Cr Accounts Receivable), never as bank cash.
+     */
+    settlementDiscount?: { amount: number; vatAmount: number; accountId: string; vatAccountId?: string | null; termsLabel?: string | null; idempotencyKey?: string | null; source?: string };
+  }): Promise<any> {
+    const invalid = (message: string): never => {
+      const error: any = new Error(message);
+      error.code = 'CASHBOOK_RECEIPT_VALIDATION';
+      throw error;
+    };
+    const amount = Number(params.amount);
+    if (!Number.isFinite(amount) || amount <= 0) invalid('Receipt amount must be greater than zero.');
+    if (!hasAtMostTwoDecimals(amount)) invalid('Receipt amount must be stated to two decimal places.');
+    const roundedAmount = Number(roundHalfUp2(amount));
+
+    const bank = await prisma.bank.findUnique({
+      where: { id: params.bankId },
+      include: { glAccount: true, currency: true },
+    });
+    if (!bank || !bank.isActive) invalid('Select an active bank account.');
+    const bankGlId = bank.glAccountId ?? bank.glAccount?.id;
+    if (!bankGlId) invalid('The selected bank account is not linked to a ledger account.');
+
+    const customer = await prisma.customer.findUnique({ where: { id: params.customerId }, select: { id: true, isActive: true } });
+    if (!customer?.isActive) invalid('Select an active customer.');
+    await CustomerApprovalService.assertUsable(params.customerId);
+
+    const lockContext = { accountingDate: params.transactionDate, userId: params.createdById, source: 'API' as const };
+    await PeriodLockService.assertModuleDateOpen({ moduleCode: 'BANK', ...lockContext, actionType: 'CREATE_CASH_RECEIPT' });
+    await PeriodLockService.assertModuleDateOpen({ moduleCode: 'GL', ...lockContext, actionType: 'CREATE_CASH_RECEIPT' });
+
+    return prisma.$transaction(async (tx) => {
+      // Locking read returns the latest committed balance (not the transaction's REPEATABLE READ snapshot), so a
+      // concurrent receipt that committed while we waited for the row lock is always seen.
+      const locked = await tx.$queryRaw<Array<{ id: string; status: string; paidAmount: any; outstandingAmount: any }>>`SELECT id, status, paidAmount, outstandingAmount FROM invoices WHERE id = ${params.invoiceId} FOR UPDATE`;
+      const invoiceRow = await tx.invoice.findUnique({
+        where: { id: params.invoiceId },
+        include: { currency: true },
+      });
+      const invoice = invoiceRow && locked[0]
+        ? { ...invoiceRow, status: locked[0].status as any, paidAmount: new Decimal(String(locked[0].paidAmount)), outstandingAmount: new Decimal(String(locked[0].outstandingAmount)) }
+        : invoiceRow;
+      if (!invoice || !invoice.isActive) invalid('The selected invoice is no longer available.');
+      if (invoice.customerId !== params.customerId || invoice.vendorId) invalid('The invoice does not belong to the selected customer.');
+      if (!['SENT', 'PARTIALLY_PAID'].includes(invoice.status)) invalid('Only sent invoices with an outstanding balance can receive a payment.');
+      const baseCodes = ['ZIG', 'ZWG', 'ZWL'];
+      const crossCurrency = invoice.currencyId !== bank.currencyId;
+      if (crossCurrency && !(baseCodes.includes(String(bank.currency?.code || '').toUpperCase()) && String(invoice.currency?.code || '').toUpperCase() === 'USD')) {
+        invalid('The bank account and invoice must use the same currency (a USD invoice can also be settled into the ZIG base-currency account).');
+      }
+      const outstanding = Number(roundHalfUp2(invoice.outstandingAmount as any));
+      // Settlement in the invoice currency: the receipt itself, or (USD invoice paid into a ZIG account) the amount
+      // received divided by the USD/ZIG rate in force on the receipt date.
+      let settled = roundedAmount;
+      let fx: null | { rate: number; rateDate: string; source: string | null; relievedBase: number; gainLoss: number; carryingRate: number } = null;
+      if (crossCurrency) {
+        const { readStoredAccountingAskDetail } = await import('./UsdZwgRateResolver');
+        const detail = await readStoredAccountingAskDetail(tx as any, params.transactionDate);
+        if (!detail) invalid('No USD/ZIG rate is recorded on or before the receipt date. Record the rate in FX Rates and Revaluation first.');
+        const rate = detail!.rate;
+        const carryingRate = invoiceCarryingRate(invoice as any) ?? 0;
+        if (!(carryingRate > 0)) invalid('The invoice has no recorded USD/ZIG rate, so the realised gain or loss cannot be measured.');
+        let calc;
+        try {
+          calc = computeCrossReceipt({ received: roundedAmount, rate, carryingRate, outstanding, total: invoice.totalAmount as any, paid: (invoice.paidAmount ?? 0) as any });
+        } catch (e: any) {
+          if (e?.code === 'CASHBOOK_RECEIPT_VALIDATION') invalid(e.message);
+          throw e;
+        }
+        settled = Number(calc.settled);
+        fx = { rate, rateDate: detail!.rateDate.toISOString().slice(0, 10), source: detail!.source, relievedBase: Number(calc.relievedBase), gainLoss: Number(calc.gainLoss), carryingRate };
+      } else if (new Decimal(String(roundedAmount)).plus(String(params.settlementDiscount?.amount ?? 0)).gt(new Decimal(String(outstanding)))) {
+        invalid(`The receipt${params.settlementDiscount?.amount ? ' plus the settlement discount' : ''} exceeds the invoice balance of ${invoice.currency?.code || ''} ${outstanding.toFixed(2)}.`);
+      }
+      const disc = params.settlementDiscount && Number(params.settlementDiscount.amount) > 0 ? params.settlementDiscount : null;
+      if (disc && crossCurrency) invalid('A settlement discount cannot be taken on a receipt in another currency.');
+      const discAmount = new Decimal(String(disc?.amount ?? 0)).toDecimalPlaces(2);
+      const discVat = new Decimal(String(disc?.vatAmount ?? 0)).toDecimalPlaces(2);
+
+      const description = params.description.trim();
+      const reference = params.reference.trim();
+      const entry = await tx.cashbookEntry.create({
+        data: {
+          bankId: bank.id,
+          transactionDate: params.transactionDate,
+          type: 'RECEIPT',
+          amount: new Decimal(roundedAmount),
+          reference,
+          description,
+          status: 'PENDING',
+          counterpartyType: 'CUSTOMER',
+          customerId: params.customerId,
+          createdById: params.createdById,
+        },
+      });
+
+      const arAccount = await tx.chartOfAccounts.findFirst({ where: { accountNo: CASHBOOK_AR_NO, isActive: true } });
+      if (!arAccount) throw new Error(`Accounts Receivable account ${CASHBOOK_AR_NO} is not configured.`);
+
+      const fxLoss = !!fx && fx.gainLoss < 0;
+      const journalEntry = await assignNextAuditIdAndCreateJournal(tx, {
+        transactionDate: params.transactionDate,
+        referenceNumber: `CB-${entry.id.slice(-8).toUpperCase()}`,
+        description: `Bank Receipt: ${description}`,
+        totalAmount: new Decimal(fx ? Math.max(roundedAmount, fx.relievedBase) : roundedAmount),
+        currencyId: bank.currencyId,
+        status: 'POSTED',
+        createdById: params.createdById,
+      }, { source: 'API' });
+
+      if (!fx) {
+        await tx.journalEntryLine.createMany({
+          data: [
+            { journalEntryId: journalEntry.id, chartOfAccountId: bankGlId, debitAmount: new Decimal(roundedAmount), creditAmount: new Decimal(0), description: `Bank receipt: ${description}` },
+            { journalEntryId: journalEntry.id, chartOfAccountId: arAccount.id, debitAmount: new Decimal(0), creditAmount: new Decimal(roundedAmount), description: `Receipt allocated to ${invoice.invoiceNumber}` },
+          ],
+        });
+      } else {
+        // USD invoice settled into the ZIG account: Dr bank (ZIG received), Cr receivable at the invoice's carrying value,
+        // and the difference as a realised exchange gain (Cr) or loss (Dr).
+        const { MultiCurrencyService } = await import('./MultiCurrencyService');
+        const fxAccounts = await MultiCurrencyService.resolveRealisedFxAccounts(tx);
+        const fxAccount = fxLoss ? fxAccounts.loss : fxAccounts.gain;
+        const lines: any[] = [
+          { journalEntryId: journalEntry.id, chartOfAccountId: bankGlId, debitAmount: new Decimal(roundedAmount), creditAmount: new Decimal(0), description: `Bank receipt: ${description}` },
+          { journalEntryId: journalEntry.id, chartOfAccountId: arAccount.id, debitAmount: new Decimal(0), creditAmount: new Decimal(fx.relievedBase), description: `Receipt settles ${invoice.currency?.code || ''} ${settled.toFixed(2)} of ${invoice.invoiceNumber} at the invoice rate ${fx.carryingRate}` },
+        ];
+        if (Math.abs(fx.gainLoss) > 0.004) {
+          lines.push({ journalEntryId: journalEntry.id, chartOfAccountId: fxAccount.id, debitAmount: new Decimal(fxLoss ? Math.abs(fx.gainLoss) : 0), creditAmount: new Decimal(fxLoss ? 0 : fx.gainLoss), description: `Realised foreign exchange ${fxLoss ? 'loss' : 'gain'} on ${invoice.invoiceNumber}: received at ${fx.rate} (${fx.rateDate}) vs invoice rate ${fx.carryingRate}` });
+        }
+        await tx.journalEntryLine.createMany({ data: lines });
+        await tx.forexGainLoss.create({
+          data: {
+            invoiceId: invoice.id,
+            transactionDate: params.transactionDate,
+            fromCurrencyId: invoice.currencyId,
+            toCurrencyId: bank.currencyId,
+            originalAmount: new Decimal(fx.relievedBase),
+            convertedAmount: new Decimal(roundedAmount),
+            exchangeRate: new Decimal(fx.rate),
+            gainLossAmount: new Decimal(Math.abs(fx.gainLoss)),
+            gainLossType: fxLoss ? 'LOSS' : fx.gainLoss > 0 ? 'GAIN' : 'NONE',
+            description: `Realised FX on receipt ${reference} for invoice ${invoice.invoiceNumber}: ${invoice.currency?.code || ''} ${settled.toFixed(2)} settled with ${bank.currency?.code || ''} ${roundedAmount.toFixed(2)} at ${fx.rate} (${fx.rateDate}); carried at ${fx.carryingRate}`,
+            journalEntryId: journalEntry.id,
+            createdById: params.createdById,
+          },
+        });
+      }
+
+      await tx.cashbookEntry.update({
+        where: { id: entry.id },
+        data: { journalEntryId: journalEntry.id, status: 'POSTED', postedAt: new Date(), postedById: params.createdById },
+      });
+
+      let discountJeId: string | null = null;
+      if (disc) {
+        // The discount is its own journal and never touches the bank: Dr discount allowed (net) [+ Dr Output VAT] / Cr Accounts Receivable.
+        const dje = await assignNextAuditIdAndCreateJournal(tx, {
+          transactionDate: params.transactionDate,
+          referenceNumber: `SDA-${invoice.invoiceNumber}-${entry.id.slice(-6).toUpperCase()}`,
+          description: `Settlement discount allowed - ${invoice.invoiceNumber}`.slice(0, 250),
+          totalAmount: discAmount,
+          currencyId: bank.currencyId,
+          status: 'POSTED',
+          createdById: params.createdById,
+        }, { source: 'API' });
+        let vatAcct: any = null;
+        if (discVat.gt(0)) {
+          vatAcct = disc.vatAccountId ? await tx.chartOfAccounts.findFirst({ where: { id: disc.vatAccountId, isActive: true } }) : null;
+          if (!vatAcct) throw new Error('The Output VAT account is required to book the VAT share of a settlement discount.');
+        }
+        await tx.journalEntryLine.createMany({
+          data: [
+            { journalEntryId: dje.id, chartOfAccountId: disc.accountId, debitAmount: discAmount.minus(discVat), creditAmount: new Decimal(0), description: `Settlement discount allowed - ${invoice.invoiceNumber}` },
+            ...(discVat.gt(0) ? [{ journalEntryId: dje.id, chartOfAccountId: vatAcct.id, debitAmount: discVat, creditAmount: new Decimal(0), description: `Output VAT reversed on settlement discount - ${invoice.invoiceNumber}` }] : []),
+            { journalEntryId: dje.id, chartOfAccountId: arAccount.id, debitAmount: new Decimal(0), creditAmount: discAmount, description: `Receivable cleared by settlement discount - ${invoice.invoiceNumber}` },
+          ],
+        });
+        discountJeId = dje.id;
+      }
+      if (disc || params.settlementDiscount) {
+        await tx.invoiceSettlementDiscount.create({
+          data: {
+            invoiceId: invoice.id,
+            cashbookEntryId: entry.id,
+            journalEntryId: discountJeId,
+            amount: discAmount,
+            vatAmount: discVat,
+            cashReceived: new Decimal(roundedAmount),
+            paymentDate: params.transactionDate,
+            source: params.settlementDiscount?.source || 'POLICY',
+            termsLabel: params.settlementDiscount?.termsLabel ?? null,
+            idempotencyKey: params.settlementDiscount?.idempotencyKey ?? null,
+            createdById: params.createdById,
+          },
+        });
+      }
+      settled = Number(new Decimal(String(settled)).plus(discAmount));
+
+      const allocation = await tx.paymentAllocation.create({
+        data: {
+          cashbookEntryId: entry.id,
+          invoiceId: invoice.id,
+          allocatedAmount: new Decimal(settled).minus(discAmount),
+          discountAmount: discAmount,
+          notes: fx
+            ? `Receipt ${reference} (${bank.currency?.code || ''} ${roundedAmount.toFixed(2)} at ${fx.rate}) settles ${invoice.currency?.code || ''} ${settled.toFixed(2)} of ${invoice.invoiceNumber}`
+            : `Receipt ${reference} allocated to ${invoice.invoiceNumber}`,
+          createdById: params.createdById,
+        },
+      });
+
+      const newOutstanding = Math.max(0, Number(new Decimal(String(outstanding)).minus(String(settled))));
+      const updatedInvoice = await tx.invoice.update({
+        where: { id: invoice.id },
+        data: {
+          paidAmount: { increment: new Decimal(settled) },
+          ...(fx ? { exchangeRateAtPaid: new Decimal(fx.rate), usdZwgRateSnapshotPaid: new Decimal(fx.rate) } : {}),
+          outstandingAmount: new Decimal(newOutstanding),
+          status: newOutstanding <= 0 ? 'PAID' : 'PARTIALLY_PAID',
+          ...(newOutstanding <= 0 ? { paymentDate: params.transactionDate } : {}),
+        },
+        include: { customer: true, currency: true, journalEntry: true },
+      });
+
+      return {
+        transaction: { ...entry, journalEntryId: journalEntry.id, status: 'POSTED', postedAt: new Date(), postedById: params.createdById },
+        journalEntry,
+        allocation,
+        invoice: updatedInvoice,
+        success: true,
+      };
+    }, { maxWait: 10000, timeout: 30000 });
+  }
   
   /**
    * Create Cash Payment (Money Out)
@@ -230,6 +510,10 @@ export class CashbookService {
    */
   static async createCashPayment(params: CreateCashPaymentParams): Promise<CashbookResult> {
     try {
+      if (params.counterpartyType === 'GL') {
+        const vatCodeError = VATService.cashbookVatCodeError(params.vatCode, 'PAYMENT');
+        if (vatCodeError) throw new Error(vatCodeError);
+      }
       console.log(`💸 Creating Cash Payment: ${params.description} - $${params.amount}`);
 
       const refreshVat = params.skipVatRateRefresh
@@ -264,12 +548,21 @@ export class CashbookService {
       };
       await PeriodLockService.assertBankAndGlOpenForCashbookPayment(lockCtx);
 
+      if (params.counterpartyType === 'SUPPLIER' && params.vendorId && params.requestApproval) {
+        const pending = await prisma.cashbookEntry.create({ data: {
+          bankId: params.bankId, transactionDate: params.transactionDate, type: 'PAYMENT',
+          amount: new Decimal(params.amount), reference: params.reference, description: params.description,
+          status: 'PENDING', counterpartyType: 'SUPPLIER', vendorId: params.vendorId, projectCode: params.projectCode, createdById: params.createdById,
+          approvalRequestedAt: new Date(), approvalRequestedById: params.createdById,
+        } });
+        return { transaction: pending, success: true, pendingApproval: true, message: 'Payment saved and sent for approval. No journal is written until an approver posts it.' } as any;
+      }
       if (params.counterpartyType === 'SUPPLIER' && params.vendorId) {
         const posted = await prisma.$transaction(async (tx) => {
           const entry = await tx.cashbookEntry.create({ data: {
             bankId: params.bankId, transactionDate: params.transactionDate, type: 'PAYMENT',
             amount: new Decimal(params.amount), reference: params.reference, description: params.description,
-            status: 'PENDING', counterpartyType: 'SUPPLIER', vendorId: params.vendorId, createdById: params.createdById,
+            status: 'PENDING', counterpartyType: 'SUPPLIER', vendorId: params.vendorId, projectCode: params.projectCode, createdById: params.createdById,
           } });
           return CashbookService.postSupplierPaymentInTransaction(tx, entry, bank, params.createdById, params.journalHeaderDescription);
         }, { maxWait: 10000, timeout: 30000 });
@@ -279,10 +572,11 @@ export class CashbookService {
         return { ...posted, controlAccountResult, success: true, message: 'Cash payment created and posted to the general ledger. Allocate it to bills when ready.' };
       }
       
-      // 3. Calculate VAT (standard code 15% / 15.5% → 15.5%)
-      const vatRate = VATService.standardRateFromVatCode(params.vatCode);
-      const vatAmount = params.amount * vatRate;
-      const netAmount = params.amount - vatAmount;
+      // 3. Calculate VAT (standard code 15% / 15.5% → the bank currency's rate under Settings > VAT rates)
+      // Customer and supplier settlements carry no VAT of their own: it was recognised on the invoice or bill.
+      const vatRate = params.counterpartyType === 'GL' ? VATService.standardRateFromVatCode(params.vatCode, (bank as any)?.currency?.id ?? (bank as any)?.currencyId) : 0;
+      const vatAmount = VATService.vatFromGross(params.amount, vatRate);
+      const netAmount = Number(roundHalfUp2(new Decimal(String(params.amount)).minus(String(vatAmount))));
       
       // 4. Create cashbook entry
       const transaction = await prisma.cashbookEntry.create({
@@ -298,11 +592,17 @@ export class CashbookService {
           glAccountId: params.glAccountId,
           customerId: params.customerId,
           vendorId: params.vendorId,
-          createdById: params.createdById
+          projectCode: params.projectCode,
+          vatCode: params.counterpartyType === 'GL' && params.vatCode ? String(params.vatCode).slice(0, 16) : null,
+          createdById: params.createdById,
+          ...(params.requestApproval ? { approvalRequestedAt: new Date(), approvalRequestedById: params.createdById } : {}),
         }
       });
       
       console.log(`✅ Cash Payment created: ${transaction.id}`);
+      if (params.requestApproval) {
+        return { transaction, success: true, pendingApproval: true, message: 'Payment saved and sent for approval. No journal is written until an approver posts it.' } as any;
+      }
       
       // Customer refunds keep the existing allocation workflow; standard GL payments post here.
       let updatedTransaction;
@@ -314,26 +614,36 @@ export class CashbookService {
       } else {
         // For GL payments, auto-post as before
         // Pass VAT information to createJournalEntry
-        const vatRate = VATService.standardRateFromVatCode(params.vatCode);
-        const vatAmount = params.amount * vatRate;
-        const netAmount = params.amount - vatAmount;
-        const journalEntry = await this.createJournalEntry(
-          transaction,
-          params.createdById,
-          {
-            vatCode: params.vatCode,
-            vatAmount: vatAmount,
-            netAmount: netAmount,
-          },
-          { ...bank, glAccountId: bankGlId },
-          params.journalHeaderDescription
-        );
+        // Customer and supplier settlements carry no VAT of their own: it was recognised on the invoice or bill.
+      const vatRate = params.counterpartyType === 'GL' ? VATService.standardRateFromVatCode(params.vatCode, (bank as any)?.currency?.id ?? (bank as any)?.currencyId) : 0;
+        const vatAmount = VATService.vatFromGross(params.amount, vatRate);
+        const netAmount = Number(roundHalfUp2(new Decimal(String(params.amount)).minus(String(vatAmount))));
+        let journalEntry: any;
+        try {
+          journalEntry = await this.createJournalEntry(
+            transaction,
+            params.createdById,
+            {
+              vatCode: params.vatCode,
+              vatAmount: vatAmount,
+              netAmount: netAmount,
+            },
+            { ...bank, glAccountId: bankGlId },
+            params.journalHeaderDescription
+          );
+        } catch (postError: any) {
+          // never leave an orphan PENDING line behind a failed posting
+          await prisma.cashbookEntry.deleteMany({ where: { id: transaction.id, journalEntryId: null, status: 'PENDING' } }).catch(() => undefined);
+          throw postError;
+        }
         postedJournalFromCreate = journalEntry;
         updatedTransaction = await prisma.cashbookEntry.update({
           where: { id: transaction.id },
           data: { 
             journalEntryId: journalEntry.id,
-            status: 'POSTED'
+            status: 'POSTED',
+            postedAt: new Date(),
+            postedById: params.createdById,
           }
         });
       }
@@ -412,6 +722,12 @@ export class CashbookService {
         actionType: 'POST_CASHBOOK',
       });
 
+      {
+        // a split payment / receipt (several allocation lines under one header total) posts one journal for the whole entry
+        const { loadSplits, CashbookSplitService } = await import('./CashbookSplitService');
+        if ((await loadSplits([transactionId])).get(transactionId)?.length) return await CashbookSplitService.postExisting(transactionId, userId);
+      }
+
       if (transaction.type === 'PAYMENT' && transaction.counterpartyType === 'SUPPLIER') {
         const posted = await prisma.$transaction(async (tx) => {
           await tx.$queryRaw`SELECT id FROM cashbook_entries WHERE id = ${transactionId} FOR UPDATE`;
@@ -454,7 +770,9 @@ export class CashbookService {
         where: { id: transactionId },
         data: {
           status: 'POSTED',
-          journalEntryId: journalEntry.id
+          journalEntryId: journalEntry.id,
+          postedAt: new Date(),
+          postedById: userId,
         }
       });
       
@@ -480,16 +798,17 @@ export class CashbookService {
   /**
    * Create Batch and Add Transactions
    */
-  static async createBatch(batchName: string, userId: string): Promise<string> {
+  static async createBatch(batchName: string, userId: string, batchType = 'NORMAL'): Promise<string> {
     try {
+      if (batchType !== 'NORMAL') throw new Error('Only NORMAL batches can be created manually; recurring batches are created from schedules.');
       console.log(`📦 Creating cashbook batch: ${batchName}`);
       
       const batch = await prisma.cashbookBatch.create({
         data: {
-          batchName,
-          batchDate: new Date(),
+          name: batchName.trim(),
+          description: null,
+          batchType,
           totalAmount: new Decimal(0),
-          totalVAT: new Decimal(0),
           status: 'DRAFT',
           createdById: userId
         }
@@ -532,79 +851,116 @@ export class CashbookService {
    */
   static async postBatch(batchId: string, userId: string): Promise<BatchPostResult> {
     try {
-      console.log(`📝 Posting batch to GL: ${batchId}`);
-      
-      // 1. Get batch with transactions
-      const batch = await prisma.cashbookBatch.findUnique({
-        where: { id: batchId },
-        include: {
-          transactions: {
-            include: {
-              bank: {
-                include: { glAccount: true }
-              },
-              glAccount: true,
-              customer: true,
-              vendor: true
-            }
-          }
-        }
-      });
-      
-      if (!batch) {
-        throw new Error(`Batch not found: ${batchId}`);
-      }
-      
-      if (batch.status === 'POSTED') {
-        throw new Error('Batch already posted');
-      }
-      
-      // 2. Post each transaction
       let postedTransactions = 0;
-      let journalEntries = 0;
-      
-      for (const transaction of batch.transactions) {
-        if (transaction.status === 'PENDING') {
-          const result = await this.postTransaction(transaction.id, userId);
-          if (result.success) {
-            postedTransactions++;
-            if (result.journalEntry) {
-              journalEntries++;
+      await prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM cashbook_batches WHERE id = ${batchId} FOR UPDATE`;
+        const batch = await tx.cashbookBatch.findUnique({
+          where: { id: batchId },
+          include: { transactions: { include: { bank: { include: { glAccount: true, currency: true } }, glAccount: true, customer: true, vendor: true } } },
+        });
+        if (!batch) throw new Error(`Batch not found: ${batchId}`);
+        if (batch.status === 'POSTED') throw new Error('Batch already posted');
+        if (!batch.transactions.length) throw new Error('Cannot post an empty batch');
+        const nonPending = batch.transactions.find((entry) => entry.status !== 'PENDING');
+        if (nonPending) throw new Error(`Entry ${nonPending.id} is not pending; no batch entries were posted.`);
+
+        // Validate every line and its period before creating the first journal.
+        const currencyIds = new Set<string>();
+        // Large batches repeat the same GL accounts and dates, so each distinct one is checked once.
+        const bankGlChecked = new Map<string, boolean>();
+        const datesChecked = new Set<string>();
+        for (const entry of batch.transactions) {
+          const bank = entry.bank;
+          if (!bank?.isActive || !bank.currency?.id || !(bank.glAccountId ?? bank.glAccount?.id) || !bank.glAccount?.isActive) {
+            throw new Error(`Entry ${entry.id}: select an active bank linked to an active ledger account and currency.`);
+          }
+          currencyIds.add(bank.currency.id);
+          if (!(entry.transactionDate instanceof Date) || Number.isNaN(entry.transactionDate.getTime())) {
+            throw new Error(`Entry ${entry.id}: transaction date is invalid.`);
+          }
+          if (!entry.description?.trim() || !entry.reference?.trim()) {
+            throw new Error(`Entry ${entry.id}: description and reference are required.`);
+          }
+          if (entry.projectCode && entry.projectCode.length > 128) {
+            throw new Error(`Entry ${entry.id}: project code must be 128 characters or fewer.`);
+          }
+          if (!((entry.type === 'RECEIPT' && ['CUSTOMER', 'GL'].includes(entry.counterpartyType))
+            || (entry.type === 'PAYMENT' && ['SUPPLIER', 'GL'].includes(entry.counterpartyType)))) {
+            throw new Error(`Entry ${entry.id}: unsupported Cashbook type/counterparty combination.`);
+          }
+          const amount = Number(entry.amount);
+          if (!Number.isFinite(amount) || amount <= 0 || Math.abs(amount * 100 - Math.round(amount * 100)) > 0.000001) {
+            throw new Error(`Entry ${entry.id}: amount must be positive with no more than two decimal places.`);
+          }
+          if (entry.counterpartyType === 'GL') {
+            if (!entry.glAccount?.isActive) throw new Error(`Entry ${entry.id}: selected GL account is inactive or missing.`);
+            const glKey = String(entry.glAccountId);
+            if (!bankGlChecked.has(glKey)) {
+              bankGlChecked.set(glKey, !!(await tx.bank.findFirst({ where: { glAccountId: entry.glAccountId }, select: { id: true } })));
             }
+            const bankAccount = bankGlChecked.get(glKey);
+            if (bankAccount) throw new Error(`Entry ${entry.id}: bank-to-bank movements must use a Cashbook transfer.`);
+          } else if (entry.counterpartyType === 'CUSTOMER' && !entry.customer?.isActive) {
+            throw new Error(`Entry ${entry.id}: selected customer is inactive or missing.`);
+          } else if (entry.counterpartyType === 'SUPPLIER' && !entry.vendor?.isActive) {
+            throw new Error(`Entry ${entry.id}: selected supplier is inactive or missing.`);
+          }
+          const dateKey = entry.transactionDate.toISOString().slice(0, 10);
+          if (!datesChecked.has(dateKey)) {
+            datesChecked.add(dateKey);
+            const lockCtx = { accountingDate: entry.transactionDate, userId, source: 'API' as const };
+            await PeriodLockService.assertModuleDateOpen({ moduleCode: 'BANK', ...lockCtx, actionType: 'POST_CASHBOOK' });
+            await PeriodLockService.assertModuleDateOpen({ moduleCode: 'GL', ...lockCtx, actionType: 'POST_CASHBOOK' });
           }
         }
-      }
-      
-      // 3. Update batch status
-      await prisma.cashbookBatch.update({
-        where: { id: batchId },
-        data: {
-          status: 'POSTED'
+        if (currencyIds.size !== 1) throw new Error('All entries in a Cashbook batch must use the same currency.');
+        // a bank reconciled after the batch was prepared: refuse the whole batch before the first journal is written
+        const { assertBankDatesOpen } = await import('../utils/reconciledPeriodGuard');
+        const tzKey = (d: Date) => d.toISOString().slice(0, 10);
+        await assertBankDatesOpen(tx, batch.transactions.map((e) => ({ bankId: e.bankId, dateKey: tzKey(e.transactionDate) })));
+
+        // Audit ids are reserved once for every journal this batch will create (supplier payments take their own path),
+        // and the default entity is read once; the periods were all checked above.
+        const journalCount = batch.transactions.filter((e) => !(e.type === 'PAYMENT' && e.counterpartyType === 'SUPPLIER')).length;
+        let nextAuditId = journalCount > 0 ? await reserveAuditSequencesInTx(tx, journalCount) : 0;
+        const defaultEntityId = await resolveDefaultForecastEntityId(tx as any);
+
+        // All writes are under this transaction. Any line failure rolls back every journal,
+        // entry status, and the batch status together.
+        for (const entry of batch.transactions) {
+          qaFaultPoint('batch.failAtEntry', postedTransactions + 1, `batch ${batchId}, ${postedTransactions} entries already written in this transaction`);
+          await tx.$queryRaw`SELECT id FROM cashbook_entries WHERE id = ${entry.id} FOR UPDATE`;
+          const allocations = await tx.paymentAllocation.findMany({ where: { cashbookEntryId: entry.id } });
+          if (entry.type === 'PAYMENT' && entry.counterpartyType === 'CUSTOMER') {
+            const allocated = allocations.reduce((sum, row) => sum + Number(row.allocatedAmount), 0);
+            if (Math.abs(Number(entry.amount) - allocated) > 0.01) {
+              throw new Error(`Entry ${entry.id}: customer refund must be fully allocated before posting.`);
+            }
+          }
+          const transaction = { ...entry, allocations };
+          if (entry.type === 'PAYMENT' && entry.counterpartyType === 'SUPPLIER') {
+            await this.postSupplierPaymentInTransaction(tx, transaction, entry.bank, userId);
+          } else {
+            const journalEntry = await this.createJournalEntry(transaction, userId, undefined, entry.bank, undefined, tx, { auditTrailSequenceNumber: nextAuditId++, forecastEntityId: defaultEntityId });
+            await tx.cashbookEntry.update({
+              where: { id: entry.id },
+              data: { status: 'POSTED', journalEntryId: journalEntry.id, postedAt: new Date(), postedById: userId },
+            });
+          }
+          postedTransactions++;
         }
-      });
-      
-      console.log(`✅ Batch posted: ${postedTransactions} transactions, ${journalEntries} journal entries`);
-      
-      return {
-        batchId,
-        postedTransactions,
-        journalEntries,
-        success: true,
-        message: 'Batch posted successfully'
-      };
-      
+        await tx.cashbookBatch.update({ where: { id: batchId }, data: { status: 'POSTED' } });
+        qaFaultPoint('batch.failBeforeCommit', 1, `batch ${batchId} fully written, aborting before commit`);
+      }, { maxWait: 10000, timeout: 900000 });
+      qaFaultPoint('batch.ackLostAfterCommit', 1, `batch ${batchId} committed, acknowledgement lost`);
+
+      return { batchId, postedTransactions, journalEntries: postedTransactions, success: true, message: 'Batch posted successfully' };
     } catch (error: any) {
       console.error('❌ Error posting batch:', error.message);
-      return {
-        batchId,
-        postedTransactions: 0,
-        journalEntries: 0,
-        success: false,
-        message: error.message
-      };
+      return { batchId, postedTransactions: 0, journalEntries: 0, success: false, message: error.message, ...(error?.code === 'BANK_PERIOD_RECONCILED' ? { code: error.code } : {}) };
     }
   }
-  
+
   /**
    * Get Cash Position (Bank Balances)
    */
@@ -664,13 +1020,14 @@ export class CashbookService {
    */
   private static cashbookEntriesWhere(filters: {
     bankId?: string; currencyId?: string; transactionType?: string; status?: string;
-    dateFrom?: Date; dateTo?: Date; search?: string;
+    dateFrom?: Date; dateTo?: Date; search?: string; projectCode?: string;
   } = {}): any {
     const where: any = { originalTransactionId: null };
     if (filters.bankId) where.bankId = filters.bankId;
     if (filters.currencyId) where.bank = { currencyId: filters.currencyId };
     if (filters.transactionType) where.type = filters.transactionType;
     if (filters.status) where.status = filters.status;
+    if (filters.projectCode) where.projectCode = filters.projectCode;
     if (filters.dateFrom || filters.dateTo) {
       where.transactionDate = {};
       if (filters.dateFrom) where.transactionDate.gte = filters.dateFrom;
@@ -678,7 +1035,7 @@ export class CashbookService {
     }
     const search = filters.search?.trim();
     if (search) where.OR = [
-      { reference: { contains: search } }, { description: { contains: search } },
+      { reference: { contains: search } }, { description: { contains: search } }, { projectCode: { contains: search } },
       { customer: { name: { contains: search } } }, { vendor: { name: { contains: search } } },
       { glAccount: { accountNo: { contains: search } } }, { glAccount: { accountName: { contains: search } } },
       { bank: { name: { contains: search } } },
@@ -686,10 +1043,38 @@ export class CashbookService {
     return where;
   }
 
+  /**
+   * Running balance of one bank account: the cumulative effect of every POSTED entry up to and including each row, the same
+   * whatever filters or page are applied (a filter hides rows, it never changes what the account holds). Sets
+   * entry.runningBalance (null for a row that is not posted) and returns the opening / closing balance of the date range.
+   */
+  static async attachRunningBalance(bankId: string, entries: any[], dateFrom?: Date, dateTo?: Date) {
+    const all = await prisma.cashbookEntry.findMany({
+      where: { bankId, status: 'POSTED' },
+      select: { id: true, type: true, amount: true, transactionDate: true, createdAt: true },
+      orderBy: [{ transactionDate: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }],
+    });
+    const running = new Map<string, number>();
+    let bal = 0, opening = 0, receipts = 0, payments = 0, closing = 0;
+    const from = dateFrom?.getTime(), to = dateTo?.getTime();
+    for (const e of all) {
+      const amt = Math.round(Number(e.amount) * 100);
+      bal += e.type === 'RECEIPT' ? amt : -amt;
+      running.set(e.id, bal / 100);
+      const t = e.transactionDate.getTime();
+      if (from != null && t < from) opening = bal;
+      if ((from == null || t >= from) && (to == null || t <= to)) { if (e.type === 'RECEIPT') receipts += amt; else payments += amt; }
+      if (to == null || t <= to) closing = bal;
+    }
+    for (const e of entries) e.runningBalance = running.has(e.id) ? running.get(e.id) : null;
+    const cur = entries[0]?.bank?.currency?.code || null;
+    return { openingBalance: opening / 100, receipts: receipts / 100, payments: payments / 100, closingBalance: closing / 100, currency: cur };
+  }
+
   static async getCashbookEntriesPage(filters: {
     bankId?: string; currencyId?: string; transactionType?: string; status?: string;
-    dateFrom?: Date; dateTo?: Date; search?: string; limit?: number; offset?: number;
-  } = {}): Promise<{ entries: any[]; total: number }> {
+    dateFrom?: Date; dateTo?: Date; search?: string; projectCode?: string; limit?: number; offset?: number;
+  } = {}): Promise<{ entries: any[]; total: number; summary?: any }> {
     const where = CashbookService.cashbookEntriesWhere(filters);
     const [entries, total] = await Promise.all([
       prisma.cashbookEntry.findMany({
@@ -704,7 +1089,14 @@ export class CashbookService {
       }),
       prisma.cashbookEntry.count({ where }),
     ]);
-    return { entries, total };
+    await (await import('./CashbookSplitService')).attachSplits(entries as any[]);
+    const summary = filters.bankId ? await CashbookService.attachRunningBalance(filters.bankId, entries as any[], filters.dateFrom, filters.dateTo) : null;
+    if (!filters.bankId) {
+      const byBank = new Map<string, any[]>();
+      for (const e of entries as any[]) { if (e.bankId) { const a = byBank.get(e.bankId) || []; a.push(e); byBank.set(e.bankId, a); } }
+      for (const [bid, rows] of byBank) await CashbookService.attachRunningBalance(bid, rows, filters.dateFrom, filters.dateTo);
+    }
+    return { entries, total, summary };
   }
 
   static async getCashbookEntries(filters: {
@@ -912,6 +1304,7 @@ export class CashbookService {
         if (!counterparty) {
           throw new Error(`Customer not found: ${params.customerId}`);
         }
+        await CustomerApprovalService.assertUsable(params.customerId);
         break;
         
       case 'SUPPLIER':
@@ -924,6 +1317,7 @@ export class CashbookService {
         if (!counterparty) {
           throw new Error(`Vendor not found: ${params.vendorId}`);
         }
+        await VendorGateService.assertApprovedForUse(params.vendorId);
         break;
     }
     
@@ -932,18 +1326,51 @@ export class CashbookService {
   
   
   
+  /**
+   * The journal header and every line are written together: when the caller has no transaction of its own, one is opened here so a
+   * failure part-way (for example the VAT account is not configured) leaves no one-sided posted journal behind.
+   */
   private static async createJournalEntry(
     transaction: any,
     userId: string,
     vatInfo?: { vatCode?: string; vatAmount: number; netAmount: number },
     preloadedBank?: { currency?: { id: string } | null; glAccountId?: string | null; glAccount?: { id: string } | null } | null,
-    journalHeaderDescription?: string | null
+    journalHeaderDescription?: string | null,
+    client: any = prisma,
+    bulk?: { auditTrailSequenceNumber: number; forecastEntityId: string | null }
+  ): Promise<any> {
+    if (client === prisma) {
+      return prisma.$transaction(
+        (tx) => CashbookService.createJournalEntryInner(transaction, userId, vatInfo, preloadedBank, journalHeaderDescription, tx, bulk),
+        { maxWait: 15_000, timeout: 60_000 }
+      );
+    }
+    return CashbookService.createJournalEntryInner(transaction, userId, vatInfo, preloadedBank, journalHeaderDescription, client, bulk);
+  }
+
+  private static async createJournalEntryInner(
+    transaction: any,
+    userId: string,
+    vatInfo?: { vatCode?: string; vatAmount: number; netAmount: number },
+    preloadedBank?: { currency?: { id: string } | null; glAccountId?: string | null; glAccount?: { id: string } | null } | null,
+    journalHeaderDescription?: string | null,
+    client: any = prisma,
+    bulk?: { auditTrailSequenceNumber: number; forecastEntityId: string | null }
   ): Promise<any> {
     const referenceNumber = `CB-${transaction.id.substring(transaction.id.length - 8).toUpperCase()}`;
+    if (!vatInfo && transaction.counterpartyType === 'GL' && transaction.vatCode) {
+      const vatCurrencyId = preloadedBank?.currency?.id ?? (await client.bank.findUnique({ where: { id: transaction.bankId }, select: { currencyId: true } }))?.currencyId;
+      const vatRate = VATService.standardRateFromVatCode(transaction.vatCode, vatCurrencyId);
+      if (vatRate > 0) {
+        const amount = Number(transaction.amount);
+        const vatAmount = VATService.vatFromGross(amount, vatRate);
+        vatInfo = { vatCode: transaction.vatCode, vatAmount, netAmount: Number(roundHalfUp2(new Decimal(String(amount)).minus(String(vatAmount)))) };
+      }
+    }
 
     let bank = preloadedBank;
     if (!bank?.currency?.id) {
-      bank = await prisma.bank.findUnique({
+      bank = await client.bank.findUnique({
         where: { id: transaction.bankId },
         include: { currency: true, glAccount: true },
       });
@@ -962,7 +1389,7 @@ export class CashbookService {
     const headerDesc =
       journalHeaderDescription?.trim() ||
       `Bank ${transactionTypeLabel}: ${transaction.description}`;
-    const journalEntry = await createJournalEntryWithAuditSequence({
+    const journalData = {
       transactionDate: transaction.transactionDate,
       referenceNumber,
       description: headerDesc,
@@ -970,14 +1397,17 @@ export class CashbookService {
       currencyId: bank.currency.id,
       status: 'POSTED',
       createdById: userId
-    });
+    };
+    const journalEntry = client === prisma
+      ? await createJournalEntryWithAuditSequence(journalData, { source: 'API' })
+      : await assignNextAuditIdAndCreateJournal(client, journalData, { source: 'API', bulk });
     
     // Create journal entry lines for double-entry accounting
     if (transaction.type === 'RECEIPT') {
       // Receipt: Dr. Bank, Cr. Customer/GL Account, Cr. VAT Output (if applicable)
       
       // 1. Debit Bank Account (full amount including VAT)
-      await prisma.journalEntryLine.create({
+      await client.journalEntryLine.create({
         data: {
           journalEntryId: journalEntry.id,
           chartOfAccountId: bankGlId,
@@ -991,7 +1421,7 @@ export class CashbookService {
       let contraAccountId: string;
       if (transaction.counterpartyType === 'CUSTOMER' && transaction.customerId) {
         // Use Accounts Receivable account for customer receipts
-        const arAccount = await prisma.chartOfAccounts.findFirst({
+        const arAccount = await client.chartOfAccounts.findFirst({
           where: { 
             accountNo: CASHBOOK_AR_NO, // Accounts Receivable
             isActive: true 
@@ -1013,7 +1443,7 @@ export class CashbookService {
         ? new Decimal(vatInfo.netAmount) 
         : transaction.amount;
       
-      await prisma.journalEntryLine.create({
+      await client.journalEntryLine.create({
         data: {
           journalEntryId: journalEntry.id,
           chartOfAccountId: contraAccountId,
@@ -1025,10 +1455,10 @@ export class CashbookService {
       
       // 3. Credit VAT Output Account (if VAT applicable)
       if (vatInfo && vatInfo.vatAmount > 0.01) {
-        const vatOutputAccount = await resolveVatOutput();
+        const vatOutputAccount = await resolveVatOutput(client);
         
         if (vatOutputAccount) {
-          await prisma.journalEntryLine.create({
+          await client.journalEntryLine.create({
             data: {
               journalEntryId: journalEntry.id,
               chartOfAccountId: vatOutputAccount.id,
@@ -1060,7 +1490,7 @@ export class CashbookService {
         for (const allocation of transaction.allocations) {
           console.log(`   Processing allocation: ${allocation.invoiceId}, Amount: ${allocation.allocatedAmount}`);
           // Get invoice to determine VAT rate
-          const invoice = await prisma.invoice.findUnique({
+          const invoice = await client.invoice.findUnique({
             where: { id: allocation.invoiceId }
           });
           
@@ -1148,7 +1578,7 @@ export class CashbookService {
         if (totalVATValue > 0.01) {
           console.log(`   ✅ Creating Net + VAT breakdown: Net=$${totalNet.toString()}, VAT=$${totalVAT.toString()}`);
           // 1. Debit Expense/Net Account (use Accounts Payable as expense for supplier payments)
-          const expenseAccount = await prisma.chartOfAccounts.findFirst({
+          const expenseAccount = await client.chartOfAccounts.findFirst({
             where: { 
               accountNo: CASHBOOK_AP_NO, // Accounts Payable
               isActive: true 
@@ -1158,7 +1588,7 @@ export class CashbookService {
             throw new Error(`Accounts Payable account (${CASHBOOK_AP_NO}) not found. Please configure the payable account.`);
           }
           
-          await prisma.journalEntryLine.create({
+          await client.journalEntryLine.create({
             data: {
               journalEntryId: journalEntry.id,
               chartOfAccountId: expenseAccount.id,
@@ -1169,11 +1599,11 @@ export class CashbookService {
           });
           
           // 2. Debit VAT Input Account
-          const vatInputAccount = await resolveVatInput();
+          const vatInputAccount = await resolveVatInput(client);
           
           if (!vatInputAccount) {
             // Fallback to Accounts Payable if VAT Input not found
-            await prisma.journalEntryLine.create({
+            await client.journalEntryLine.create({
               data: {
                 journalEntryId: journalEntry.id,
                 chartOfAccountId: expenseAccount.id,
@@ -1183,7 +1613,7 @@ export class CashbookService {
               }
             });
           } else {
-            await prisma.journalEntryLine.create({
+            await client.journalEntryLine.create({
               data: {
                 journalEntryId: journalEntry.id,
                 chartOfAccountId: vatInputAccount.id,
@@ -1195,7 +1625,7 @@ export class CashbookService {
           }
         } else {
           // No VAT - single DR entry for Net
-          const expenseAccount = await prisma.chartOfAccounts.findFirst({
+          const expenseAccount = await client.chartOfAccounts.findFirst({
             where: { 
               accountNo: CASHBOOK_AP_NO, // Accounts Payable
               isActive: true 
@@ -1205,7 +1635,7 @@ export class CashbookService {
             throw new Error(`Accounts Payable account (${CASHBOOK_AP_NO}) not found. Please configure the payable account.`);
           }
           
-          await prisma.journalEntryLine.create({
+          await client.journalEntryLine.create({
             data: {
               journalEntryId: journalEntry.id,
               chartOfAccountId: expenseAccount.id,
@@ -1217,7 +1647,7 @@ export class CashbookService {
         }
         
         // 3. Credit Bank Account
-        await prisma.journalEntryLine.create({
+        await client.journalEntryLine.create({
           data: {
             journalEntryId: journalEntry.id,
             chartOfAccountId: bankGlId,
@@ -1232,7 +1662,7 @@ export class CashbookService {
         let contraAccountId: string;
         if (transaction.counterpartyType === 'SUPPLIER' && transaction.vendorId) {
           // Use Accounts Payable account for vendor payments
-          const apAccount = await prisma.chartOfAccounts.findFirst({
+          const apAccount = await client.chartOfAccounts.findFirst({
             where: { 
               accountNo: CASHBOOK_AP_NO, // Accounts Payable
               isActive: true 
@@ -1257,7 +1687,7 @@ export class CashbookService {
 
         if (!hasVatSplit && transaction.counterpartyType === 'GL' && transaction.glAccountId) {
           await Promise.all([
-            prisma.journalEntryLine.create({
+            client.journalEntryLine.create({
               data: {
                 journalEntryId: journalEntry.id,
                 chartOfAccountId: contraAccountId,
@@ -1266,7 +1696,7 @@ export class CashbookService {
                 description: `Payment to: ${transaction.description}`
               }
             }),
-            prisma.journalEntryLine.create({
+            client.journalEntryLine.create({
               data: {
                 journalEntryId: journalEntry.id,
                 chartOfAccountId: bankGlId,
@@ -1277,7 +1707,7 @@ export class CashbookService {
             })
           ]);
         } else {
-          await prisma.journalEntryLine.create({
+          await client.journalEntryLine.create({
             data: {
               journalEntryId: journalEntry.id,
               chartOfAccountId: contraAccountId,
@@ -1288,10 +1718,10 @@ export class CashbookService {
           });
 
           if (hasVatSplit) {
-            const vatInputAccount = await resolveVatInput();
+            const vatInputAccount = await resolveVatInput(client);
 
             if (vatInputAccount) {
-              await prisma.journalEntryLine.create({
+              await client.journalEntryLine.create({
                 data: {
                   journalEntryId: journalEntry.id,
                   chartOfAccountId: vatInputAccount.id,
@@ -1305,7 +1735,7 @@ export class CashbookService {
             }
           }
 
-          await prisma.journalEntryLine.create({
+          await client.journalEntryLine.create({
             data: {
               journalEntryId: journalEntry.id,
               chartOfAccountId: bankGlId,
@@ -1328,16 +1758,12 @@ export class CashbookService {
     });
     
     if (batch) {
-      const totalAmount = batch.transactions.reduce((sum, t) => sum + Number(t.totalAmount), 0);
-      const totalVAT = batch.transactions.reduce((sum, t) => {
-        return sum + t.lineItems.reduce((lineSum, line) => lineSum + Number(line.vatAmount), 0);
-      }, 0);
+      const totalAmount = batch.transactions.reduce((sum, t) => sum + Number(t.amount), 0);
       
       await prisma.cashbookBatch.update({
         where: { id: batchId },
         data: {
-          totalAmount: new Decimal(totalAmount),
-          totalVAT: new Decimal(totalVAT)
+          totalAmount: new Decimal(totalAmount)
         }
       });
     }

@@ -1,7 +1,9 @@
 // @ts-nocheck
+import { ProjectService } from "../services/ProjectService";
 import { Request, Response } from 'express';
 import { CashbookTransferService } from '../services/CashbookTransferService';
 import { ResponseHelper } from '../utils/responseHelper';
+import { cashbookOverdraftWarning, withWarnings } from '../utils/cashbookOverdraftWarning';
 import { parseDate } from "../utils/dateHelper";
 
 interface AuthRequest extends Request {
@@ -20,6 +22,8 @@ export class CashbookTransferController {
   static async createTransfer(req: Request, res: Response): Promise<void> {
     try {
       const { fromBankId, toBankId, amount, transferDate, description, reference, projectCode } = req.body;
+      const projectCheck = await ProjectService.resolveCode(projectCode);
+      if (projectCheck.error) return ResponseHelper.badRequest(res, projectCheck.error);
       if (transferDate) {
         const { default: FiscalCalendarService } = await import("../services/FiscalCalendarService");
         const tz = await FiscalCalendarService.getFiscalTimezone().catch(() => "Africa/Harare");
@@ -59,13 +63,21 @@ export class CashbookTransferController {
         transferDate: transferDate ? new Date(transferDate) : new Date(),
         description,
         reference,
-        projectCode
+        projectCode: projectCheck.code || undefined
       };
       
-      const result = await CashbookTransferService.createTransfer(transferRequest, userId);
+      if (Math.abs(Number(amount) * 100 - Math.round(Number(amount) * 100)) > 1e-6) return ResponseHelper.badRequest(res, 'Amount must have no more than two decimal places.');
+      const { canPostLedger, CashbookApprovalService } = await import('../services/CashbookApprovalService');
+      const requestApproval = !canPostLedger((req as any).user);
+      const overdraft = await cashbookOverdraftWarning(fromBankId, Number(amount)).catch(() => null);
+      const result = await CashbookTransferService.createTransfer(transferRequest, userId, { requestApproval });
       
+      if (result.success && requestApproval) {
+        await CashbookApprovalService.announce('transfer', (result.data as any).transferId, String(reference || description), (req as any).user).catch(() => undefined);
+        return ResponseHelper.success(res, result.message, withWarnings(result.data, overdraft));
+      }
       if (result.success) {
-        return ResponseHelper.success(res, 'Transfer created successfully', result.data);
+        return ResponseHelper.success(res, overdraft ? `Transfer created successfully. ${overdraft.message}.` : 'Transfer created successfully', withWarnings(result.data, overdraft));
       } else {
         return ResponseHelper.badRequest(res, result.message);
       }

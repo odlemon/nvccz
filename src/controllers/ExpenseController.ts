@@ -7,6 +7,25 @@ import { prisma } from "../utils/database";
 import { ExpenseBulkImportService } from "../services/ExpenseBulkImportService";
 
 export class ExpenseController {
+  async returnExpenseForCorrection(req: AuthRequest, res: Response) {
+    try {
+      const { userHasEffectivePermission } = await import("../config/cfoModulePermissions");
+      if (!userHasEffectivePermission(req.user, "manage_ledger")) {
+        return res.status(403).json({ success: false, message: "You do not have permission to review expenses." });
+      }
+      const expense = await ExpenseService.returnExpenseForCorrection(
+        req.params.id,
+        req.user!.id,
+        String(req.body?.reason || ""),
+      );
+      return res.status(200).json({ success: true, message: "Expense returned for correction.", data: expense });
+    } catch (error: any) {
+      const message = error?.message || "Could not return the expense for correction.";
+      const status = message === "Expense not found" ? 404 : 400;
+      return res.status(status).json({ success: false, message });
+    }
+  }
+
   async previewBulkImport(req: AuthRequest, res: Response) {
     try {
       if (!req.file?.buffer) return res.status(400).json({ success: false, message: "Choose an expense CSV or Excel file." });
@@ -46,20 +65,45 @@ export class ExpenseController {
       } = req.body;
 
       let resolvedCategoryName: string | null = null;
-      if (categoryId != null && String(categoryId).trim() !== "") {
-        const ec = await prisma.expenseCategory.findUnique({
-          where: { id: String(categoryId).trim() },
+      let selectedExpenseCategory: any = null;
+      const requestedCategoryId = String(categoryId ?? "").trim();
+      const requestedCategoryName = String(category ?? "").trim();
+      if (requestedCategoryId) {
+        selectedExpenseCategory = await prisma.expenseCategory.findFirst({
+          where: { id: requestedCategoryId, isActive: true },
+          include: { glAccount: true },
         });
-        if (!ec) {
-          return res.status(400).json({
-            success: false,
-            message: "Invalid categoryId: expense category not found",
-          });
-        }
-        resolvedCategoryName = ec.name;
-      } else if (category != null && String(category).trim() !== "") {
-        resolvedCategoryName = String(category).trim();
+      } else if (requestedCategoryName) {
+        selectedExpenseCategory = await prisma.expenseCategory.findFirst({
+          where: { name: requestedCategoryName, isActive: true },
+          include: { glAccount: true },
+        });
       }
+      if (!selectedExpenseCategory) {
+        const configuredCategories = await prisma.expenseCategory.findMany({
+          where: { isActive: true },
+          orderBy: { name: "asc" },
+          select: { name: true },
+        });
+        const categoryNames = configuredCategories.map((item: any) => item.name);
+        return res.status(400).json({
+          success: false,
+          message: categoryNames.length
+            ? `Invalid category. Must be one of the active configured categories: ${categoryNames.join(", ")}`
+            : "No active expense categories are configured. Ask an Accounting administrator to configure one in Settings > Expense Categories.",
+        });
+      }
+      if (
+        !selectedExpenseCategory.glAccountId ||
+        !selectedExpenseCategory.glAccount?.isActive ||
+        !/expense/i.test(String(selectedExpenseCategory.glAccount?.accountType || ""))
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: `Expense category "${selectedExpenseCategory.name}" must be mapped to an active expense ledger account before it can be used.`,
+        });
+      }
+      resolvedCategoryName = selectedExpenseCategory.name;
 
       if (
         !vendorId ||
@@ -77,23 +121,6 @@ export class ExpenseController {
         });
       }
 
-      const validCategories = [
-        "Salaries and Wages",
-        "Travel and Accommodation",
-        "Operations",
-        "Branding and Marketing",
-        "Office Equipment",
-      ];
-      if (
-        !categoryId &&
-        !validCategories.includes(resolvedCategoryName)
-      ) {
-        return res.status(400).json({
-          success: false,
-          message: `Invalid category. Must be one of: ${validCategories.join(", ")}`,
-        });
-      }
-
       const expenseParams: CreateExpenseParams = {
         vendorId,
         category: resolvedCategoryName,
@@ -107,6 +134,8 @@ export class ExpenseController {
         createdById: req.user!.id,
         // paid from this bank account (its ledger account is credited, and the payment is a cashbook line)
         ...(req.body?.bankId ? { bankId: String(req.body.bankId) } : {}),
+        // a VAT rate chosen on the expense overrides the currency default (Settings > VAT rates)
+        vatRate: req.body?.vatRate != null && req.body.vatRate !== "" && Number(req.body.vatRate) >= 0 && Number(req.body.vatRate) <= 1 ? Number(req.body.vatRate) : undefined,
       } as any;
 
       const expense = await ExpenseService.createExpense(expenseParams);
@@ -327,9 +356,10 @@ export class ExpenseController {
       // Import VATService here to avoid circular dependency
       const { VATService } = await import("../services/VATService");
       await VATService.refreshActiveVatRate().catch(() => undefined);
+      const vatCurrencyId = (req.body?.currencyId || req.query?.currencyId || null) as string | null;
 
       const vatAmount = VATService.isVATEligible(numericAmount, taxable) 
-        ? VATService.calculateVAT(numericAmount) 
+        ? VATService.calculateVAT(numericAmount, vatCurrencyId) 
         : 0;
       const totalAmount = numericAmount + vatAmount;
 
@@ -340,7 +370,7 @@ export class ExpenseController {
           baseAmount: numericAmount,
           vatAmount,
           totalAmount,
-          vatRate: VATService.getVATRate(),
+          vatRate: VATService.getVATRate(vatCurrencyId),
           isTaxable: taxable
         }
       });

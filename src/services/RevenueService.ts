@@ -66,11 +66,12 @@ export class RevenueService {
       // Validate that source and currency exist (categoryId is optional)
       await this.validateRevenueData(sourceId, categoryId, currencyId);
 
-      // Calculate VAT if taxable (as number)
+      // Calculate VAT if taxable (as number), at the document currency's rate (Settings > VAT rates)
+      await VATService.refreshActiveVatRate().catch(() => undefined);
       const vatAmount: number = VATService.isVATEligible(amount, isTaxable)
-        ? VATService.calculateVAT(amount)
+        ? VATService.calculateVAT(amount, currencyId)
         : 0;
-      const totalAmount: number = Number(amount) + Number(vatAmount);
+      const totalAmount: number = Math.round((Number(amount) + Number(vatAmount)) * 100) / 100;
 
       // Create the revenue record (convert to Decimal at DB write)
       const revenue = await prisma.revenue.create({
@@ -281,7 +282,7 @@ export class RevenueService {
           const newIsTaxable = updateData.isTaxable ?? revenue.isTaxable;
           
           vatAmount = VATService.isVATEligible(newAmount, newIsTaxable)
-            ? VATService.calculateVAT(newAmount)
+            ? VATService.calculateVAT(newAmount, (updateData as any).currencyId ?? revenue.currencyId)
             : 0;
           totalAmount = newAmount + vatAmount;
         }
@@ -373,7 +374,7 @@ export class RevenueService {
         
         // Calculate new VAT and total amounts
         const newVatAmount = VATService.isVATEligible(newAmount, newIsTaxable)
-          ? VATService.calculateVAT(newAmount)
+          ? VATService.calculateVAT(newAmount, (updateData as any).currencyId ?? revenue.currencyId)
           : 0;
         const newTotalAmount = newAmount + newVatAmount;
 

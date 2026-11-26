@@ -7,6 +7,7 @@ import { isModulePrivilegedUser, userHasEffectivePermission } from "../config/cf
 import { ProcurementRequisitionApprovalService as Approvals } from "../services/ProcurementRequisitionApprovalService";
 import { ProcurementRequisitionRulesService as Rules, BUDGET_CHECK_MODES } from "../services/ProcurementRequisitionRulesService";
 import { publicErrorMessage } from "../utils/publicErrorMessage";
+import { ProcurementDecisionLogService } from "../services/ProcurementDecisionLogService";
 
 /**
  * SRD §11/§12 requisition endpoints beyond create/submit/approve/reject: return for amendment, comments, authorised
@@ -117,30 +118,61 @@ export class ProcurementRequisitionFlowController {
    */
   static async context(req: Request, res: Response) {
     try {
-      const ids = (Array.isArray(req.body?.ids) ? req.body.ids : []).map(String).slice(0, 120);
+      const ids = [...new Set((Array.isArray(req.body?.ids) ? req.body.ids : []).map(String))].slice(0, 120) as string[];
       const out: Record<string, any> = {};
+      if (!ids.length) return ok(res, out);
+      const user = (req as any).user;
+      const me = uid(req);
       const year = String(new Date().getFullYear());
-      const sharedStaff: { staff?: Promise<any[]> } = {};
-      const one = async (id: string) => {
-        const { r, allowed } = await canSee(req, id);
-        if (!r || !allowed) return;
-        const pr = await prisma.purchaseRequisition.findUnique({ where: { id }, include: { currency: { select: { code: true } } } });
-        const budget = pr.budgetCode ? await Rules.budgetPosition(pr.budgetCode, pr.costCentre, year, pr.id) : null;
-        const plan = pr.planItemId ? await Rules.planLineConsumption(pr.planItemId, pr.id) : null;
-        let delegate = null;
-        if (r.status === "PENDING_APPROVAL") {
-          delegate = await Approvals.delegateCandidates(id, uid(req), sharedStaff).catch(() => null);
-        }
-        // The order(s) raised from this requisition, so the requester can follow it past approval.
-        const pos = await prisma.purchaseOrder.findMany({
-          where: { requisitionId: id },
+      // Batched (UAT 2026-11-26: ~2.3 s for 50 ids with per-requisition reads). Same visibility rule as canSee(), and the
+      // same per-requisition payload, but each table is read once for the whole set.
+      const [prs, myRows] = await Promise.all([
+        prisma.purchaseRequisition.findMany({ where: { id: { in: ids } }, include: { currency: { select: { code: true } } } }),
+        prisma.approval.findMany({ where: { approverId: me, request: { entityId: { in: ids }, stageType: "PURCHASE_REQUISITION" } }, select: { status: true, request: { select: { entityId: true } } } }),
+      ]);
+      const onRoute = new Set(myRows.map((a: any) => a.request.entityId));
+      const iAmPending = new Set(myRows.filter((a: any) => a.status === "PENDING").map((a: any) => a.request.entityId));
+      const privileged = isModulePrivilegedUser(user);
+      let viewAll: boolean | null = null;
+      const canViewAll = async () => {
+        if (viewAll !== null) return viewAll;
+        if (isRequesterScoped(user)) return (viewAll = false);
+        const view = await prisma.user.findUnique({ where: { id: user.id }, select: { role: { select: { permissions: true } } } });
+        const perms = Array.isArray(view?.role?.permissions) ? view.role.permissions : [];
+        return (viewAll = userHasEffectivePermission(user, "procurement.requisitions.view") || perms.some((p: any) => p?.name === "procurement.requisitions.view" && p?.value === true));
+      };
+      const visible: any[] = [];
+      for (const pr of prs) {
+        if (pr.requestedById === user.id || privileged || onRoute.has(pr.id) || (await canViewAll())) visible.push(pr);
+      }
+      const vids = visible.map((p) => p.id);
+      if (!vids.length) return ok(res, out);
+      const [posRows, attRows, decisions] = await Promise.all([
+        prisma.purchaseOrder.findMany({
+          where: { requisitionId: { in: vids } },
           orderBy: { createdAt: "asc" },
-          select: { id: true, poNumber: true, status: true, totalAmount: true, orderDate: true, vendor: { select: { name: true } }, currency: { select: { code: true } } },
-        }).catch(() => []);
+          select: { id: true, requisitionId: true, poNumber: true, status: true, totalAmount: true, orderDate: true, vendor: { select: { name: true } }, currency: { select: { code: true } } },
+        }).catch(() => [] as any[]),
+        prisma.purchaseRequisitionAttachment.findMany({ where: { requisitionId: { in: vids } }, orderBy: { createdAt: "asc" }, select: { id: true, requisitionId: true, fileName: true, fileUrl: true, mimeType: true, fileSizeBytes: true, createdAt: true } }),
+        ProcurementDecisionLogService.listMany("PurchaseRequisition", vids),
+      ]);
+      const group = (rows: any[]) => rows.reduce((m: Map<string, any[]>, r: any) => (m.get(r.requisitionId) ?? m.set(r.requisitionId, []).get(r.requisitionId)!).push(r) && m, new Map<string, any[]>());
+      const posBy = group(posRows);
+      const attBy = group(attRows);
+      const cache = new Map<string, Promise<any>>();
+      const sharedStaff: { staff?: Promise<any[]> } = {};
+      await Promise.all(visible.map(async (pr: any) => {
+        const id = pr.id;
+        const [budget, plan, delegate] = await Promise.all([
+          pr.budgetCode ? Rules.budgetPosition(pr.budgetCode, pr.costCentre, year, pr.id, cache) : null,
+          pr.planItemId ? Rules.planLineConsumption(pr.planItemId, pr.id, cache) : null,
+          // Delegation options only for an approver with an open row on this requisition (others always got null).
+          pr.status === "PENDING_APPROVAL" && iAmPending.has(id) ? Approvals.delegateCandidates(id, me, sharedStaff).catch(() => null) : null,
+        ]);
         out[id] = {
-          purchaseOrders: pos.map((o: any) => ({ id: o.id, poNumber: o.poNumber, status: o.status, totalAmount: Number(o.totalAmount), currency: o.currency?.code ?? null, vendor: o.vendor?.name ?? null, orderDate: o.orderDate ?? null })),
-          decisions: await Approvals.decisions(id),
-          attachments: await prisma.purchaseRequisitionAttachment.findMany({ where: { requisitionId: id }, orderBy: { createdAt: "asc" }, select: { id: true, fileName: true, fileUrl: true, mimeType: true, fileSizeBytes: true, createdAt: true } }),
+          purchaseOrders: (posBy.get(id) ?? []).map((o: any) => ({ id: o.id, poNumber: o.poNumber, status: o.status, totalAmount: Number(o.totalAmount), currency: o.currency?.code ?? null, vendor: o.vendor?.name ?? null, orderDate: o.orderDate ?? null })),
+          decisions: decisions.get(id) ?? [],
+          attachments: (attBy.get(id) ?? []).map(({ requisitionId: _r, ...a }: any) => a),
           position: {
             currency: pr.currency?.code ?? null,
             estimatedTotal: Number(pr.totalAmount),
@@ -149,10 +181,7 @@ export class ProcurementRequisitionFlowController {
           },
           delegate,
         };
-      };
-      // Each id is independent: read them in small parallel batches (sequential reads cost ~130 ms per requisition).
-      const BATCH = 8;
-      for (let i = 0; i < ids.length; i += BATCH) await Promise.all(ids.slice(i, i + BATCH).map(one));
+      }));
       return ok(res, out);
     } catch (e) {
       return fail(res, e, "Failed to load requisition context");

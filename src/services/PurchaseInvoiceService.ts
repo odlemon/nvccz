@@ -18,8 +18,20 @@ import {
 } from "../utils/accountingDocumentNumbers";
 import { userHasEffectivePermission } from "../config/cfoModulePermissions";
 import { configuredChartOfAccountsNumber, COA_KEYS } from "../config/chartOfAccountsMapping";
+import { VendorPaymentReceiptService } from "./VendorPaymentReceiptService";
+import { SettlementDiscountPolicyService, computeSettlementDiscount } from "./SettlementDiscountPolicyService";
 
 const ACCOUNTS_PAYABLE_NO = configuredChartOfAccountsNumber(COA_KEYS.ACCOUNTS_PAYABLE, "2000");
+
+/** Accounts Payable control: the configured account number wins; a name match is only a fallback, ordered so the pick is deterministic. */
+export async function findAccountsPayableAccount() {
+  const exact = await prisma.chartOfAccounts.findFirst({ where: { accountNo: ACCOUNTS_PAYABLE_NO, isActive: true } });
+  if (exact) return exact;
+  return prisma.chartOfAccounts.findFirst({
+    where: { accountName: { contains: "Accounts Payable" }, isActive: true },
+    orderBy: { accountNo: "asc" },
+  });
+}
 const VAT_INPUT_NO = configuredChartOfAccountsNumber(COA_KEYS.VAT_INPUT, "2110");
 
 /** User-facing duplicate vendor bill reference (vendor invoice number) message. */
@@ -62,6 +74,8 @@ export class POVarianceOverrideForbiddenError extends Error {
 }
 
 export interface CreatePurchaseInvoiceParams {
+  /** Document-level VAT rate (decimal) chosen on the bill; overrides the currency default from Settings > VAT rates. */
+  vatRate?: number;
   vendorId: string;
   invoiceDate: Date;
   dueDate?: Date;
@@ -86,6 +100,10 @@ export interface CreatePurchaseInvoiceParams {
   sourceGoodsReceivedNoteId?: string | null;
   /** Phase 2 — attachment ids to link after bill create */
   attachmentIds?: string[];
+  recurringScheduleId?: string | null;
+  recurrenceDate?: Date | null;
+  /** Suggested expense GL copied from a recurring schedule; final choice remains editable at submit. */
+  expenseAccountId?: string | null;
 }
 
 export interface PurchaseInvoiceWithRelations extends PurchaseInvoice {
@@ -161,7 +179,8 @@ export class PurchaseInvoiceService {
       }
     });
     if (existing) {
-      throw new Error(DUPLICATE_VENDOR_BILL_REFERENCE_MESSAGE);
+      // Names the earlier bill so the user can find it; callers recognise the message by its prefix.
+      throw new Error(`${DUPLICATE_VENDOR_BILL_REFERENCE_MESSAGE} (${existing.invoiceNumber}, ${String(existing.status).toLowerCase()}, ${existing.vendorInvoiceReference || reference})`);
     }
   }
 
@@ -205,6 +224,9 @@ export class PurchaseInvoiceService {
         sourcePurchaseOrderId,
         sourceGoodsReceivedNoteId,
         attachmentIds,
+        recurringScheduleId,
+        recurrenceDate,
+        expenseAccountId,
       } = params;
 
       // Validate input
@@ -214,6 +236,14 @@ export class PurchaseInvoiceService {
 
       // Validate vendor and currency
       await this.validateInvoiceData(vendorId, currencyId);
+
+      // Capture the active VAT rate before deriving invoice totals. The browser
+      // may send a stale or zero line rate, so the server owns this calculation.
+      // Default is the bill currency's rate (Settings > VAT rates); a rate chosen on the bill itself overrides it.
+      const docVatRate = Number(params.vatRate);
+      const configuredVatRate = isTaxable
+        ? new Decimal(params.vatRate != null && Number.isFinite(docVatRate) && docVatRate >= 0 && docVatRate <= 1 ? docVatRate : await VATService.rateForCurrency(currencyId))
+        : new Decimal(0);
 
       if (sourcePurchaseOrderId) {
         const srcPo = await prisma.purchaseOrder.findUnique({
@@ -257,11 +287,9 @@ export class PurchaseInvoiceService {
         const quantity = new Decimal(item.quantity);
         const unitPrice = new Decimal(item.unitPrice);
         const itemTotal = quantity.times(unitPrice);
-        const vatRate = item.vatRate ?? (isTaxable ? VATService.getDecimalRate() : 0);
-        const itemVAT = itemTotal.times(new Decimal(vatRate));
+        const vatRate = configuredVatRate;
 
         subtotal = subtotal.add(itemTotal);
-        totalVAT = totalVAT.add(itemVAT);
 
         return {
           itemName: item.itemName,
@@ -270,9 +298,13 @@ export class PurchaseInvoiceService {
           unitPrice: unitPrice,
           totalPrice: itemTotal,
           unit: item.unit || null,
-          vatRate: new Decimal(vatRate)
+          vatRate
         };
       });
+
+      // Match the form preview: calculate invoice VAT on the aggregate subtotal,
+      // then round once to the currency's two decimal places.
+      totalVAT = subtotal.times(configuredVatRate).toDecimalPlaces(2);
 
       const totalAmount = subtotal.add(totalVAT);
 
@@ -314,6 +346,9 @@ export class PurchaseInvoiceService {
               createdById,
               sourcePurchaseOrderId: sourcePurchaseOrderId || null,
               sourceGoodsReceivedNoteId: sourceGoodsReceivedNoteId || null,
+              recurringScheduleId: recurringScheduleId || null,
+              recurrenceDate: recurrenceDate || null,
+              expenseAccountId: expenseAccountId || null,
               items: {
                 create: invoiceItems.map(item => ({
                   itemName: item.itemName,
@@ -390,7 +425,7 @@ export class PurchaseInvoiceService {
 
       return invoice;
     } catch (error: any) {
-      if (error?.message === DUPLICATE_VENDOR_BILL_REFERENCE_MESSAGE) {
+      if (String(error?.message || "").startsWith(DUPLICATE_VENDOR_BILL_REFERENCE_MESSAGE)) {
         throw error;
       }
       throw new Error(`Failed to create purchase invoice: ${error.message}`);
@@ -527,7 +562,10 @@ export class PurchaseInvoiceService {
         },
       });
 
-      return invoice;
+      if (!invoice) return invoice;
+      const { attachPendingPaymentRequests } = await import("./PurchaseInvoicePaymentRequestService");
+      const [withPending] = await attachPendingPaymentRequests([invoice]);
+      return withPending as any;
     } catch (error: any) {
       throw new Error(`Failed to get purchase invoice: ${error.message}`);
     }
@@ -541,7 +579,8 @@ export class PurchaseInvoiceService {
     limit: number = 10,
     status?: string,
     paymentStatus?: string,
-    currencyId?: string
+    currencyId?: string,
+    filters: { vendorId?: string; search?: string; startDate?: Date; endDate?: Date } = {}
   ): Promise<{ invoices: PurchaseInvoiceWithRelations[]; total: number; page: number; totalPages: number }> {
     try {
       const skip = (page - 1) * limit;
@@ -549,12 +588,30 @@ export class PurchaseInvoiceService {
 
       if (status) {
         where.status = status;
+      } else {
+        // a voided bill stays reachable by asking for status VOID, but is not part of the default list
+        where.status = { not: "VOID" };
       }
       if (paymentStatus) {
         where.paymentStatus = paymentStatus;
       }
       if (currencyId) {
         where.currencyId = currencyId;
+      }
+      if (filters.vendorId) where.vendorId = filters.vendorId;
+      const term = filters.search?.trim();
+      if (term) {
+        where.OR = [
+          { invoiceNumber: { contains: term } },
+          { vendorInvoiceReference: { contains: term } },
+          { description: { contains: term } },
+          { vendor: { name: { contains: term } } },
+        ];
+      }
+      if (filters.startDate || filters.endDate) {
+        where.invoiceDate = {};
+        if (filters.startDate) where.invoiceDate.gte = filters.startDate;
+        if (filters.endDate) where.invoiceDate.lte = filters.endDate;
       }
 
       const [invoices, total] = await Promise.all([
@@ -588,8 +645,9 @@ export class PurchaseInvoiceService {
         prisma.purchaseInvoice.count({ where })
       ]);
 
+      const { attachPendingPaymentRequests } = await import("./PurchaseInvoicePaymentRequestService");
       return {
-        invoices,
+        invoices: (await attachPendingPaymentRequests(invoices)) as any,
         total,
         page,
         totalPages: Math.ceil(total / limit)
@@ -600,6 +658,25 @@ export class PurchaseInvoiceService {
   }
 
   /**
+   * Purchase invoice edit lock. Only a DRAFT with no open payment request may be edited; anything submitted, posted,
+   * part-paid, paid or void has hit the general ledger. Throws an error carrying statusCode 409.
+   */
+  static async assertPurchaseInvoiceEditable(invoiceId: string): Promise<void> {
+    const inv = await prisma.purchaseInvoice.findUnique({
+      where: { id: invoiceId },
+      select: { invoiceNumber: true, status: true, paymentRequests: { where: { status: "PENDING" }, select: { id: true }, take: 1 } },
+    });
+    if (!inv) return; // the update itself reports "not found"
+    const status = String(inv.status);
+    const pending = inv.paymentRequests.length > 0;
+    if (status === "DRAFT" && !pending) return;
+    const label = status === "DRAFT" ? "awaiting payment approval" : status === "POSTED" ? "posted" : status === "SUBMITTED" ? "submitted" : status.toLowerCase().replace(/_/g, " ");
+    const err: any = new Error(`Invoice ${inv.invoiceNumber || invoiceId} is ${label} and can no longer be edited. Void it or record a debit note instead.`);
+    err.statusCode = 409;
+    throw err;
+  }
+
+  /**
    * Update purchase invoice
    */
   static async updatePurchaseInvoice(
@@ -607,6 +684,7 @@ export class PurchaseInvoiceService {
     params: Partial<CreatePurchaseInvoiceParams>,
     updatedById: string
   ): Promise<PurchaseInvoiceWithRelations> {
+    await this.assertPurchaseInvoiceEditable(invoiceId);
     try {
       await VATService.refreshActiveVatRate().catch(() => undefined);
       const existingInvoice = await prisma.purchaseInvoice.findUnique({
@@ -640,8 +718,9 @@ export class PurchaseInvoiceService {
           const quantity = new Decimal(item.quantity);
           const unitPrice = new Decimal(item.unitPrice);
           const itemTotal = quantity.times(unitPrice);
-          const vatRate = item.vatRate ?? (isTaxable ? VATService.getDecimalRate() : 0);
-          const itemVAT = itemTotal.times(new Decimal(vatRate));
+          const vatRate = item.vatRate ?? params.vatRate ?? (isTaxable ? VATService.getDecimalRateForCurrency(existingInvoice.currencyId) : 0);
+          // each line's VAT to cents, so the bill total and its journal stay at 2 dp
+          const itemVAT = itemTotal.times(new Decimal(vatRate)).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
 
           subtotal = subtotal.add(itemTotal);
           totalVAT = totalVAT.add(itemVAT);
@@ -666,7 +745,11 @@ export class PurchaseInvoiceService {
       }
 
       // Update other fields (currency is excluded - cannot be changed)
-      if (params.vendorId) updateData.vendorId = params.vendorId;
+      if (params.vendorId) {
+        // Moving a bill to a different vendor: the new vendor must be approved and usable (pending/rejected/inactive are refused).
+        if (params.vendorId !== existingInvoice.vendorId) await VendorGateService.assertApprovedForUse(params.vendorId);
+        updateData.vendorId = params.vendorId;
+      }
       if (params.invoiceDate) updateData.invoiceDate = params.invoiceDate;
       if (params.dueDate !== undefined) updateData.dueDate = params.dueDate;
       // currencyId is explicitly excluded - cannot be changed
@@ -753,7 +836,7 @@ export class PurchaseInvoiceService {
                 unitPrice: new Decimal(item.unitPrice),
                 totalPrice: new Decimal(item.quantity * item.unitPrice),
                 unit: item.unit || null,
-                vatRate: new Decimal(item.vatRate ?? (params.isTaxable ? VATService.getDecimalRate() : 0))
+                vatRate: new Decimal(item.vatRate ?? params.vatRate ?? (params.isTaxable ? VATService.getDecimalRateForCurrency(params.currencyId) : 0))
               }))
             } : undefined
           },
@@ -843,6 +926,53 @@ export class PurchaseInvoiceService {
     }
   }
 
+  /**
+   * Void a purchase invoice. A DRAFT never posted anything, so it is simply retired; a posted, unpaid bill has its
+   * journal voided (a POSTED reversing journal VR-... is written) and its open payment requests cancelled. A bill with
+   * any payment is refused: the payment is reversed first (cashbook void) so cash and the payable stay in step.
+   */
+  static async voidPurchaseInvoice(invoiceId: string, reason: string | undefined, actorId: string): Promise<any> {
+    const fail = (msg: string, statusCode: number): never => { throw Object.assign(new Error(msg), { statusCode }); };
+    const invoice = await prisma.purchaseInvoice.findUnique({
+      where: { id: invoiceId },
+      include: { vendorBillPayments: { select: { id: true } } }
+    }) as any;
+    if (!invoice) return fail("Purchase invoice not found", 404);
+    if (invoice.status === "VOID") return fail("Purchase invoice is already voided", 409);
+    const paid = Number(invoice.paidAmount || 0) > 0.005 || ["PAID", "PARTIALLY_PAID"].includes(String(invoice.paymentStatus)) ||
+      !!invoice.cashbookEntryId || !!invoice.paymentJournalEntryId || (invoice.vendorBillPayments || []).length > 0;
+    if (paid) {
+      return fail(`Invoice ${invoice.invoiceNumber} has payments recorded against it; reverse those payments (void the cashbook entries) before voiding the bill.`, 409);
+    }
+    await PeriodLockService.assertModuleDateOpen({
+      moduleCode: "AP", accountingDate: invoice.invoiceDate, userId: actorId, source: "API", actionType: "VOID_PURCHASE_INVOICE",
+    });
+
+    if (invoice.journalEntryId) {
+      const je = await prisma.journalEntry.findUnique({ where: { id: invoice.journalEntryId }, select: { status: true } });
+      if (je && je.status !== "VOID") {
+        await JournalEntryService.voidJournalEntry(invoice.journalEntryId, actorId, { reason: reason || "Purchase invoice voided" });
+      }
+    }
+    await prisma.purchaseInvoicePaymentRequest.updateMany({
+      where: { invoiceId, status: "PENDING" },
+      data: { status: "CANCELLED", decidedById: actorId, decidedAt: new Date(), openInvoiceKey: null, decisionNote: "Invoice voided" }
+    });
+    const updated = await prisma.purchaseInvoice.update({
+      where: { id: invoiceId },
+      data: {
+        status: "VOID", paymentStatus: "VOID", outstandingAmount: new Decimal(0),
+        notes: [invoice.notes, `VOIDED: ${reason || "no reason given"}`].filter(Boolean).join(" | ")
+      },
+      include: { vendor: true, currency: true, journalEntry: true, items: true }
+    });
+    await AuditService.log({
+      userId: actorId, action: "VOID", entityType: "PurchaseInvoice", entityId: invoiceId,
+      oldValues: invoice, newValues: { status: "VOID", voidReason: reason || null }
+    });
+    return updated;
+  }
+
   private static userCanOverridePoVariance(user: {
     role?: { name?: string | null; permissions?: unknown } | null;
     roleCode?: string | null;
@@ -923,6 +1053,11 @@ export class PurchaseInvoiceService {
        * otherwise they use `invoice.invoiceDate` (legacy behaviour).
        */
       paymentDate?: string;
+      /**
+       * Optional partial payment (invoice currency) for BANK/CASH. Must satisfy 0 < amountPaid < total.
+       * Remainder is credited to Accounts Payable and the invoice becomes PARTIALLY_PAID.
+       */
+      amountPaid?: number;
     },
     processedById: string
   ): Promise<PurchaseInvoiceWithRelations> {
@@ -969,6 +1104,25 @@ export class PurchaseInvoiceService {
         throw new Error("Bank ID is required for BANK payment method");
       }
 
+      // Partial payment (BANK/CASH only): 0 < amountPaid < total
+      let partialPaid: Decimal | null = null;
+      if (submitData.amountPaid !== undefined && submitData.amountPaid !== null) {
+        const partialErr = (msg: string) => Object.assign(new Error(msg), { code: "PARTIAL_PAYMENT_INVALID" });
+        if (submitData.paymentMethod === "CREDIT") {
+          throw partialErr("amountPaid cannot be provided with On Credit; use Bank Transfer or Cash for a partial payment");
+        }
+        const ap = new Decimal(submitData.amountPaid).toDecimalPlaces(2);
+        if (!ap.isFinite() || ap.lte(0)) {
+          throw partialErr("amountPaid must be greater than zero");
+        }
+        if (ap.gte(invoice.totalAmount)) {
+          throw partialErr(
+            `amountPaid (${ap.toFixed(2)}) must be less than the invoice total (${new Decimal(invoice.totalAmount).toFixed(2)}); omit amountPaid to pay in full`
+          );
+        }
+        partialPaid = ap;
+      }
+
       // Get expense account
       const expenseAccount = await prisma.chartOfAccounts.findUnique({
         where: { id: submitData.expenseAccountId }
@@ -982,7 +1136,10 @@ export class PurchaseInvoiceService {
       // Prevent mis-posting vendor payments into payroll expense accounts (5010/5030),
       // which corrupts payroll reporting and KPI rollups.
       const expenseNo = String(expenseAccount.accountNo || "").trim();
-      if (expenseNo === "5010" || expenseNo === "5030") {
+      // Charts number these differently (5010 is Office Supplies in some, payroll in others), so judge by name as well as number.
+      const expenseName = String(expenseAccount.accountName || "");
+      const isPayrollName = /salar|wage|payroll|paye|nssa|pension/i.test(expenseName);
+      if (isPayrollName || (expenseNo === "5030" && !/supplies|stationery|office/i.test(expenseName)) || (expenseNo === "5010" && isPayrollName)) {
         throw new Error(
           `Invalid expense account for purchase invoice payment: ${expenseAccount.accountNo} (${expenseAccount.accountName}). ` +
             "Payroll expense accounts are reserved for payroll journals; choose the correct procurement expense GL."
@@ -999,6 +1156,9 @@ export class PurchaseInvoiceService {
           isActive: true
         }
       });
+      if (invoice.vatAmount.gt(0) && !vatInputAccount) {
+        throw new Error(`VAT Input account (${VAT_INPUT_NO}) is required for a taxable purchase invoice`);
+      }
 
       let journalEntry: any = null;
       let cashbookEntry: any = null;
@@ -1030,15 +1190,7 @@ export class PurchaseInvoiceService {
 
       if (submitData.paymentMethod === "CREDIT") {
         // CREDIT: Create journal entry directly (no cashbook needed)
-        const accountsPayableAccount = await prisma.chartOfAccounts.findFirst({
-          where: {
-            OR: [
-              { accountNo: ACCOUNTS_PAYABLE_NO },
-              { accountName: { contains: "Accounts Payable" } }
-            ],
-            isActive: true
-          }
-        });
+        const accountsPayableAccount = await findAccountsPayableAccount();
 
         if (!accountsPayableAccount) {
           throw new Error(`Accounts Payable account (${ACCOUNTS_PAYABLE_NO}) not found in chart of accounts`);
@@ -1057,7 +1209,7 @@ export class PurchaseInvoiceService {
 
         // Debit VAT Input (if applicable)
         if (invoice.vatAmount.gt(0)) {
-          const vatAccountId = vatInputAccount?.id || submitData.expenseAccountId;
+          const vatAccountId = vatInputAccount!.id;
           journalEntryLines.push({
             chartOfAccountId: vatAccountId,
             debitAmount: invoice.vatAmount,
@@ -1091,6 +1243,7 @@ export class PurchaseInvoiceService {
         // BANK or CASH: Use cashbook to record payment, then create journal entry
         let bankId: string;
         let bankName: string;
+        let cashBankGlAccountId: string | null = null;
 
         if (submitData.paymentMethod === "BANK") {
           const bank = await prisma.bank.findUnique({
@@ -1109,32 +1262,39 @@ export class PurchaseInvoiceService {
           bankId = bank.id;
           bankName = bank.name;
         } else {
-          // CASH - For cash payments, we need a bank account for cashbook entry
-          // But the journal entry will credit Petty Cash GL account (1030), not the bank account
-          // Find a bank account (preferably one named "Cash" or use first available)
+          // CASH does not ask the user to select a bank. Resolve the configured
+          // petty-cash book for this currency; never silently route cash through
+          // an arbitrary operating bank account.
+          const pettyCashAccount = await prisma.chartOfAccounts.findFirst({
+            where: {
+              isActive: true,
+              OR: [
+                { accountNo: "1030" },
+                { accountName: { contains: "Petty Cash" } }
+              ]
+            }
+          });
+          if (!pettyCashAccount) {
+            throw new Error("Petty Cash account (1030) is not configured");
+          }
           const cashBank = await prisma.bank.findFirst({
             where: {
-              name: { contains: "Cash" }
+              isActive: true,
+              currencyId: invoice.currencyId,
+              OR: [
+                { name: { contains: "Cash" } },
+                { glAccountId: pettyCashAccount.id }
+              ]
             },
             include: { glAccount: true }
           });
 
           if (!cashBank) {
-            // Fallback: use first bank account
-            const firstBank = await prisma.bank.findFirst({
-              include: { glAccount: true }
-            });
-
-            if (!firstBank) {
-              throw new Error("No bank account found for cash payment");
-            }
-
-            bankId = firstBank.id;
-            bankName = firstBank.name;
-          } else {
-            bankId = cashBank.id;
-            bankName = cashBank.name;
+            throw new Error(`No petty-cash account is configured for ${invoice.currency.code}; link an active cashbook account to Petty Cash (1030)`);
           }
+          bankId = cashBank.id;
+          bankName = cashBank.name;
+          cashBankGlAccountId = cashBank.glAccount?.id ?? null;
         }
 
         // Create cashbook payment entry
@@ -1144,7 +1304,7 @@ export class PurchaseInvoiceService {
           bankId: bankId,
           transactionDate: bankCashPaymentDate!,
           description: `Purchase Invoice Payment - ${invoice.vendor.name} - ${invoice.invoiceNumber}`,
-          amount: Number(invoice.totalAmount),
+          amount: Number(partialPaid ?? invoice.totalAmount),
           reference: `AP-PAY-${submitData.paymentMethod}-${invoice.invoiceNumber}`,
           counterpartyType: 'GL',
           glAccountId: submitData.expenseAccountId, // This will be used but we'll override journal entry lines
@@ -1179,7 +1339,7 @@ export class PurchaseInvoiceService {
 
           // Debit VAT Input (if applicable)
           if (invoice.vatAmount.gt(0)) {
-            const vatAccountId = vatInputAccount?.id || submitData.expenseAccountId;
+            const vatAccountId = vatInputAccount!.id;
             journalEntryLines.push({
               journalEntryId: cashbookEntry.journalEntryId,
               chartOfAccountId: vatAccountId,
@@ -1208,15 +1368,17 @@ export class PurchaseInvoiceService {
             creditAccountName = bank.glAccount.accountName;
           } else {
             // For CASH: Credit Petty Cash GL account (1030)
-            const cashAccount = await prisma.chartOfAccounts.findFirst({
-              where: {
-                OR: [
-                  { accountNo: "1030" },
-                  { accountName: { contains: "Petty Cash" } }
-                ],
-                isActive: true
-              }
-            });
+            const cashAccount = cashBankGlAccountId
+              ? await prisma.chartOfAccounts.findUnique({ where: { id: cashBankGlAccountId } })
+              : await prisma.chartOfAccounts.findFirst({
+                  where: {
+                    OR: [
+                      { accountNo: "1030" },
+                      { accountName: { contains: "Petty Cash" } }
+                    ],
+                    isActive: true
+                  }
+                });
 
             if (!cashAccount) {
               throw new Error("Petty Cash account (1030) not found in chart of accounts");
@@ -1230,14 +1392,37 @@ export class PurchaseInvoiceService {
             journalEntryId: cashbookEntry.journalEntryId,
             chartOfAccountId: creditAccountId,
             debitAmount: new Decimal(0),
-            creditAmount: invoice.totalAmount,
+            creditAmount: partialPaid ?? invoice.totalAmount,
             description: `${creditAccountName} - ${invoice.vendor.name} - ${invoice.invoiceNumber}`
           });
+
+          if (partialPaid) {
+            // Remainder owed to the vendor goes to Accounts Payable
+            const apAccount = await findAccountsPayableAccount();
+            if (!apAccount) {
+              throw new Error(`Accounts Payable account (${ACCOUNTS_PAYABLE_NO}) not found in chart of accounts`);
+            }
+            journalEntryLines.push({
+              journalEntryId: cashbookEntry.journalEntryId,
+              chartOfAccountId: apAccount.id,
+              debitAmount: new Decimal(0),
+              creditAmount: new Decimal(invoice.totalAmount).minus(partialPaid),
+              description: `Accounts Payable - ${invoice.vendor.name} - ${invoice.invoiceNumber}`
+            });
+          }
 
           // Create the journal entry lines
           await prisma.journalEntryLine.createMany({
             data: journalEntryLines
           });
+
+          if (partialPaid) {
+            // Cashbook created the journal for the cash leg only; journal covers the full invoice.
+            await prisma.journalEntry.update({
+              where: { id: cashbookEntry.journalEntryId },
+              data: { totalAmount: invoice.totalAmount }
+            });
+          }
 
           journalEntry = await prisma.journalEntry.findUnique({
             where: { id: cashbookEntry.journalEntryId }
@@ -1248,14 +1433,31 @@ export class PurchaseInvoiceService {
       }
 
       // Update invoice
+      const paidNow: Decimal =
+        submitData.paymentMethod === "CREDIT" ? new Decimal(0) : (partialPaid ?? new Decimal(invoice.totalAmount));
+      const outstandingNow: Decimal = new Decimal(invoice.totalAmount).minus(paidNow);
+      if (partialPaid && cashbookEntry?.id) {
+        await prisma.purchaseInvoicePayment.create({
+          data: {
+            purchaseInvoiceId: invoice.id,
+            cashbookEntryId: cashbookEntry.id,
+            amount: partialPaid,
+            paymentDate: bankCashPaymentDate!,
+            paymentReference: cashbookEntry.reference || null,
+            notes: "Partial payment at submission",
+            createdById: processedById,
+          },
+        });
+      }
       const updatedInvoice = await prisma.purchaseInvoice.update({
         where: { id: invoiceId },
         data: {
-          status: "POSTED",
+          status: submitData.paymentMethod === "CREDIT" ? "SUBMITTED" : partialPaid ? "POSTED" : "PAID",
           paymentMethod: submitData.paymentMethod,
-          paymentStatus: submitData.paymentMethod === "CREDIT" ? "PENDING" : "PAID",
-          paidAmount: submitData.paymentMethod === "CREDIT" ? new Decimal(0) : invoice.totalAmount,
-          outstandingAmount: submitData.paymentMethod === "CREDIT" ? invoice.totalAmount : new Decimal(0),
+          paymentStatus:
+            submitData.paymentMethod === "CREDIT" ? "PENDING" : partialPaid ? "PARTIALLY_PAID" : "PAID",
+          paidAmount: paidNow,
+          outstandingAmount: outstandingNow,
           paymentDate: bankCashPaymentDate,
           journalEntryId: journalEntry.id,
           cashbookEntryId: cashbookEntry?.id || null
@@ -1293,11 +1495,41 @@ export class PurchaseInvoiceService {
         newValues: updatedInvoice
       });
 
+      // Bank/Cash payment at submit (full or partial) moves money, so the vendor gets a receipt.
+      // On Credit moves none and sends nothing. Best-effort + idempotent: never fails the submit.
+      if (submitData.paymentMethod !== "CREDIT" && cashbookEntry?.id) {
+        try {
+          await VendorPaymentReceiptService.sendForAllocation({
+            deliveryKey: `purchase-invoice:${invoiceId}:cashbook:${cashbookEntry.id}`,
+            vendorId: updatedInvoice.vendorId,
+            vendorName: updatedInvoice.vendor?.name || "Supplier",
+            vendorEmail: updatedInvoice.vendor?.email,
+            invoiceId: updatedInvoice.id,
+            invoiceNumber: updatedInvoice.invoiceNumber,
+            cashbookEntryId: cashbookEntry.id,
+            receiptNumber: `RCP-${updatedInvoice.invoiceNumber}-${cashbookEntry.id.slice(-8).toUpperCase()}`,
+            currencyCode: updatedInvoice.currency?.code || "USD",
+            amountAllocated: Number(paidNow),
+            remainingBalance: Number(outstandingNow),
+            paymentDate: bankCashPaymentDate || new Date(),
+            paymentMethod: submitData.paymentMethod,
+            paymentReference: cashbookEntry.reference || null,
+            journalReference: updatedInvoice.journalEntry?.referenceNumber || null,
+          });
+        } catch (receiptError: any) {
+          console.error("Vendor payment receipt hook failed at submit; invoice remains submitted", {
+            invoice: updatedInvoice.invoiceNumber,
+            message: receiptError?.message,
+          });
+        }
+      }
+
       return updatedInvoice;
     } catch (error: any) {
       if (
         error instanceof POVarianceWarningError ||
-        error instanceof POVarianceOverrideForbiddenError
+        error instanceof POVarianceOverrideForbiddenError ||
+        error?.code === "PARTIAL_PAYMENT_INVALID"
       ) {
         throw error;
       }
@@ -1313,10 +1545,21 @@ export class PurchaseInvoiceService {
     invoiceId: string,
     paymentData: {
       paymentMethod: "BANK" | "CASH";
+      amount: number | string;
       bankId?: string; // Required for BANK payment method
       paymentDate: Date;
       paymentReference?: string;
       notes?: string;
+      /** Settlement discount received from the supplier on this payment (Dr 2000 / Cr Discount Received). `amount` stays the cash paid. */
+      discountAmount?: number | string;
+      /**
+       * Apply the early-payment (settlement) discount policy. `amount` is then the part of the bill being settled
+       * (before discount); the discount is computed from the policy and the payment date, and the cash paid is
+       * amount minus discount. Outside the window the whole amount is paid in cash and no discount is booked.
+       */
+      applySettlementPolicy?: boolean;
+      /** Replaying the same key returns the first payment instead of paying again. */
+      idempotencyKey?: string;
     },
     processedById: string
   ): Promise<PurchaseInvoiceWithRelations> {
@@ -1334,15 +1577,32 @@ export class PurchaseInvoiceService {
         throw new Error("Purchase invoice not found");
       }
 
+      {
+        const { ProcurementAccountingSyncService } = await import("./ProcurementAccountingSyncService");
+        await ProcurementAccountingSyncService.assertHandoffAcceptedForPayment([invoiceId]);
+      }
+
+      const idempotencyKey = paymentData.idempotencyKey ? String(paymentData.idempotencyKey).slice(0, 120) : null;
+      if (idempotencyKey) {
+        const prior = await prisma.purchaseInvoicePayment.findUnique({ where: { idempotencyKey } });
+        if (prior) {
+          if (prior.purchaseInvoiceId !== invoiceId) throw new Error("Idempotency key was already used for a different bill");
+          return (await prisma.purchaseInvoice.findUnique({
+            where: { id: invoiceId },
+            include: { vendor: true, currency: true, journalEntry: true, paymentJournalEntry: true, items: true },
+          })) as any;
+        }
+      }
+
       if (invoice.paymentStatus === "PAID") {
         throw new Error("Invoice is already paid");
       }
 
-      if (invoice.status !== "POSTED") {
+      if (invoice.status !== "SUBMITTED" && invoice.status !== "POSTED") {
         throw new Error("Invoice must be submitted before payment");
       }
 
-      if (invoice.paymentMethod !== "CREDIT") {
+      if (invoice.paymentMethod !== "CREDIT" && invoice.paymentStatus !== "PARTIALLY_PAID") {
         throw new Error("Only CREDIT invoices can be paid. Invoice was submitted with payment method: " + invoice.paymentMethod);
       }
 
@@ -1362,23 +1622,77 @@ export class PurchaseInvoiceService {
         throw new Error("Bank ID is required for BANK payment method");
       }
 
-      // Get the configured Accounts Payable account for the debit.
-      const accountsPayableAccount = await prisma.chartOfAccounts.findFirst({
-        where: {
-          OR: [
-            { accountNo: ACCOUNTS_PAYABLE_NO },
-            { accountName: { contains: "Accounts Payable" } }
-          ],
-          isActive: true
+      const outstandingAmount = new Decimal(invoice.outstandingAmount ?? invoice.totalAmount).toDecimalPlaces(2);
+      let paymentAmount = new Decimal(paymentData.amount).toDecimalPlaces(2);
+      if (!paymentAmount.isFinite() || paymentAmount.lte(0)) {
+        throw new Error("Payment amount must be greater than zero");
+      }
+      // Policy mode: `amount` is the part of the bill settled; the discount and the cash paid come from the policy.
+      let policyQuote: any = null;
+      let policyRow: any = null;
+      if (paymentData.applySettlementPolicy) {
+        if (new Decimal(paymentData.discountAmount ?? 0).gt(0)) {
+          throw new Error("Choose either the settlement policy or a typed discount, not both");
         }
-      });
+        if (paymentAmount.gt(outstandingAmount)) throw new Error("Payment amount cannot exceed the outstanding balance");
+        policyRow = await SettlementDiscountPolicyService.getRaw();
+        policyQuote = computeSettlementDiscount({
+          policy: policyRow,
+          invoiceDate: invoice.invoiceDate,
+          paymentDate: paymentData.paymentDate,
+          settleAmount: paymentAmount,
+          totalAmount: invoice.totalAmount,
+          vatAmount: invoice.vatAmount,
+        });
+        paymentAmount = new Decimal(policyQuote.cashPayable);
+        if (paymentAmount.lte(0)) throw new Error("Payment amount must be greater than zero");
+      }
+      const discountAmount = new Decimal(policyQuote ? policyQuote.discountAmount : (paymentData.discountAmount ?? 0)).toDecimalPlaces(2);
+      if (!discountAmount.isFinite() || discountAmount.lt(0)) {
+        throw new Error("Settlement discount cannot be negative");
+      }
+      /** Cash paid plus discount taken: what this payment settles of the bill. */
+      const settledAmount = paymentAmount.add(discountAmount).toDecimalPlaces(2);
+      if (settledAmount.gt(outstandingAmount)) {
+        throw new Error(
+          discountAmount.gt(0)
+            ? "Payment plus settlement discount cannot exceed the outstanding balance"
+            : "Payment amount cannot exceed the outstanding balance"
+        );
+      }
+      let discountAccount: any = null;
+      let vatInputForDiscount: any = null;
+      const discountVat = new Decimal(policyQuote ? policyQuote.vatPortion : 0).toDecimalPlaces(2);
+      if (discountAmount.gt(0)) {
+        discountAccount = policyRow?.discountAccountId
+          ? await prisma.chartOfAccounts.findFirst({ where: { id: policyRow.discountAccountId, isActive: true } })
+          : await prisma.chartOfAccounts.findFirst({
+              where: { isActive: true, OR: [{ accountNo: process.env.DISCOUNT_RECEIVED_ACCOUNT_NO || "4140" }, { accountName: "Discount Received" }] },
+            });
+        if (!discountAccount) throw new Error(policyRow ? "The settlement discount account is not configured or inactive; set it in Accounting settings" : "Discount Received account (4140) is not configured; add it to the chart of accounts before taking a settlement discount");
+        if (discountVat.gt(0)) {
+          vatInputForDiscount = await prisma.chartOfAccounts.findFirst({
+            where: { isActive: true, OR: [{ accountNo: VAT_INPUT_NO }, { accountName: { contains: "VAT Input" } }] },
+          });
+          if (!vatInputForDiscount) throw new Error(`VAT Input account (${VAT_INPUT_NO}) is required to book the VAT share of a settlement discount`);
+        }
+        await PeriodLockService.assertModuleDateOpen({
+          moduleCode: "AP",
+          accountingDate: paymentData.paymentDate,
+          userId: processedById,
+          source: "API",
+          actionType: "PURCHASE_INVOICE_SETTLEMENT_DISCOUNT",
+        });
+      }
+
+      // Get the configured Accounts Payable account for the debit.
+      const accountsPayableAccount = await findAccountsPayableAccount();
 
       if (!accountsPayableAccount) {
         throw new Error(`Accounts Payable account (${ACCOUNTS_PAYABLE_NO}) not found`);
       }
 
       let bankId: string;
-      let bankName: string;
 
       if (paymentData.paymentMethod === "BANK") {
         // Get bank account
@@ -1390,36 +1704,37 @@ export class PurchaseInvoiceService {
         if (!bank) {
           throw new Error("Bank account not found");
         }
+        if (!bank.glAccount) {
+          throw new Error("Bank account does not have a GL account configured");
+        }
 
         bankId = bank.id;
-        bankName = bank.name;
       } else {
-        // CASH - Find a bank account linked to Petty Cash (1030) or use first available bank
-        // For cash payments, we still need a bank record for cashbook entry
-        // In practice, you might have a "Petty Cash" bank account
+        // CASH uses only the configured petty-cash account for the invoice currency.
+        const pettyCashAccount = await prisma.chartOfAccounts.findFirst({
+          where: {
+            isActive: true,
+            OR: [{ accountNo: "1030" }, { accountName: { contains: "Petty Cash" } }],
+          },
+        });
+        if (!pettyCashAccount) throw new Error("Petty Cash account (1030) is not configured");
         const cashBank = await prisma.bank.findFirst({
           where: {
-            name: { contains: "Cash" }
+            isActive: true,
+            currencyId: invoice.currencyId,
+            OR: [
+              { name: { contains: "Cash" } },
+              { glAccountId: pettyCashAccount.id },
+            ],
           },
           include: { glAccount: true }
         });
 
         if (!cashBank) {
-          // Fallback: use first bank account
-          const firstBank = await prisma.bank.findFirst({
-            include: { glAccount: true }
-          });
-
-          if (!firstBank) {
-            throw new Error("No bank account found for cash payment");
-          }
-
-          bankId = firstBank.id;
-          bankName = firstBank.name;
-        } else {
-          bankId = cashBank.id;
-          bankName = cashBank.name;
+          throw new Error(`No petty-cash account is configured for ${invoice.currency.code}`);
         }
+        if (!cashBank.glAccount) throw new Error("Petty-cash account does not have a GL account configured");
+        bankId = cashBank.id;
       }
 
       // Create cashbook payment entry
@@ -1427,7 +1742,7 @@ export class PurchaseInvoiceService {
         bankId: bankId,
         transactionDate: paymentData.paymentDate,
         description: `Payment for Purchase Invoice ${invoice.invoiceNumber} - ${invoice.vendor.name}`,
-        amount: Number(invoice.outstandingAmount),
+        amount: Number(paymentAmount),
         reference: paymentData.paymentReference || `PAY-${invoice.invoiceNumber}`,
         counterpartyType: 'GL',
         glAccountId: accountsPayableAccount.id, // Debit Accounts Payable
@@ -1441,41 +1756,99 @@ export class PurchaseInvoiceService {
       const paymentJeId = cashbookResult.transaction.journalEntryId ?? null;
 
       // Update invoice payment status
-      const paymentAmount = invoice.outstandingAmount;
-      const updatedInvoice = await prisma.purchaseInvoice.update({
-        where: { id: invoiceId },
-        data: {
-          paymentStatus: paymentAmount.gte(invoice.totalAmount) ? "PAID" : "PARTIALLY_PAID",
-          paidAmount: invoice.paidAmount.add(paymentAmount),
-          outstandingAmount: invoice.outstandingAmount.minus(paymentAmount),
-          paymentDate: paymentData.paymentDate,
-          paymentReference: paymentData.paymentReference || null,
-          cashbookEntryId: cashbookResult.transaction.id,
-          ...(paymentJeId ? { paymentJournalEntryId: paymentJeId } : {}),
-          notes: paymentData.notes || invoice.notes
-        },
-        include: {
-          vendor: true,
-          currency: true,
-          journalEntry: {
-            select: {
-              id: true,
-              referenceNumber: true,
-              status: true,
-              ...prismaJournalEntryRateSelect
-            }
-          },
-          paymentJournalEntry: {
-            select: {
-              id: true,
-              referenceNumber: true,
-              status: true,
-              ...prismaJournalEntryRateSelect
-            }
-          },
-          items: true
+      const newOutstandingAmount = outstandingAmount.minus(settledAmount).toDecimalPlaces(2);
+      const paidFully = newOutstandingAmount.lte(0);
+      const updatedInvoice = await prisma.$transaction(async (tx) => {
+        if (discountAmount.gt(0)) {
+          // The discount is its own journal (never bank cash): Dr Accounts Payable / Cr Discount Received, POSTED with the payment.
+          const discountJe = await assignNextAuditIdAndCreateJournal(tx, {
+            transactionDate: paymentData.paymentDate,
+            referenceNumber: `DISC-${invoice.invoiceNumber}-${cashbookResult.transaction.id.slice(-6).toUpperCase()}`,
+            description: `Settlement discount received - ${invoice.vendor.name} - ${invoice.invoiceNumber}`.slice(0, 250),
+            totalAmount: discountAmount,
+            currencyId: invoice.currencyId,
+            status: "POSTED",
+            createdById: processedById,
+          }, { source: "API" });
+          await tx.journalEntryLine.createMany({
+            data: [
+              { journalEntryId: discountJe.id, chartOfAccountId: accountsPayableAccount.id, debitAmount: discountAmount, creditAmount: new Decimal(0), description: `Accounts Payable - settlement discount - ${invoice.vendor.name} - ${invoice.invoiceNumber}` },
+              { journalEntryId: discountJe.id, chartOfAccountId: discountAccount.id, debitAmount: new Decimal(0), creditAmount: discountAmount.minus(discountVat), description: `Discount received - ${invoice.invoiceNumber}` },
+              ...(discountVat.gt(0)
+                ? [{ journalEntryId: discountJe.id, chartOfAccountId: vatInputForDiscount.id, debitAmount: new Decimal(0), creditAmount: discountVat, description: `Input VAT reversed on settlement discount - ${invoice.invoiceNumber}` }]
+                : []),
+            ],
+          });
+          await tx.purchaseInvoiceSettlementDiscount.create({
+            data: {
+              purchaseInvoiceId: invoice.id,
+              cashbookEntryId: cashbookResult.transaction.id,
+              journalEntryId: discountJe.id,
+              amount: discountAmount,
+              cashPaid: paymentAmount,
+              paymentDate: paymentData.paymentDate,
+              notes: paymentData.notes || null,
+              createdById: processedById,
+              source: policyQuote ? "POLICY" : "MANUAL",
+              vatAmount: discountVat,
+              termsLabel: policyQuote ? policyQuote.termsLabel : null,
+            },
+          });
         }
+        await tx.purchaseInvoicePayment.create({
+          data: {
+            purchaseInvoiceId: invoice.id,
+            cashbookEntryId: cashbookResult.transaction.id,
+            idempotencyKey,
+            amount: paymentAmount,
+            paymentDate: paymentData.paymentDate,
+            paymentReference: paymentData.paymentReference || cashbookResult.transaction.reference || null,
+            notes: paymentData.notes || null,
+            createdById: processedById,
+          },
+        });
+        return tx.purchaseInvoice.update({
+          where: { id: invoiceId },
+          data: {
+            status: paidFully ? "PAID" : "POSTED",
+            paymentStatus: paidFully ? "PAID" : "PARTIALLY_PAID",
+            paidAmount: invoice.paidAmount.add(settledAmount),
+            outstandingAmount: paidFully ? new Decimal(0) : newOutstandingAmount,
+            paymentDate: paymentData.paymentDate,
+            paymentReference: paymentData.paymentReference || null,
+            cashbookEntryId: cashbookResult.transaction.id,
+            ...(paymentJeId ? { paymentJournalEntryId: paymentJeId } : {}),
+            notes: paymentData.notes || invoice.notes
+          },
+          include: {
+            vendor: true,
+            currency: true,
+            journalEntry: {
+              select: {
+                id: true,
+                referenceNumber: true,
+                status: true,
+                ...prismaJournalEntryRateSelect
+              }
+            },
+            paymentJournalEntry: {
+              select: {
+                id: true,
+                referenceNumber: true,
+                status: true,
+                ...prismaJournalEntryRateSelect
+              }
+            },
+            items: true
+          }
+        });
       });
+
+      // A bill that came from a Procurement invoice marks that invoice Paid (no posting, idempotent).
+      try {
+        const { ProcurementAccountingSyncService } = await import("./ProcurementAccountingSyncService");
+        await ProcurementAccountingSyncService.markProcurementInvoicePaidFromBill(invoiceId, processedById);
+      } catch { /* best-effort */ }
 
       // Audit log
       await AuditService.log({
@@ -1484,7 +1857,27 @@ export class PurchaseInvoiceService {
         entityType: "PurchaseInvoice",
         entityId: invoiceId,
         oldValues: invoice,
-        newValues: updatedInvoice
+        newValues: discountAmount.gt(0) ? { ...updatedInvoice, settlementDiscount: Number(discountAmount), cashPaid: Number(paymentAmount) } : updatedInvoice
+      });
+
+      // The cashbook helper has posted the payment journal and the invoice update is
+      // committed. Email is best-effort and idempotent; it cannot roll back the payment.
+      await VendorPaymentReceiptService.sendForAllocation({
+        deliveryKey: `purchase-invoice:${invoiceId}:cashbook:${cashbookResult.transaction.id}`,
+        vendorId: updatedInvoice.vendorId,
+        vendorName: updatedInvoice.vendor?.name || "Supplier",
+        vendorEmail: updatedInvoice.vendor?.email,
+        invoiceId: updatedInvoice.id,
+        invoiceNumber: updatedInvoice.invoiceNumber,
+        cashbookEntryId: cashbookResult.transaction.id,
+        receiptNumber: `RCP-${updatedInvoice.invoiceNumber}-${cashbookResult.transaction.id.slice(-8).toUpperCase()}`,
+        currencyCode: updatedInvoice.currency?.code || "USD",
+        amountAllocated: Number(paymentAmount),
+        remainingBalance: Number(updatedInvoice.outstandingAmount || 0),
+        paymentDate: paymentData.paymentDate,
+        paymentMethod: paymentData.paymentMethod,
+        paymentReference: paymentData.paymentReference || cashbookResult.transaction.reference || null,
+        journalReference: updatedInvoice.paymentJournalEntry?.referenceNumber || cashbookResult.journalEntry?.referenceNumber || null,
       });
 
       return updatedInvoice;
@@ -1505,6 +1898,15 @@ export class PurchaseInvoiceService {
       paymentDate: Date;
       paymentReference?: string;
       notes?: string;
+      /** Optional partial allocation: invoiceId -> amount to settle (0 < amount <= outstanding). Omitted = pay each bill in full. */
+      allocations?: Record<string, number>;
+      /**
+       * Apply the early-payment policy to EACH bill on its own bill date, VAT split and window: the allocation (or the
+       * outstanding balance) is the part of the bill settled, the discount comes off it, and only the cash leaves the bank.
+       */
+      applySettlementPolicy?: boolean;
+      /** Same key twice posts nothing the second time. Stored per bill as key:invoiceId. */
+      idempotencyKey?: string;
     },
     processedById: string
   ): Promise<{
@@ -1520,6 +1922,17 @@ export class PurchaseInvoiceService {
     }
     if (ids.length > 100) {
       throw new Error("Maximum 100 invoices per batch");
+    }
+    const batchKey = paymentData.idempotencyKey ? String(paymentData.idempotencyKey).slice(0, 100) : null;
+    if (batchKey) {
+      const prior = await prisma.purchaseInvoicePayment.findMany({ where: { idempotencyKey: { in: ids.map((i) => `${batchKey}:${i}`) } } });
+      if (prior.length) {
+        if (prior.length !== ids.length) throw new Error("Idempotency key was already used for a different batch");
+        const entryId = prior[0].cashbookEntryId;
+        const entry = await prisma.cashbookEntry.findUnique({ where: { id: entryId }, select: { id: true, journalEntryId: true, reference: true, amount: true } });
+        const invs = await prisma.purchaseInvoice.findMany({ where: { id: { in: ids } }, include: { vendor: true, currency: true, journalEntry: true, items: true } });
+        return { cashbookEntryId: entryId, journalEntryId: entry?.journalEntryId as any, batchReference: entry?.reference as any, totalAmount: new Decimal(entry?.amount ?? 0).toFixed(2), invoices: invs as any, alreadyProcessed: true } as any;
+      }
     }
 
     if (!["BANK", "CASH"].includes(paymentData.paymentMethod)) {
@@ -1542,13 +1955,17 @@ export class PurchaseInvoiceService {
     if (invoices.length !== ids.length) {
       throw new Error("One or more purchase invoices were not found");
     }
+    {
+      const { ProcurementAccountingSyncService } = await import("./ProcurementAccountingSyncService");
+      await ProcurementAccountingSyncService.assertHandoffAcceptedForPayment(ids);
+    }
 
     const currencyId = invoices[0].currencyId;
     for (const inv of invoices) {
       if (inv.paymentStatus === "PAID") {
         throw new Error(`Invoice ${inv.invoiceNumber} is already paid`);
       }
-      if (inv.status !== "POSTED") {
+      if (inv.status !== "POSTED" && inv.status !== "SUBMITTED") {
         throw new Error(`Invoice ${inv.invoiceNumber} must be submitted before payment`);
       }
       if (inv.paymentMethod !== "CREDIT") {
@@ -1574,12 +1991,7 @@ export class PurchaseInvoiceService {
       await assertPurchaseInvoicePaymentAllowedForSuite06(inv.id);
     }
 
-    const accountsPayableAccount = await prisma.chartOfAccounts.findFirst({
-      where: {
-        OR: [{ accountNo: ACCOUNTS_PAYABLE_NO }, { accountName: { contains: "Accounts Payable" } }],
-        isActive: true,
-      },
-    });
+    const accountsPayableAccount = await findAccountsPayableAccount();
     if (!accountsPayableAccount) {
       throw new Error("Accounts Payable account (2000) not found");
     }
@@ -1625,11 +2037,57 @@ export class PurchaseInvoiceService {
       throw new Error("Bank account not found or has no GL account");
     }
 
+    const allocFor = (inv: any): Decimal => {
+      const asked = paymentData.allocations?.[inv.id];
+      if (asked === undefined || asked === null) return new Decimal(inv.outstandingAmount);
+      const amt = new Decimal(Number(asked).toFixed(2));
+      if (!(amt.gt(0))) throw new Error(`Allocation for ${inv.invoiceNumber} must be greater than zero`);
+      if (amt.gt(new Decimal(inv.outstandingAmount).add(0.005))) {
+        throw new Error(`Allocation for ${inv.invoiceNumber} (${amt.toFixed(2)}) exceeds its outstanding amount (${new Decimal(inv.outstandingAmount).toFixed(2)})`);
+      }
+      return amt;
+    };
+    if (paymentData.allocations) {
+      const unknown = Object.keys(paymentData.allocations).filter((k) => !ids.includes(k));
+      if (unknown.length) throw new Error("Allocations reference invoices that are not part of this payment");
+    }
     let total = new Decimal(0);
     for (const inv of invoices) {
-      total = total.add(inv.outstandingAmount);
+      total = total.add(allocFor(inv));
     }
-    const totalDec = new Decimal(total.toFixed(2));
+    // Policy mode: each bill's discount is computed on its own bill date/VAT; settleOf is what each bill settles, cashOf what leaves the bank.
+    const quoteById = new Map<string, any>();
+    let batchPolicyRow: any = null;
+    let batchDiscountAccount: any = null;
+    let batchVatInput: any = null;
+    if (paymentData.applySettlementPolicy) {
+      batchPolicyRow = await SettlementDiscountPolicyService.getRaw();
+      for (const inv of invoices) {
+        const q = computeSettlementDiscount({
+          policy: batchPolicyRow,
+          invoiceDate: inv.invoiceDate,
+          paymentDate: paymentData.paymentDate,
+          settleAmount: allocFor(inv),
+          totalAmount: inv.totalAmount,
+          vatAmount: inv.vatAmount,
+        });
+        if (new Decimal(q.cashPayable).lte(0)) throw new Error(`Payment amount for ${inv.invoiceNumber} must be greater than zero`);
+        quoteById.set(inv.id, q);
+      }
+      const anyDiscount = [...quoteById.values()].some((q) => q.discountAmount > 0);
+      if (anyDiscount) {
+        batchDiscountAccount = batchPolicyRow?.discountAccountId ? await prisma.chartOfAccounts.findFirst({ where: { id: batchPolicyRow.discountAccountId, isActive: true } }) : null;
+        if (!batchDiscountAccount) throw new Error("The settlement discount account is not configured or inactive; set it in Accounting settings");
+        if ([...quoteById.values()].some((q) => q.vatPortion > 0)) {
+          batchVatInput = await prisma.chartOfAccounts.findFirst({ where: { isActive: true, OR: [{ accountNo: VAT_INPUT_NO }, { accountName: { contains: "VAT Input" } }] } });
+          if (!batchVatInput) throw new Error(`VAT Input account (${VAT_INPUT_NO}) is required to book the VAT share of a settlement discount`);
+        }
+        await PeriodLockService.assertModuleDateOpen({ moduleCode: "AP", accountingDate: paymentData.paymentDate, userId: processedById, source: "API", actionType: "PURCHASE_INVOICE_SETTLEMENT_DISCOUNT" });
+      }
+    }
+    const cashOf = (inv: any): Decimal => (quoteById.has(inv.id) ? new Decimal(quoteById.get(inv.id).cashPayable) : allocFor(inv)).toDecimalPlaces(2);
+    const settleOf = (inv: any): Decimal => allocFor(inv).toDecimalPlaces(2);
+    const totalDec = invoices.reduce((t, inv) => t.add(cashOf(inv)), new Decimal(0)).toDecimalPlaces(2);
 
     const batchRef =
       paymentData.paymentReference || `BATCH-PAY-${Date.now()}`;
@@ -1703,11 +2161,49 @@ export class PurchaseInvoiceService {
 
         const updatedInvoices: PurchaseInvoiceWithRelations[] = [];
         for (const inv of invoices) {
-          const payAmt = inv.outstandingAmount;
+          const settleAmt = settleOf(inv);
+          const payAmt = cashOf(inv);
+          const q = quoteById.get(inv.id);
+          if (q && q.discountAmount > 0) {
+            const dAmt = new Decimal(q.discountAmount);
+            const dVat = new Decimal(q.vatPortion);
+            const dje = await assignNextAuditIdAndCreateJournal(tx, {
+              transactionDate: paymentData.paymentDate,
+              referenceNumber: `DISC-${inv.invoiceNumber}-${cashbookRow.id.slice(-6).toUpperCase()}`,
+              description: `Settlement discount received - ${inv.vendor.name} - ${inv.invoiceNumber}`.slice(0, 250),
+              totalAmount: dAmt,
+              currencyId: inv.currencyId,
+              status: "POSTED",
+              createdById: processedById,
+            }, { source: "API" });
+            await tx.journalEntryLine.createMany({
+              data: [
+                { journalEntryId: dje.id, chartOfAccountId: accountsPayableAccount.id, debitAmount: dAmt, creditAmount: new Decimal(0), description: `Accounts Payable - settlement discount - ${inv.vendor.name} - ${inv.invoiceNumber}`.slice(0, 500) },
+                { journalEntryId: dje.id, chartOfAccountId: batchDiscountAccount.id, debitAmount: new Decimal(0), creditAmount: dAmt.minus(dVat), description: `Discount received - ${inv.invoiceNumber}` },
+                ...(dVat.gt(0) ? [{ journalEntryId: dje.id, chartOfAccountId: batchVatInput.id, debitAmount: new Decimal(0), creditAmount: dVat, description: `Input VAT reversed on settlement discount - ${inv.invoiceNumber}` }] : []),
+              ],
+            });
+            await tx.purchaseInvoiceSettlementDiscount.create({
+              data: {
+                purchaseInvoiceId: inv.id,
+                cashbookEntryId: cashbookRow.id,
+                journalEntryId: dje.id,
+                amount: dAmt,
+                cashPaid: payAmt,
+                paymentDate: paymentData.paymentDate,
+                notes: paymentData.notes ?? null,
+                createdById: processedById,
+                source: "POLICY",
+                vatAmount: dVat,
+                termsLabel: q.termsLabel,
+              },
+            });
+          }
           await tx.purchaseInvoicePayment.create({
             data: {
               purchaseInvoiceId: inv.id,
               cashbookEntryId: cashbookRow.id,
+              idempotencyKey: batchKey ? `${batchKey}:${inv.id}` : null,
               amount: payAmt,
               paymentDate: paymentData.paymentDate,
               paymentReference: batchRef,
@@ -1715,12 +2211,13 @@ export class PurchaseInvoiceService {
               createdById: processedById,
             },
           });
-          const newPaid = inv.paidAmount.add(payAmt);
-          const newOutstanding = inv.outstandingAmount.minus(payAmt);
+          const newPaid = inv.paidAmount.add(settleAmt);
+          const newOutstanding = inv.outstandingAmount.minus(settleAmt);
           const paidFully = newOutstanding.abs().lt(0.005) || newOutstanding.lte(0);
           const updated = await tx.purchaseInvoice.update({
             where: { id: inv.id },
             data: {
+              ...(paidFully ? { status: "PAID" } : {}),
               paymentStatus: paidFully ? "PAID" : "PARTIALLY_PAID",
               paidAmount: newPaid,
               outstandingAmount: paidFully ? new Decimal(0) : newOutstanding,
@@ -1765,6 +2262,10 @@ export class PurchaseInvoiceService {
     );
 
     for (const inv of result.invoices) {
+      try {
+        const { ProcurementAccountingSyncService } = await import("./ProcurementAccountingSyncService");
+        await ProcurementAccountingSyncService.markProcurementInvoicePaidFromBill(inv.id, processedById);
+      } catch { /* best-effort */ }
       await AuditService.log({
         userId: processedById,
         action: "UPDATE",
@@ -1781,6 +2282,37 @@ export class PurchaseInvoiceService {
       });
     }
 
+    // A batch has one posted bank movement but one invoice allocation/receipt per bill.
+    // Read the committed allocation rows so the email amount and idempotency key are exact.
+    const allocations = await prisma.purchaseInvoicePayment.findMany({
+      where: { cashbookEntryId: result.cashbookEntryId },
+      include: {
+        purchaseInvoice: { include: { vendor: true, currency: true } },
+        cashbookEntry: { include: { journalEntry: { select: { referenceNumber: true, status: true } } } },
+      },
+      orderBy: { createdAt: "asc" },
+    });
+    for (const allocation of allocations) {
+      const inv = allocation.purchaseInvoice;
+      await VendorPaymentReceiptService.sendForAllocation({
+        deliveryKey: `purchase-invoice-allocation:${allocation.id}`,
+        vendorId: inv.vendorId,
+        vendorName: inv.vendor?.name || "Supplier",
+        vendorEmail: inv.vendor?.email,
+        invoiceId: inv.id,
+        invoiceNumber: inv.invoiceNumber,
+        cashbookEntryId: allocation.cashbookEntryId,
+        receiptNumber: `RCP-${inv.invoiceNumber}-${allocation.id.slice(-8).toUpperCase()}`,
+        currencyCode: inv.currency?.code || "USD",
+        amountAllocated: Number(allocation.amount),
+        remainingBalance: Number(inv.outstandingAmount || 0),
+        paymentDate: allocation.paymentDate,
+        paymentMethod: paymentData.paymentMethod,
+        paymentReference: allocation.paymentReference || result.batchReference,
+        journalReference: allocation.cashbookEntry?.journalEntry?.referenceNumber || result.journalEntryId,
+      });
+    }
+
     return {
       cashbookEntryId: result.cashbookEntryId,
       journalEntryId: result.journalEntryId,
@@ -1793,11 +2325,14 @@ export class PurchaseInvoiceService {
   /**
    * Get all expense accounts from chart of accounts
    */
-  static async getExpenseAccounts(): Promise<any[]> {
+  static async getExpenseAccounts(options: { includeFixedAssets?: boolean } = {}): Promise<any[]> {
     try {
       const expenseAccounts = await prisma.chartOfAccounts.findMany({
         where: {
-          accountType: "Expense",
+          // a bill can also buy a fixed asset: its cost account is a Fixed Asset account (the caller sets the contra accumulated depreciation account aside)
+          ...(options.includeFixedAssets
+            ? { OR: [{ accountType: "Expense" }, { accountType: "Fixed Asset" }] }
+            : { accountType: "Expense" }),
           isActive: true
         },
         orderBy: [

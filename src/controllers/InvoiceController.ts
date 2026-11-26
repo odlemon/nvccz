@@ -5,7 +5,8 @@ import { InvoiceService, CreateInvoiceParams } from "../services/InvoiceService"
 import { DebtorsAgeAnalysisService } from "../services/DebtorsAgeAnalysisService";
 import { ResponseHelper } from "../utils/responseHelper";
 import { logger } from "../utils/logger";
-import { parseDate } from "../utils/dateHelper";
+import { parseDate, toRangeBound } from "../utils/dateHelper";
+import { InvoiceReceiptService } from "../services/InvoiceReceiptService";
 
 export class InvoiceController {
   /**
@@ -28,10 +29,10 @@ export class InvoiceController {
 
       // Validate required fields with specifics
       const missing: string[] = [];
-      if (!customerId) missing.push("customerId");
-      if (!currencyId) missing.push("currencyId");
-      if (!invoiceDate) missing.push("invoiceDate");
-      if (!items || !Array.isArray(items) || items.length === 0) missing.push("items");
+      if (!customerId) missing.push("customer");
+      if (!currencyId) missing.push("currency");
+      if (!invoiceDate) missing.push("invoice date");
+      if (!items || !Array.isArray(items) || items.length === 0) missing.push("at least one invoice item");
 
       if (missing.length) {
         ResponseHelper.badRequest(
@@ -39,6 +40,26 @@ export class InvoiceController {
           `Missing required fields: ${missing.join(", ")}`,
           JSON.stringify({ missingFields: missing })
         );
+        return;
+      }
+
+      // Per-item messages name the item and the field, e.g. "Item 2: description is required."
+      const itemProblems: string[] = [];
+      items.forEach((item: any, idx: number) => {
+        const problems: string[] = [];
+        if (!String(item?.description ?? "").trim()) problems.push("description is required");
+        const qty = Number(item?.quantity ?? 1);
+        if (!Number.isFinite(qty) || qty <= 0) problems.push("quantity must be greater than 0");
+        const price = Number(item?.unitPrice ?? item?.amount);
+        if (!Number.isFinite(price) || price <= 0) problems.push("unit price must be greater than 0");
+        if (problems.length) itemProblems.push(`Item ${idx + 1}: ${problems.join("; ")}.`);
+      });
+      if (itemProblems.length) {
+        ResponseHelper.badRequest(res, itemProblems.join(" "));
+        return;
+      }
+      if (dueDate && invoiceDate && String(dueDate).slice(0, 10) < String(invoiceDate).slice(0, 10)) {
+        ResponseHelper.badRequest(res, "Due date cannot be before the invoice date.");
         return;
       }
 
@@ -81,6 +102,8 @@ export class InvoiceController {
         isTaxable: Boolean(isTaxable),
         createdById,
         dueDate: dueDate ? parseDate(dueDate) : null,
+        // a VAT rate chosen on the invoice overrides the currency default (Settings > VAT rates)
+        vatRate: req.body?.vatRate != null && req.body.vatRate !== "" && Number(req.body.vatRate) >= 0 && Number(req.body.vatRate) <= 1 ? Number(req.body.vatRate) : undefined,
       };
 
       const invoice = await InvoiceService.createInvoice(invoiceParams);
@@ -95,7 +118,7 @@ export class InvoiceController {
       ResponseHelper.success(res, "Invoice created successfully", invoice, 201);
     } catch (error: any) {
       logger.error("Error creating invoice", { error: error.message });
-      ResponseHelper.error(res, `Failed to create invoice: ${error.message}`, undefined, 500);
+      ResponseHelper.error(res, `Failed to create invoice: ${error.message}`, undefined, error?.statusCode || 500);
     }
   }
 
@@ -130,6 +153,29 @@ export class InvoiceController {
   /**
    * Get invoices with filtering and pagination
    */
+  /** Stored USD to base-currency rate in force on a given date (latest rate dated on or before it). */
+  static async getRateForDate(req: AuthRequest, res: Response): Promise<void> {
+    try {
+      const date = String(req.query.date || "");
+      if (!date || Number.isNaN(new Date(date).getTime())) {
+        ResponseHelper.error(res, "A valid date is required", undefined, 400);
+        return;
+      }
+      const { readStoredAccountingAskDetail } = await import("../services/UsdZwgRateResolver");
+      const { prisma } = await import("../utils/database");
+      const detail = await readStoredAccountingAskDetail(prisma as any, date);
+      ResponseHelper.success(res, "Rate resolved", {
+        date,
+        rate: detail?.rate ?? null,
+        rateDate: detail ? detail.rateDate.toISOString().slice(0, 10) : null,
+        source: detail?.source ?? null,
+        exactDate: detail ? detail.rateDate.toISOString().slice(0, 10) === new Date(date).toISOString().slice(0, 10) : false,
+      });
+    } catch (error: any) {
+      ResponseHelper.error(res, error?.message || "Failed to resolve rate", undefined, 500);
+    }
+  }
+
   static async getInvoices(req: AuthRequest, res: Response): Promise<void> {
     try {
       const {
@@ -148,11 +194,15 @@ export class InvoiceController {
         limit: Number(limit),
         customerId: customerId as string,
         currencyId: currencyId as string,
-        startDate: startDate ? new Date(startDate as string) : undefined,
-        endDate: endDate ? new Date(endDate as string) : undefined,
+        startDate: toRangeBound(startDate, "start"),
+        endDate: toRangeBound(endDate, "end"),
         status: status as string,
         search: search as string
       };
+      if (params.startDate && params.endDate && params.endDate < params.startDate) {
+        ResponseHelper.error(res, "End date must be on or after the start date", undefined, 400);
+        return;
+      }
 
       const result = await InvoiceService.getInvoices(params);
       // Ensure each invoice in list includes auto-generated invoiceNumber
@@ -206,6 +256,10 @@ export class InvoiceController {
 
       ResponseHelper.success(res, "Invoice updated successfully", updatedInvoice);
     } catch (error: any) {
+      if (error?.statusCode === 409) {
+        ResponseHelper.conflict(res, error.message);
+        return;
+      }
       logger.error("Error updating invoice", { error: error.message });
       ResponseHelper.error(res, `Failed to update invoice: ${error.message}`, undefined, 500);
     }
@@ -290,6 +344,54 @@ export class InvoiceController {
   }
 
   /**
+   * Submit a draft invoice (DRAFT -> SENT) and optionally receive payment now (Bank Transfer / Cash, full or partial).
+   * POST /api/accounting/invoices/:id/submit
+   */
+  static async submitInvoice(req: AuthRequest, res: Response): Promise<void> {
+    try {
+      const invoice: any = await InvoiceReceiptService.submitInvoice(req.params.id, req.body || {}, (req as any).user);
+      if (invoice?.approvalRequested) {
+        ResponseHelper.success(res, "Sent for approval", { ...invoice, approvalRequired: true });
+        return;
+      }
+      ResponseHelper.success(res, "Invoice submitted successfully", invoice);
+    } catch (error: any) {
+      logger.error("Error submitting invoice", { error: error.message });
+      ResponseHelper.error(res, error.message, undefined, error?.statusCode || 500);
+    }
+  }
+
+  /**
+   * An approver returns a draft that is awaiting approval to its requester (reason required).
+   * POST /api/accounting/invoices/:id/return-to-requester
+   */
+  static async returnToRequester(req: AuthRequest, res: Response): Promise<void> {
+    try {
+      const invoice = await InvoiceReceiptService.returnToRequester(req.params.id, req.body?.note ?? req.body?.reason, (req as any).user);
+      ResponseHelper.success(res, "Invoice returned to requester", invoice);
+    } catch (error: any) {
+      logger.error("Error returning invoice to requester", { error: error.message });
+      ResponseHelper.error(res, error.message, undefined, error?.statusCode || 500);
+    }
+  }
+
+  /**
+   * Record a customer receipt (full or partial) against the outstanding balance of a submitted invoice.
+   * POST /api/accounting/invoices/:id/receipts
+   */
+  static async recordReceipt(req: AuthRequest, res: Response): Promise<void> {
+    try {
+      const body = { ...(req.body || {}) };
+      if (!body.idempotencyKey && req.headers["idempotency-key"]) body.idempotencyKey = String(req.headers["idempotency-key"]);
+      const invoice = await InvoiceReceiptService.recordReceipt(req.params.id, body, (req as any).user);
+      ResponseHelper.success(res, "Receipt recorded successfully", invoice, 201);
+    } catch (error: any) {
+      logger.error("Error recording invoice receipt", { error: error.message });
+      ResponseHelper.error(res, error.message, undefined, error?.statusCode || 500);
+    }
+  }
+
+  /**
    * Record invoice payment (SENT or PARTIALLY_PAID -> PAID or PARTIALLY_PAID when same currency).
    */
   static async markAsPaid(req: AuthRequest, res: Response): Promise<void> {
@@ -361,7 +463,7 @@ export class InvoiceController {
       ResponseHelper.success(res, "Invoice voided successfully", invoice);
     } catch (error: any) {
       logger.error("Error voiding invoice", { error: error.message });
-      ResponseHelper.error(res, `Failed to void invoice: ${error.message}`, undefined, 500);
+      ResponseHelper.error(res, error.message, undefined, Number(error.statusCode) || 500);
     }
   }
 
@@ -373,7 +475,8 @@ export class InvoiceController {
       const raw = req.query.asOfDate as string | undefined;
       const asOfDate =
         raw && !Number.isNaN(Date.parse(raw)) ? new Date(raw) : undefined;
-      const report = await DebtorsAgeAnalysisService.generate({ asOfDate });
+      const customerId = typeof req.query.customerId === "string" && req.query.customerId ? req.query.customerId : undefined;
+      const report = await DebtorsAgeAnalysisService.generate({ asOfDate, customerId });
       ResponseHelper.success(res, "Debtors age analysis generated successfully", report);
     } catch (error: any) {
       logger.error("Error generating debtors age analysis", { error: error.message });
