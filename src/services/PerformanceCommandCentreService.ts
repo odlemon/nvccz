@@ -57,9 +57,9 @@ export class PerformanceCommandCentreService {
     const funnel = { self: 0, manager: 0, calibration: 0, complete: 0 };
     reviews.forEach((r) => { const k = stageOf(r); if (funnel[k] != null) funnel[k]++; });
     const noReview = Math.max(0, peopleInScope - new Set(reviews.map((r) => r.revieweeId)).size);
-    const dist = [1, 2, 3, 4, 5].map((n) => ({ rating: n, count: reviews.filter((r) => r.ratingValue === n).length }));
+    const dist = [1, 2, 3, 4, 5, 6].map((n) => ({ rating: n, count: reviews.filter((r) => r.ratingValue === n).length }));
     const wk = { todo: 0, in_progress: 0, delayed: 0, completed: 0 };
-    tasks.forEach((t) => { const s = t.stage === "completed" ? "completed" : t.stage === "in_progress" ? "in_progress" : ["delayed", "amber", "red", "overdue"].includes(t.stage) ? "delayed" : "todo"; wk[s]++; });
+    tasks.forEach((t) => { const s = t.stage === "completed" ? "completed" : t.stage === "in_progress" || t.stage === "in_review" ? "in_progress" : ["delayed", "amber", "red", "overdue"].includes(t.stage) ? "delayed" : "todo"; wk[s]++; });
     const overdueCA = corrective.filter((c) => c.targetDate && +new Date(c.targetDate) < Date.now()).length;
     const rt = await prisma.performanceRiskTreatment.count({ where: { status: { in: ["open", "in_progress"] }, dueDate: { lt: new Date(Date.now() + 30 * DAY) } } });
     const al = alertsRow[0] || {};

@@ -3,7 +3,7 @@ import { prisma } from "../utils/database";
 import { Decimal } from "@prisma/client/runtime/library";
 import AuditService from "./AuditService";
 import { resolveReviewWorkflowStatus, validateManagerScaleInteger } from "./performanceBackendSupport";
-import { isCEO, isHRLeader, isSysAdmin } from "./performanceScorecardSupport";
+import { isCEO, isHRLeader, isSysAdmin, computeRawRating, rawRatingBandLabel, computeGoalProgress } from "./performanceScorecardSupport";
 import { EmailNotificationService } from "./EmailNotificationService";
 import { renderPerformanceReviewPdf } from "./performanceDocumentRenderer";
 import { perfScopeOf } from "./PerformanceScope";
@@ -265,6 +265,8 @@ export class PerformanceReviewService {
     if (!isEmployee && !isManager) throw new Error("Only the employee or assigned line manager may sign off this review.");
     const column = isEmployee ? "employeeSignedOffAt" : "managerSignedOffAt";
     const columnSql = isEmployee ? "employeeSignedOffAt" : "managerSignedOffAt";
+    // UAT PM-08-008: a second signature by the same party is refused rather than silently ignored.
+    if (isEmployee ? workflow.employeeSignedOffAt : workflow.managerSignedOffAt) throw new Error(`You have already signed off this review as the ${isEmployee ? "employee" : "manager"}.`);
     await prisma.$executeRawUnsafe(`UPDATE performance_reviews SET ${columnSql}=COALESCE(${columnSql},NOW(3)), updatedAt=NOW(3) WHERE id=?`, reviewId);
     return this.withReviewWorkflow(await prisma.performanceReview.findUnique({ where: { id: reviewId } }));
   }
@@ -373,7 +375,8 @@ export class PerformanceReviewService {
       if (String(review.managerFeedback).trim().length < 50) throw new Error("Manager feedback must contain at least 50 characters before submission.");
       if (!rated) throw new Error("Give the review a rating before completing the manager review.");
       const rating = Number(review.ratingValue ?? review.overallScore);
-      if (!Number.isInteger(rating) || rating < 1 || rating > 5) throw new Error("Review ratings must be whole numbers from 1 to 5.");
+      if (!Number.isInteger(rating) || rating < 1 || rating > 6) throw new Error("Review ratings must be whole numbers from 1 to 6.");
+      if ((rating === 1 || rating === 6) && String(review.managerFeedback).trim().length < 200) throw new Error(`A rating of ${rating} needs a written justification of at least 200 characters in the manager feedback.`);
     } else if (stage === "PEER_REVIEW") {
       const lineManager = await prisma.employee.findFirst({ where: { userId: review.revieweeId }, select: { lineManagerUserId: true } });
       if (!bypass && actor.id !== review.reviewerId && actor.id !== lineManager?.lineManagerUserId) throw new Error("Only the assigned manager or HR leadership may move a peer review forward.");
@@ -416,8 +419,16 @@ export class PerformanceReviewService {
         data[k] = value || null;
       }
     }
-    if (!Object.keys(data).length) throw new Error("Nothing to save.");
-    return prisma.performanceReview.update({ where: { id }, data });
+    // UAT PM-05-017: the reviewee's own 1-6 rating, kept apart from the manager's agreed rating.
+    let selfRating: number | undefined;
+    if (body && body.selfRatingValue !== undefined && body.selfRatingValue !== null && body.selfRatingValue !== "") {
+      selfRating = Number(body.selfRatingValue);
+      if (!Number.isInteger(selfRating) || selfRating < 1 || selfRating > 6) throw new Error("The self rating must be a whole number from 1 to 6.");
+    }
+    if (!Object.keys(data).length && selfRating === undefined) throw new Error("Nothing to save.");
+    if (selfRating !== undefined) await this.setRatingSources(id, { selfRatingValue: selfRating });
+    const saved = Object.keys(data).length ? await prisma.performanceReview.update({ where: { id }, data }) : review;
+    return { ...saved, ...(await this.ratingSources(id)) };
   }
 
   /** After general access checks: finalize only for line manager or HR/exec/admin bypass. */
@@ -694,6 +705,20 @@ export class PerformanceReviewService {
     }
   }
 
+  /** Self, suggested and override-reason columns (UAT PM-05-017/021). Raw SQL so it works before the Prisma client is regenerated. */
+  static async ratingSources(id: string): Promise<{ selfRatingValue: number | null; suggestedRatingValue: number | null; ratingOverrideReason: string | null }> {
+    const rows: any[] = await prisma.$queryRawUnsafe("SELECT `selfRatingValue`,`suggestedRatingValue`,`ratingOverrideReason` FROM `performance_reviews` WHERE `id`=?", id);
+    const r = rows[0] || {};
+    const n = (v: any) => (v == null ? null : Number(v));
+    return { selfRatingValue: n(r.selfRatingValue), suggestedRatingValue: n(r.suggestedRatingValue), ratingOverrideReason: r.ratingOverrideReason ?? null };
+  }
+
+  static async setRatingSources(id: string, patch: Partial<{ selfRatingValue: number | null; suggestedRatingValue: number | null; ratingOverrideReason: string | null }>) {
+    const keys = Object.keys(patch).filter((k) => ["selfRatingValue", "suggestedRatingValue", "ratingOverrideReason"].includes(k));
+    if (!keys.length) return;
+    await prisma.$executeRawUnsafe(`UPDATE \`performance_reviews\` SET ${keys.map((k) => `\`${k}\`=?`).join(",")} WHERE \`id\`=?`, ...keys.map((k) => (patch as any)[k]), id);
+  }
+
   static async getPerformanceReviewById(id: string, actor: { id: string }) {
     try {
       await this.assertPerformanceReviewAccessByReviewId(id, actor);
@@ -739,7 +764,8 @@ export class PerformanceReviewService {
         throw new Error(`Performance review with ID ${id} not found`);
       }
 
-      return this.withReviewWorkflow(review);
+      const sources = await this.ratingSources(id);
+      return this.withReviewWorkflow({ ...review, ...sources, suggestedRatingLabel: rawRatingBandLabel(sources.suggestedRatingValue), selfRatingLabel: rawRatingBandLabel(sources.selfRatingValue), ratingLabel: rawRatingBandLabel(review.ratingValue) });
     } catch (error) {
       throw new Error(`Failed to get performance review: ${error.message}`);
     }
@@ -752,6 +778,9 @@ export class PerformanceReviewService {
   ) {
     try {
       await this.assertPerformanceReviewAccessByReviewId(id, actor);
+      // Not a Prisma-client field until regeneration; handled through ratingSources()/setRatingSources().
+      const ratingOverrideReasonInput = (request as any).ratingOverrideReason;
+      delete (request as any).ratingOverrideReason;
 
       const existingReview = await prisma.performanceReview.findUnique({
         where: { id }
@@ -784,7 +813,22 @@ export class PerformanceReviewService {
           const ratingValue = request.ratingValue ?? request.overallScore;
           if (ratingValue !== undefined && ratingValue !== null) {
             const numericRating = Number(ratingValue);
-            if (!Number.isInteger(numericRating) || numericRating < 1 || numericRating > 5) throw new Error("Review ratings must be whole numbers from 1 to 5.");
+            // Client six-point raw scale (UAT D01): 1 Nothing was accomplished … 6 Clearly exceeds beyond variance.
+            if (!Number.isInteger(numericRating) || numericRating < 1 || numericRating > 6) throw new Error("Review ratings must be whole numbers from 1 to 6.");
+            // Extreme ratings need documented rationale (UAT PM-05-014/015, decision D10: 200-character minimum from the source pack).
+            if (numericRating === 1 || numericRating === 6) {
+              const rationale = String((sent("managerFeedback") ? request.managerFeedback : existingReview.managerFeedback) ?? "").trim();
+              if (rationale.length < 200) throw new Error(`A rating of ${numericRating} needs a written justification of at least 200 characters in the manager feedback.`);
+            }
+            // UAT PM-05-021: an agreed rating that departs from the KPI-suggested rating needs a recorded reason.
+            const sources = await this.ratingSources(id);
+            const overrideReason = String(ratingOverrideReasonInput ?? "").trim();
+            if (sources.suggestedRatingValue != null && numericRating !== sources.suggestedRatingValue) {
+              if (overrideReason.length < 20) throw new Error(`The agreed rating (${numericRating}) differs from the suggested rating (${sources.suggestedRatingValue}) calculated from KPI results. Give an override reason of at least 20 characters.`);
+              await this.setRatingSources(id, { ratingOverrideReason: overrideReason });
+            } else {
+              await this.setRatingSources(id, { ratingOverrideReason: null });
+            }
           }
         }
       }
@@ -1025,7 +1069,7 @@ export class PerformanceReviewService {
       }
 
       if (String(request.content || "").trim().length < 50) throw new Error("Review feedback must contain at least 50 characters.");
-      if (request.rating != null && (!Number.isInteger(Number(request.rating)) || Number(request.rating) < 1 || Number(request.rating) > 5)) throw new Error("Review ratings must be whole numbers from 1 to 5.");
+      if (request.rating != null && (!Number.isInteger(Number(request.rating)) || Number(request.rating) < 1 || Number(request.rating) > 6)) throw new Error("Review ratings must be whole numbers from 1 to 6.");
 
       if (String(request.feedbackProviderType || "").toUpperCase() === "MANAGER") {
         if (request.feedbackProviderId !== review.reviewerId) throw new Error("Only the assigned reviewer may submit manager feedback.");
@@ -1540,7 +1584,10 @@ export class PerformanceReviewService {
         goals: goals.map((goal) => ({
           goalId: goal.id,
           title: goal.title,
-          progressPercentage: goal.progressPercentage ? Number(goal.progressPercentage) : 0,
+          // Achievement from target/actual and KPI direction (same formula as the scorecards); stored progress only as fallback.
+          progressPercentage: (goal.preciseTargetValue ?? goal.targetValue) != null && (goal.preciseCurrentValue ?? goal.currentValue) != null
+            ? computeGoalProgress({ actualValue: goal.preciseCurrentValue ?? goal.currentValue, targetValue: goal.preciseTargetValue ?? goal.targetValue, isReverseKpi: goal.isReverseKpi }).progressPct
+            : goal.progressPercentage ? Number(goal.progressPercentage) : 0,
           currentValue: goal.preciseCurrentValue ?? goal.currentValue,
           targetValue: goal.preciseTargetValue ?? goal.targetValue
         })),
@@ -1552,6 +1599,24 @@ export class PerformanceReviewService {
         })),
         generatedAt: new Date().toISOString()
       };
+
+      // UAT PM-05-021: weighted raw 1-6 rating suggested from the reviewee's KPI results (only goals with a target and a recorded actual).
+      const rated = goals
+        .map((goal: any) => {
+          const target = goal.preciseTargetValue ?? goal.targetValue;
+          const actual = goal.preciseCurrentValue ?? goal.currentValue;
+          if (target == null || actual == null) return null;
+          const raw = computeRawRating({ actualValue: actual, targetValue: target, allowableVariance: goal.allowableVariance, isReverseKpi: goal.isReverseKpi });
+          const weight = Number(goal.scorecardWeight ?? 0) > 0 ? Number(goal.scorecardWeight) : 1;
+          return { raw, weight };
+        })
+        .filter(Boolean) as { raw: number; weight: number }[];
+      const totalWeight = rated.reduce((a, x) => a + x.weight, 0);
+      const suggested = rated.length && totalWeight > 0 ? Math.min(6, Math.max(1, Math.round(rated.reduce((a, x) => a + x.raw * x.weight, 0) / totalWeight))) : null;
+      (snapshot as any).suggestedRating = suggested;
+      (snapshot as any).suggestedRatingLabel = rawRatingBandLabel(suggested);
+      (snapshot as any).ratedGoalCount = rated.length;
+      await this.setRatingSources(reviewId, { suggestedRatingValue: suggested });
 
       const updated = await prisma.performanceReview.update({
         where: { id: reviewId },
@@ -1585,13 +1650,21 @@ export class PerformanceReviewService {
       await this.assertFinalizePerformanceReviewPermission(review, actor);
       await this.assertFinalizePrerequisites(review, actor);
 
+      // Six-point client scale with every rating source shown separately (UAT PM-05-016/017/021, PM-08-007 frozen snapshot).
+      const sources = await this.ratingSources(reviewId);
+      const scaleLine = (label: string, v: number | null) => `${label}: ${v == null ? "Not rated" : `${v} – ${rawRatingBandLabel(v)}`}`;
+      const snap: any = review.quantitativeSnapshot || {};
+      const kpiLines = Array.isArray(snap.goals) && snap.goals.length
+        ? snap.goals.map((g: any) => `${g.title}: target ${g.targetValue ?? "—"}, actual ${g.currentValue ?? "—"}, achievement ${g.progressPercentage != null ? `${Number(g.progressPercentage).toFixed(2)}%` : "—"}`)
+        : ["No KPI results were captured for this review."];
       const sections = [
         {
-          heading: "Scores",
+          heading: "Ratings (client six-point scale)",
           lines: [
-            `Overall Score: ${review.overallScore ?? "N/A"}`,
-            `Rating Value: ${review.ratingValue ?? "N/A"}`,
-            `Rating: ${review.rating ?? "N/A"}`
+            scaleLine("Self rating", sources.selfRatingValue),
+            scaleLine("Suggested from KPI results", sources.suggestedRatingValue),
+            scaleLine("Agreed rating", review.ratingValue ?? null),
+            ...(sources.ratingOverrideReason ? [`Override reason: ${sources.ratingOverrideReason}`] : [])
           ]
         },
         {
@@ -1604,8 +1677,8 @@ export class PerformanceReviewService {
           ]
         },
         {
-          heading: "Quantitative Snapshot",
-          lines: JSON.stringify(review.quantitativeSnapshot || {}, null, 2).split("\n")
+          heading: "KPI results",
+          lines: [...kpiLines, ...(snap.generatedAt ? [`Captured ${String(snap.generatedAt).slice(0, 10)}`] : [])]
         }
       ];
 

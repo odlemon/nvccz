@@ -1463,6 +1463,17 @@ export class PerformanceGoalService {
         if (!parentGoal) {
           throw new Error("Parent goal not found");
         }
+        // UAT PM-02-003: walk the proposed parent's ancestors; reaching this goal would close a loop.
+        {
+          let cursor: string | null = request.parentGoalId;
+          const seen = new Set<string>();
+          while (cursor && !seen.has(cursor)) {
+            if (cursor === id) throw new Error("This link would make the goal its own ancestor (a circular goal link). Choose a parent that is not below this goal.");
+            seen.add(cursor);
+            const hop = await prisma.performanceGoal.findUnique({ where: { id: cursor }, select: { parentGoalId: true } });
+            cursor = hop?.parentGoalId ?? null;
+          }
+        }
         if (String(parentGoal.status).toLowerCase() !== "active") {
           throw new Error("Parent goal must be active");
         }

@@ -11,7 +11,7 @@ function performanceReviewErrorStatus(message: unknown): number {
   if (/line manager or HR leadership may finalize/i.test(m)) return 403;
   if (/only the person being reviewed|cannot complete the manager review of your own|cannot finalize your own|cannot write the manager feedback/i.test(m)) return 403;
   if (/not found/i.test(m)) return 404;
-  if (/self-assessment|manager review has not started|manager feedback|no rating|give the review a rating|only through the workflow|locked|already finalized|No further stage|cannot be finalized/i.test(m)) return 400;
+  if (/self-assessment|manager review has not started|manager feedback|no rating|give the review a rating|only through the workflow|locked|already finalized|No further stage|cannot be finalized|ratings must be whole numbers|needs a written justification|must contain at least|suggested rating|self rating|Finalize the review first|does not have document data|already signed|must sign off|Record the review meeting/i.test(m)) return 400;
   return 500;
 }
 
@@ -176,10 +176,12 @@ export class PerformanceReviewController {
         peerFeedback,
         stakeholderFeedback,
         actionItems,
-        nextReviewDate
+        nextReviewDate,
+        ratingOverrideReason
       } = req.body;
 
       const request = {
+        ratingOverrideReason,
         reviewType,
         reviewPeriod,
         title,

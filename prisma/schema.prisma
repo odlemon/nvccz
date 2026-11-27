@@ -4656,6 +4656,10 @@ model PerformanceReview {
   actionItems          Json
   nextReviewDate       DateTime?
   ratingValue          Int?
+  /// UAT PM-05-017/021: self rating, rating suggested from KPI results, and reason when the agreed ratingValue differs.
+  selfRatingValue      Int?
+  suggestedRatingValue Int?
+  ratingOverrideReason String?  @db.Text
   quantitativeSnapshot Json?
   documentPath         String?                     @db.Text
   documentStatus       String                      @default("DRAFT")

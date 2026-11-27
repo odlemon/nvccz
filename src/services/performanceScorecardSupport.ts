@@ -400,6 +400,15 @@ export function parseStretchTargetValueFromActivities(activities: unknown): numb
   return n;
 }
 
+/** Default achievement cap (%) when no KPI-specific cap is configured (UAT D07: source documents cite 120–150%). */
+export const DEFAULT_ACHIEVEMENT_CAP_PCT = 150;
+
+/** True when the caller passed a real number (0 included) rather than a blank / null actual. */
+function isProvidedNumber(value: unknown): boolean {
+  if (value === null || value === undefined || value === "") return false;
+  return Number.isFinite(Number(value));
+}
+
 export function computeGoalProgress(input: {
   actualValue: any;
   targetValue: any;
@@ -407,25 +416,35 @@ export function computeGoalProgress(input: {
   stretchScoringEnabled?: boolean;
   /** When set with `stretchScoringEnabled`, forward KPIs use actual/stretchTarget (capped at 150%). */
   stretchTargetValue?: number | null;
+  /** Override for the achievement cap (%); defaults to DEFAULT_ACHIEVEMENT_CAP_PCT. */
+  capPct?: number | null;
 }) {
   const actualValue = toNumber(input.actualValue, 0);
   const targetValue = toNumber(input.targetValue, 0);
   const isReverseKpi = Boolean(input.isReverseKpi);
   const stretchScoringEnabled = Boolean(input.stretchScoringEnabled);
   const stretchTarget = input.stretchTargetValue != null ? toNumber(input.stretchTargetValue, 0) : 0;
+  const cap = input.capPct != null && Number(input.capPct) > 0 ? Number(input.capPct) : DEFAULT_ACHIEVEMENT_CAP_PCT;
 
-  if (isReverseKpi && actualValue <= 0) {
-    return { progressPct: 0, isMissing: true };
+  if (isReverseKpi) {
+    // MIN KPI: a blank actual is missing; a recorded 0 is a real (best-possible) result, never "missing".
+    if (!isProvidedNumber(input.actualValue)) return { progressPct: 0, isMissing: true };
+    if (targetValue <= 0) {
+      // Zero-target exception (UAT PM-04-009/010): 0 actual against 0 target is 100%; any occurrence is 0%.
+      return { progressPct: actualValue <= 0 ? 100 : 0, isMissing: false };
+    }
+    if (actualValue <= 0) return { progressPct: round(cap, 2), isMissing: false };
+    return { progressPct: round(Math.min((targetValue / actualValue) * 100, cap), 2), isMissing: false };
   }
 
   if (targetValue <= 0 || actualValue <= 0) {
     return {
       progressPct: 0,
-      isMissing: !isReverseKpi && actualValue <= 0
+      isMissing: actualValue <= 0
     };
   }
 
-  if (stretchScoringEnabled && stretchTarget > 0 && !isReverseKpi) {
+  if (stretchScoringEnabled && stretchTarget > 0) {
     const stretchProgress = (actualValue / stretchTarget) * 100;
     return {
       progressPct: round(Math.min(stretchProgress, 150), 2),
@@ -433,16 +452,8 @@ export function computeGoalProgress(input: {
     };
   }
 
-  let progressPct = isReverseKpi
-    ? (targetValue / actualValue) * 100
-    : (actualValue / targetValue) * 100;
-
-  if (!stretchScoringEnabled) {
-    progressPct = Math.min(progressPct, 100);
-  }
-
   return {
-    progressPct: round(progressPct, 2),
+    progressPct: round(Math.min((actualValue / targetValue) * 100, cap), 2),
     isMissing: false
   };
 }
@@ -467,6 +478,13 @@ export function computeRawRating(input: {
   const targetValue = toNumber(input.targetValue, 0);
   const allowableVariance = normaliseVariance(input.allowableVariance);
   const isReverseKpi = Boolean(input.isReverseKpi);
+
+  if (isReverseKpi && isProvidedNumber(input.actualValue)) {
+    // Zero-target MIN KPI: 0 occurrences meets the target (4); any occurrence is below it.
+    if (targetValue <= 0) return actualValue <= 0 ? 4 : 1;
+    // A recorded 0 against a positive MIN target is better than target beyond variance.
+    if (actualValue <= 0) return 6;
+  }
 
   if (targetValue <= 0 || actualValue <= 0) {
     return 1;
@@ -507,6 +525,11 @@ export function computeStatus(input: {
   const targetValue = toNumber(input.targetValue, 0);
   const allowableVariance = normaliseVariance(input.allowableVariance);
   const isReverseKpi = Boolean(input.isReverseKpi);
+
+  if (isReverseKpi && isProvidedNumber(input.actualValue)) {
+    if (targetValue <= 0) return actualValue <= 0 ? "GREEN" : "RED";
+    if (actualValue <= 0) return "GREEN";
+  }
 
   if (targetValue <= 0 || actualValue <= 0) {
     return "RED";
@@ -693,12 +716,12 @@ export function rawRatingBandLabel(rating: number | null | undefined): string | 
   if (rating == null || Number.isNaN(Number(rating))) return null;
   const r = Math.round(Number(rating));
   const labels: Record<number, string> = {
-    1: "Unsatisfactory",
-    2: "Requires Improvement",
-    3: "Within Variance",
-    4: "Meets Target",
-    5: "Exceeds — Within Variance",
-    6: "Exceeds — Beyond Variance"
+    1: "Nothing was accomplished",
+    2: "Performance Below Set Targets – below variance",
+    3: "Performance Below Set Targets – but within variance",
+    4: "Met All Agreed Set Targets",
+    5: "Performance Above Set Targets – but within variance",
+    6: "Clearly Exceeds Set Targets – beyond variance"
   };
   return labels[r] ?? null;
 }

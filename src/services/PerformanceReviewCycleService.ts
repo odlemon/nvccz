@@ -27,6 +27,32 @@ export interface UpdateReviewCycleRequest {
 }
 
 export class PerformanceReviewCycleService {
+  /** Annual-level (> ~6 months) vs sub-annual (quarter/month) cycles: a FY cycle may contain its quarters, but two cycles of the same level may not overlap (UAT PM-01-002). */
+  private static cycleLevel(start: Date, end: Date) {
+    return (end.getTime() - start.getTime()) / 86400000 > 185 ? "ANNUAL" : "PERIOD";
+  }
+
+  /** Validates period order, deadline order and same-level overlap with other active cycles. */
+  static async assertValidCycleWindow(input: any, excludeId?: string) {
+    const d = (v: any) => (v == null || v === "" ? null : new Date(v));
+    const start = d(input.reviewPeriodStart), end = d(input.reviewPeriodEnd);
+    if (!start || !end || Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) throw new Error("Review period start and end dates are required.");
+    if (start >= end) throw new Error("Review period start must be before review period end");
+    const self = d(input.selfAssessmentDeadline), peer = d(input.peerReviewDeadline), mgr = d(input.managerReviewDeadline);
+    if (self && peer && self >= peer) throw new Error("Self-assessment deadline must be before peer review deadline");
+    if (peer && mgr && peer >= mgr) throw new Error("Peer review deadline must be before manager review deadline");
+    if (self && self < start) throw new Error("Self-assessment deadline cannot be before the review period starts");
+    const level = this.cycleLevel(start, end);
+    const others = await prisma.performanceReviewCycle.findMany({
+      where: { isActive: true, ...(excludeId ? { id: { not: excludeId } } : {}), reviewPeriodStart: { lt: end }, reviewPeriodEnd: { gt: start } },
+      select: { id: true, title: true, reviewPeriodStart: true, reviewPeriodEnd: true }
+    });
+    const clash = others.find((o) => this.cycleLevel(new Date(o.reviewPeriodStart), new Date(o.reviewPeriodEnd)) === level);
+    if (clash) {
+      const f = (x: Date) => new Date(x).toISOString().slice(0, 10);
+      throw new Error(`This review period overlaps the active cycle "${clash.title}" (${f(clash.reviewPeriodStart)} to ${f(clash.reviewPeriodEnd)}). Close that cycle or choose dates that do not overlap.`);
+    }
+  }
   /**
    * Create a new performance review cycle
    */
@@ -34,6 +60,7 @@ export class PerformanceReviewCycleService {
     try {
       console.log('📋 Creating performance review cycle...');
 
+      await this.assertValidCycleWindow(request);
       // Validate dates
       if (request.selfAssessmentDeadline >= request.peerReviewDeadline) {
         throw new Error("Self-assessment deadline must be before peer review deadline");
@@ -187,6 +214,9 @@ export class PerformanceReviewCycleService {
       if (!cycle) {
         throw new Error("Review cycle not found");
       }
+
+      const touchesWindow = ["reviewPeriodStart", "reviewPeriodEnd", "selfAssessmentDeadline", "peerReviewDeadline", "managerReviewDeadline", "isActive"].some((k) => request[k] !== undefined);
+      if (touchesWindow && request.isActive !== false) await this.assertValidCycleWindow({ ...cycle, ...request }, cycleId);
 
       const updatedCycle = await prisma.performanceReviewCycle.update({
         where: { id: cycleId },
