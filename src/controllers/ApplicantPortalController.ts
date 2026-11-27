@@ -9,6 +9,7 @@ import { FinancialReportService } from "../services/FinancialReportService";
 import { ProcurementService, Department } from "../services/ProcurementService";
 import { InvesteeDrawdownProcurementService } from "../services/InvesteeDrawdownProcurementService";
 import { ReportingPeriodKpiService } from "../services/ReportingPeriodKpiService";
+import { PortfolioCompanyDocumentService } from "../services/PortfolioCompanyDocumentService";
 import axios from "axios";
 
 /** Income statement, balance sheet, cash flow (incl. legacy type names) — file uploads must be .xlsx only. */
@@ -147,7 +148,7 @@ async function createFinancialReportDraftInternal(
     }
 
     const portfolioCompany = await prisma.portfolioCompany.findFirst({
-      where: { userId },
+      where: { OR: [{ userId }, { teamMembers: { some: { userId, status: "ACTIVE" } } }] },
       select: { id: true, name: true },
     });
 
@@ -213,7 +214,13 @@ export class ApplicantPortalController {
       const application = await prisma.application.findFirst({
         where: { applicantEmail: user.email }
       });
-      return !!application;
+      if (application) return true;
+      // Invited company team members have no application of their own but belong to an investee company.
+      const membership = await prisma.investeeCompanyTeamMember.findFirst({
+        where: { userId: user.id, status: "ACTIVE" },
+        select: { id: true }
+      });
+      return !!membership;
     } catch (error) {
       // If check fails, user is not an applicant
       return false;
@@ -385,6 +392,76 @@ export class ApplicantPortalController {
     }
   }
 
+  async getCompanyDocuments(req: Request, res: Response, next: NextFunction) {
+    try {
+      const user = (req as any).user;
+      if (!user) return ResponseHelper.error(res, "User not found in request", undefined, 401);
+      if (!(await ApplicantPortalController.isApplicant(user))) {
+        return ResponseHelper.error(res, "Access denied. This endpoint is only available to applicants.", undefined, 403);
+      }
+      const userId = user.id || user.userId;
+      if (!userId) return ResponseHelper.error(res, "User ID not provided", undefined, 401);
+      const company = await ApplicantPortalService.getApplicantCompany(userId);
+      const data = await PortfolioCompanyDocumentService.list(
+        company.id,
+        String(req.query.folder || "").trim() || undefined,
+      );
+      return ResponseHelper.success(res, "Company documents retrieved successfully", data);
+    } catch (error) {
+      handleApplicantError(error, res, next);
+    }
+  }
+
+  async uploadCompanyDocument(req: Request, res: Response, next: NextFunction) {
+    try {
+      const user = (req as any).user;
+      if (!user) return ResponseHelper.error(res, "User not found in request", undefined, 401);
+      if (!(await ApplicantPortalController.isApplicant(user))) {
+        return ResponseHelper.error(res, "Access denied. This endpoint is only available to applicants.", undefined, 403);
+      }
+      const userId = user.id || user.userId;
+      if (!userId) return ResponseHelper.error(res, "User ID not provided", undefined, 401);
+      const company = await ApplicantPortalService.getApplicantCompany(userId);
+      if (!req.file) return ResponseHelper.error(res, "A document file is required", undefined, 400);
+      const document = await PortfolioCompanyDocumentService.upload(
+        company.id,
+        userId,
+        req.file,
+        String(req.body.folder || ""),
+      );
+      return ResponseHelper.success(res, "Company document uploaded successfully", document, 201);
+    } catch (error: any) {
+      if (/required|invalid/i.test(String(error?.message || ""))) {
+        return ResponseHelper.error(res, String(error.message), undefined, 400);
+      }
+      handleApplicantError(error, res, next);
+    }
+  }
+
+  async downloadCompanyDocument(req: Request, res: Response, next: NextFunction) {
+    try {
+      const user = (req as any).user;
+      if (!user) return ResponseHelper.error(res, "User not found in request", undefined, 401);
+      if (!(await ApplicantPortalController.isApplicant(user))) {
+        return ResponseHelper.error(res, "Access denied. This endpoint is only available to applicants.", undefined, 403);
+      }
+      const userId = user.id || user.userId;
+      if (!userId) return ResponseHelper.error(res, "User ID not provided", undefined, 401);
+      const company = await ApplicantPortalService.getApplicantCompany(userId);
+      const { document, buffer } = await PortfolioCompanyDocumentService.getFile(company.id, req.params.documentId);
+      const safeName = String(document.originalName || document.name).replace(/[\r\n\"]+/g, "_");
+      res.setHeader("Content-Type", document.mimeType || "application/octet-stream");
+      res.setHeader("Content-Length", buffer.length);
+      res.setHeader("Content-Disposition", `attachment; filename="${safeName}"`);
+      return res.status(200).send(buffer);
+    } catch (error: any) {
+      if (error?.message === "Portfolio company document not found") {
+        return ResponseHelper.error(res, error.message, undefined, 404);
+      }
+      handleApplicantError(error, res, next);
+    }
+  }
+
   async uploadFinancialReport(req: Request, res: Response, next: NextFunction) {
     try {
       const user = (req as any).user;
@@ -408,7 +485,7 @@ export class ApplicantPortalController {
       }
 
       const portfolioCompany = await prisma.portfolioCompany.findFirst({
-        where: { userId },
+        where: { OR: [{ userId }, { teamMembers: { some: { userId, status: "ACTIVE" } } }] },
         select: { id: true, name: true }
       });
 
@@ -701,7 +778,7 @@ export class ApplicantPortalController {
       }
 
       const portfolioCompany = await prisma.portfolioCompany.findFirst({
-        where: { userId },
+        where: { OR: [{ userId }, { teamMembers: { some: { userId, status: "ACTIVE" } } }] },
         select: { id: true, fundId: true },
       });
 
@@ -765,7 +842,7 @@ export class ApplicantPortalController {
       }
 
       const portfolioCompany = await prisma.portfolioCompany.findFirst({
-        where: { userId },
+        where: { OR: [{ userId }, { teamMembers: { some: { userId, status: "ACTIVE" } } }] },
         select: { id: true }
       });
 
@@ -823,7 +900,7 @@ export class ApplicantPortalController {
         return ResponseHelper.error(res, "User ID not provided", undefined, 400);
       }
       const portfolioCompany = await prisma.portfolioCompany.findFirst({
-        where: { userId },
+        where: { OR: [{ userId }, { teamMembers: { some: { userId, status: "ACTIVE" } } }] },
         select: { id: true },
       });
       if (!portfolioCompany) {
@@ -868,7 +945,7 @@ export class ApplicantPortalController {
         return ResponseHelper.error(res, "User ID not provided", undefined, 400);
       }
       const portfolioCompany = await prisma.portfolioCompany.findFirst({
-        where: { userId },
+        where: { OR: [{ userId }, { teamMembers: { some: { userId, status: "ACTIVE" } } }] },
         select: { id: true },
       });
       if (!portfolioCompany) {
@@ -913,7 +990,7 @@ export class ApplicantPortalController {
         return ResponseHelper.error(res, "User ID not provided", undefined, 400);
       }
       const portfolioCompany = await prisma.portfolioCompany.findFirst({
-        where: { userId },
+        where: { OR: [{ userId }, { teamMembers: { some: { userId, status: "ACTIVE" } } }] },
         select: { id: true },
       });
       if (!portfolioCompany) {
@@ -959,7 +1036,7 @@ export class ApplicantPortalController {
         return ResponseHelper.error(res, "User ID not provided", undefined, 400);
       }
       const portfolioCompany = await prisma.portfolioCompany.findFirst({
-        where: { userId },
+        where: { OR: [{ userId }, { teamMembers: { some: { userId, status: "ACTIVE" } } }] },
         select: { id: true },
       });
       if (!portfolioCompany) {
@@ -1092,7 +1169,7 @@ export class ApplicantPortalController {
       }
 
       const portfolioCompany = await prisma.portfolioCompany.findFirst({
-        where: { userId },
+        where: { OR: [{ userId }, { teamMembers: { some: { userId, status: "ACTIVE" } } }] },
         select: { id: true, name: true },
       });
       if (!portfolioCompany) {
@@ -1133,6 +1210,7 @@ export class ApplicantPortalController {
       }
 
       let submittedSet = new Set<string>();
+      const returnedByPeriod = new Map<string, string[]>();
       if (periodIsoList.length > 0) {
         const ph = periodIsoList.map(() => "?").join(", ");
         const subRows = await prisma.$queryRawUnsafe<Array<{ reportingPeriod: Date | string }>>(
@@ -1151,6 +1229,25 @@ export class ApplicantPortalController {
               : String(s.reportingPeriod).slice(0, 10)
           )
         );
+        // A period with any statement returned by the reviewer is not "submitted": the investee has work to do.
+        const returnedRows = await prisma.$queryRawUnsafe<Array<{ reportingPeriod: Date | string; reportType: string }>>(
+          `SELECT reportingPeriod, reportType
+             FROM financial_reports
+            WHERE portfolioCompanyId = ?
+              AND status IN ('REJECTED','NEEDS_REVISION')
+              AND reportingPeriod IN (${ph})`,
+          portfolioCompany.id,
+          ...periodIsoList
+        );
+        for (const rr of returnedRows) {
+          const k =
+            rr.reportingPeriod instanceof Date
+              ? rr.reportingPeriod.toISOString().split("T")[0]
+              : String(rr.reportingPeriod).slice(0, 10);
+          const list = returnedByPeriod.get(k) || [];
+          list.push(String(rr.reportType));
+          returnedByPeriod.set(k, list);
+        }
       }
 
       const out: any[] = [];
@@ -1158,7 +1255,11 @@ export class ApplicantPortalController {
       for (let i = 0; i < rows.length; i++) {
         const r = rows[i];
         const rpIso = periodIsoList[i];
-        const isSubmitted = submittedSet.has(rpIso);
+        const returnedStatements = returnedByPeriod.get(rpIso) || [];
+        const isSubmitted = submittedSet.has(rpIso) && returnedStatements.length === 0;
+        // Same rule staff use: an unsubmitted period past its due date is overdue (status stays OPEN so it can still be submitted).
+        const dueIso = r.dueDate ? String(r.dueDate).slice(0, 10) : "";
+        const isOverdue = !isSubmitted && !!dueIso && dueIso < new Date().toISOString().slice(0, 10);
         out.push({
           portfolioCompanyId: portfolioCompany.id,
           companyName: portfolioCompany.name,
@@ -1167,7 +1268,9 @@ export class ApplicantPortalController {
           lastRequestedAt: r.lastRequestedAt,
           status: isSubmitted ? "SUBMITTED" : "OPEN",
           /** Product label: investee portal treats open periods as “Reporting open” after admin Request for data. */
-          portalStatus: isSubmitted ? "SUBMITTED" : "REPORTING_OPEN",
+          portalStatus: isSubmitted ? "SUBMITTED" : returnedStatements.length ? "Correction required" : isOverdue ? "OVERDUE" : "REPORTING_OPEN",
+          isOverdue,
+          returnedStatements,
         });
         if (!isSubmitted) {
           viewReceipts.push(
@@ -1209,7 +1312,7 @@ export class ApplicantPortalController {
       const reportingPeriod = typeof req.query.reportingPeriod === "string" ? req.query.reportingPeriod.trim() : null;
       if (reportingPeriod) {
         const portfolioCompany = await prisma.portfolioCompany.findFirst({
-          where: { userId },
+          where: { OR: [{ userId }, { teamMembers: { some: { userId, status: "ACTIVE" } } }] },
           select: { id: true },
         });
         if (portfolioCompany?.id) {
@@ -1390,11 +1493,32 @@ export class ApplicantPortalController {
       if (!pc) {
         return ResponseHelper.error(res, "No portfolio company found for this user", undefined, 404);
       }
+      const implementation = await prisma.investmentImplementation.findFirst({
+        where: { portfolioCompanyId: pc.id },
+        select: { id: true },
+      });
+      if (!implementation) {
+        return ResponseHelper.success(res, "No investment implementation is available yet.", {
+          implementationAvailable: false,
+          totalInvestmentAward: "0",
+          committed: "0",
+          reserved: "0",
+          available: "0",
+          totalApprovedDrawdownAmount: "0",
+          ledgerApprovedPrs: [],
+          requisitions: [],
+        });
+      }
       const data = await InvesteeDrawdownProcurementService.getDrawdownSummaryForPortfolio(pc.id);
       return ResponseHelper.success(res, "Drawdown summary retrieved successfully", data);
     } catch (error) {
       next(error);
     }
+  }
+
+  /** Line-item validation failures thrown by ProcurementService are client errors (400), not 500s. */
+  private static isLineItemValidationError(error: any): boolean {
+    return /^Line \d+/i.test(String(error?.message ?? ""));
   }
 
   async createInvesteePurchaseRequisition(req: Request, res: Response, next: NextFunction) {
@@ -1462,6 +1586,7 @@ export class ApplicantPortalController {
       });
       return ResponseHelper.success(res, "Purchase requisition created successfully", created, 201);
     } catch (error: any) {
+      if (ApplicantPortalController.isLineItemValidationError(error)) return ResponseHelper.error(res, error.message, undefined, 400);
       next(error);
     }
   }
@@ -1486,6 +1611,7 @@ export class ApplicantPortalController {
       const updated = await ProcurementService.submitPurchaseRequisition(id, userId);
       return ResponseHelper.success(res, "Requisition submitted for VC executive review", updated);
     } catch (error: any) {
+      if (/not in draft, rejected or returned/i.test(String(error?.message))) return ResponseHelper.error(res, "This requisition has already been submitted.", undefined, 409);
       next(error);
     }
   }
@@ -1519,6 +1645,7 @@ export class ApplicantPortalController {
       });
       return ResponseHelper.success(res, "Purchase requisition updated successfully", updated);
     } catch (error: any) {
+      if (ApplicantPortalController.isLineItemValidationError(error)) return ResponseHelper.error(res, error.message, undefined, 400);
       next(error);
     }
   }

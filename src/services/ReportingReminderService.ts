@@ -145,6 +145,21 @@ export class ReportingReminderService {
         skipped++;
         continue;
       }
+      // The daily tiers (T-3 and overdue) send once per company and period per day, however many times the job runs.
+      if (eventType === "REMINDER_T_MINUS_3" || eventType === "OVERDUE_T_PLUS_1") {
+        const already = await prisma.$queryRawUnsafe<Array<{ c: bigint }>>(
+          `SELECT COUNT(*) AS c FROM reporting_notification_logs
+            WHERE portfolio_company_id = ? AND reporting_period = ? AND event_type = ? AND created_at > ?`,
+          c.id,
+          reportingIso,
+          eventType,
+          new Date(Date.now() - 20 * 60 * 60 * 1000)
+        );
+        if (Number(already[0]?.c ?? 0) > 0) {
+          skipped++;
+          continue;
+        }
+      }
       const rcpt = resolveReportingNotificationRecipient({
         companyName: c.name,
         contactEmail: c.contactEmail,
@@ -155,7 +170,11 @@ export class ReportingReminderService {
         skipped++;
         continue;
       }
-      let emailSnapshot: { subject: string; html: string };
+      let emailSnapshot: { subject: string; html: string } = { subject: "", html: "" };
+      let emailError: string | null = null;
+      // An email failure (SMTP down, bad address) must not block the request itself: the period still opens and
+      // is logged, with the delivery failure recorded so it can be resent.
+      try {
       if (phase === "MANUAL_NUDGE") {
         emailSnapshot = await EmailNotificationService.sendReportingManualNudgeEmail({
           recipientEmail: rcpt.email,
@@ -187,13 +206,18 @@ export class ReportingReminderService {
           recipientGreetingName: rcpt.salutation,
         });
       }
+      } catch (mailErr: any) {
+        emailError = String(mailErr?.message || mailErr).slice(0, 500);
+        console.error(`[ReportingReminderService] ${eventType} email to ${rcpt.email} failed (request still recorded):`, emailError);
+      }
       await this.logEvent({
         portfolioCompanyId: c.id,
         reportingPeriodIso: reportingIso,
         eventType,
         recipientEmail: rcpt.email,
-        status: "SENT",
+        status: emailError ? "EMAIL_FAILED" : "SENT",
         meta: {
+          ...(emailError ? { emailError } : {}),
           dueDate: dueIso,
           asOfDate: asOfIso,
           emailSubject: emailSnapshot.subject,

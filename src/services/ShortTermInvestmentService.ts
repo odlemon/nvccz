@@ -3,6 +3,7 @@ import { Decimal } from "@prisma/client/runtime/library";
 import { randomBytes } from "crypto";
 import { prisma } from "../utils/database";
 import AuditService from "./AuditService";
+import { classifyAuditEvent } from "./audit/auditEventTypes";
 import {
   assignNextAuditIdAndCreateJournal,
   createJournalEntryWithAuditSequence,
@@ -14,6 +15,8 @@ import { JournalEntryService } from "./JournalEntryService";
 import { MultiCurrencyService } from "./MultiCurrencyService";
 import {
   ShortTermInvestmentAccrualCalculator,
+  stiPostedDailyAccrual,
+  stiRound2,
   type StiCompoundingMethod,
   type StiDayCountConvention,
 } from "./ShortTermInvestmentAccrualCalculator";
@@ -213,7 +216,8 @@ export class ShortTermInvestmentService {
       auditTrailSequenceNumber?: number;
     }
   ) {
-    const absAmt = args.amount.abs().toDecimalPlaces(6, Decimal.ROUND_HALF_UP);
+    // `amount` is already the 2dp posted amount (see stiPostedDailyAccrual); round defensively.
+    const absAmt = stiRound2(args.amount.abs());
     if (absAmt.equals(0)) {
       return { journalEntry: null as null };
     }
@@ -402,8 +406,10 @@ export class ShortTermInvestmentService {
       accrualDateIso: params.accrualIso,
     });
 
-    const rounded = dailyAmount.toDecimalPlaces(6, Decimal.ROUND_HALF_UP);
-    const newRun = accruedBefore.plus(rounded);
+    const exact = dailyAmount.toDecimalPlaces(6, Decimal.ROUND_HALF_UP);
+    const newRun = accruedBefore.plus(exact);
+    // Posted (2dp) amount: round2(cumulative now) - round2(cumulative before); no per-day drift.
+    const rounded = stiPostedDailyAccrual(accruedBefore, newRun);
 
     const rep = await this.maybeFillFunctionalReporting({
       instrumentCurrencyId: instrument.currencyId,
@@ -811,8 +817,10 @@ export class ShortTermInvestmentService {
         accrualDateIso: cursor,
       });
 
-      const rounded = dailyAmount.toDecimalPlaces(6, Decimal.ROUND_HALF_UP);
-      const newRun = accruedBefore.plus(rounded);
+      const exact = dailyAmount.toDecimalPlaces(6, Decimal.ROUND_HALF_UP);
+      const newRun = accruedBefore.plus(exact);
+      // Posted (2dp) amount: round2(cumulative now) - round2(cumulative before); no per-day drift.
+      const rounded = stiPostedDailyAccrual(accruedBefore, newRun);
       const rep = await fxFor(cursor, rounded);
 
       lastCapitalErosion = new Decimal(rate.apy.toString()).isNegative();
@@ -1172,11 +1180,14 @@ export class ShortTermInvestmentService {
     if (!bankGl) {
       throw new Error("Settlement bank must have a linked GL account (Cash / CACE)");
     }
-    const accrued = lastAccrual
-      ? new Decimal(lastAccrual.runningAccruedBalance.toString())
-      : new Decimal(0);
-    const principal = new Decimal(instrument.principal.toString());
-    const cash = new Decimal(params.cashReceived);
+    // Posted accrued interest = round2(exact cumulative), which equals the sum of the posted 2dp daily accruals.
+    const accrued = stiRound2(
+      lastAccrual ? new Decimal(lastAccrual.runningAccruedBalance.toString()) : new Decimal(0)
+    );
+    const principal = stiRound2(new Decimal(instrument.principal.toString()));
+    const cash = stiRound2(new Decimal(params.cashReceived));
+    // All three are 2dp, so the plug is an exact 2dp amount and debits equal credits. Any difference between
+    // cash and principal + accrued goes to the existing interest-income plug line.
     const plug = cash.minus(principal).minus(accrued);
 
     const settings = await getOrCreateSettingsRow();
@@ -1194,6 +1205,20 @@ export class ShortTermInvestmentService {
         carryingFunctional = new Decimal(conv.convertedAmount);
       } catch {
         carryingFunctional = null;
+      }
+    }
+
+    // Realised FX = what the settlement journal removes from the investment accounts, translated at the settlement-date
+    // rate, minus the functional-currency book value those accounts carry (placement + posted accruals + net revaluation
+    // already booked). The settlement plug (cash minus principal minus accrued) is NOT part of this: it is already
+    // booked to interest income in the settlement journal, so including it would count the same cents twice.
+    let realizedFxDiff = new Decimal(0);
+    if (instrument.realizedFxGlAccountId && instrument.functionalCurrencyId && carryingFunctional != null) {
+      const historical = await this.historicalFunctionalBook({ instrument, throughDate: settlementDay });
+      if (historical == null) {
+        logger.warn(`STI ${instrument.id}: realised FX skipped, historical functional book could not be determined`);
+      } else {
+        realizedFxDiff = stiRound2(carryingFunctional.minus(historical));
       }
     }
 
@@ -1284,6 +1309,26 @@ export class ShortTermInvestmentService {
           },
         });
 
+        // Realised FX journal: header and both lines are created in this same transaction, so a failure anywhere
+        // rolls back the whole settlement (no one-sided or orphan journal, no swallowed error).
+        if (instrument.realizedFxGlAccountId && instrument.functionalCurrencyId && realizedFxDiff.abs().gte("0.01")) {
+          const fxRef = `STI-RFX-${instrument.id.slice(0, 8)}-${randomBytes(2).toString("hex").toUpperCase()}`;
+          await ShortTermInvestmentService.createFxJournalInTx(tx, {
+            transactionDate: settlementDay,
+            referenceNumber: fxRef,
+            description: `STI realized FX — ${instrument.name}`,
+            currencyId: instrument.functionalCurrencyId,
+            status: postingMode === "APPROVED" ? "POSTED" : "PENDING",
+            createdById: params.actorId,
+            diff: realizedFxDiff,
+            fxGlAccountId: instrument.realizedFxGlAccountId,
+            investmentGlAccountId: instrument.principalGlAccountId,
+            fxGainDescription: "Realized FX gain (functional)",
+            fxLossDescription: "Realized FX loss (functional)",
+            investmentDescription: "STI carrying value settlement (functional)",
+          });
+        }
+
         await AuditService.log({
           userId: params.actorId,
           action: "CREATE",
@@ -1299,81 +1344,141 @@ export class ShortTermInvestmentService {
       where: { id: params.instrumentId },
     });
 
-    if (
-      updatedInst?.realizedFxGlAccountId &&
-      updatedInst.functionalCurrencyId &&
-      carryingFunctional != null
-    ) {
-      try {
-        const cashF = await MultiCurrencyService.convertCurrency({
-          amount: cash.toNumber(),
-          fromCurrencyId: instrument.currencyId,
-          toCurrencyId: updatedInst.functionalCurrencyId,
-          date: settlementDay,
-        });
-        const diff = new Decimal(cashF.convertedAmount).minus(carryingFunctional);
-        if (diff.abs().gte("0.01")) {
-          const fxRef = `STI-RFX-${instrument.id.slice(0, 8)}-${randomBytes(2).toString("hex").toUpperCase()}`;
-          const headerDebit = diff.gt(0) ? diff.abs() : new Decimal(0);
-          const headerCredit = diff.lt(0) ? diff.abs() : new Decimal(0);
-          if (!headerDebit.isZero() || !headerCredit.isZero()) {
-            const jeFx = await createJournalEntryWithAuditSequence({
-              transactionDate: settlementDay,
-              referenceNumber: fxRef,
-              description: `STI realized FX — ${instrument.name}`,
-              totalAmount:
-                headerDebit.gt(0) ? headerDebit.toDecimalPlaces(2) : headerCredit.toDecimalPlaces(2),
-              currencyId: updatedInst.functionalCurrencyId,
-              status: postingMode === "APPROVED" ? "POSTED" : "PENDING",
-              createdById: params.actorId,
-            });
-            if (diff.gt(0)) {
-              await prisma.journalEntryLine.create({
-                data: {
-                  journalEntryId: jeFx.id,
-                  chartOfAccountId: updatedInst.realizedFxGlAccountId,
-                  debitAmount: new Decimal(0),
-                  creditAmount: diff.abs().toDecimalPlaces(3),
-                  description: "Realized FX gain (functional)",
-                },
-              });
-              await prisma.journalEntryLine.create({
-                data: {
-                  journalEntryId: jeFx.id,
-                  chartOfAccountId: updatedInst.principalGlAccountId,
-                  debitAmount: diff.abs().toDecimalPlaces(3),
-                  creditAmount: new Decimal(0),
-                  description: "STI carrying value settlement (functional)",
-                },
-              });
-            } else {
-              await prisma.journalEntryLine.create({
-                data: {
-                  journalEntryId: jeFx.id,
-                  chartOfAccountId: updatedInst.realizedFxGlAccountId,
-                  debitAmount: diff.abs().toDecimalPlaces(3),
-                  creditAmount: new Decimal(0),
-                  description: "Realized FX loss (functional)",
-                },
-              });
-              await prisma.journalEntryLine.create({
-                data: {
-                  journalEntryId: jeFx.id,
-                  chartOfAccountId: updatedInst.principalGlAccountId,
-                  debitAmount: new Decimal(0),
-                  creditAmount: diff.abs().toDecimalPlaces(3),
-                  description: "STI carrying value settlement (functional)",
-                },
-              });
-            }
-          }
-        }
-      } catch {
-        /* optional FX JE */
+    return updatedInst;
+  }
+
+  /**
+   * Posts a two-line FX journal (header + lines) inside the caller's transaction. diff > 0 is a gain:
+   * Dr investment, Cr FX gain. diff < 0 is a loss: Dr FX loss, Cr investment.
+   */
+  static async createFxJournalInTx(
+    tx: Prisma.TransactionClient,
+    p: {
+      transactionDate: Date;
+      referenceNumber: string;
+      description: string;
+      currencyId: string;
+      status: string;
+      createdById: string;
+      diff: Decimal;
+      fxGlAccountId: string;
+      investmentGlAccountId: string;
+      fxGainDescription: string;
+      fxLossDescription: string;
+      investmentDescription: string;
+    }
+  ) {
+    const amount = stiRound2(p.diff.abs());
+    const gain = p.diff.gt(0);
+    const je = await assignNextAuditIdAndCreateJournal(tx, {
+      transactionDate: p.transactionDate,
+      referenceNumber: p.referenceNumber,
+      description: p.description,
+      totalAmount: amount,
+      currencyId: p.currencyId,
+      status: p.status,
+      createdById: p.createdById,
+    });
+    await tx.journalEntryLine.create({
+      data: {
+        journalEntryId: je.id,
+        chartOfAccountId: p.fxGlAccountId,
+        debitAmount: gain ? new Decimal(0) : amount,
+        creditAmount: gain ? amount : new Decimal(0),
+        description: gain ? p.fxGainDescription : p.fxLossDescription,
+      },
+    });
+    await tx.journalEntryLine.create({
+      data: {
+        journalEntryId: je.id,
+        chartOfAccountId: p.investmentGlAccountId,
+        debitAmount: gain ? amount : new Decimal(0),
+        creditAmount: gain ? new Decimal(0) : amount,
+        description: p.investmentDescription,
+      },
+    });
+    return je;
+  }
+
+  /**
+   * Net (debit - credit) of the instrument's revaluation journals already booked to the investment GL account.
+   * Voided / rejected revaluation journals do not count (a void reverses the journal and drops both from reports).
+   */
+  static async bookedRevaluationFunctional(
+    client: Prisma.TransactionClient | typeof prisma,
+    instrumentId: string,
+    investmentGlAccountId: string
+  ): Promise<Decimal> {
+    const rows = await (client as any).shortTermInvestmentFxRevaluation.findMany({
+      where: { instrumentId, journalEntry: { status: { notIn: ["VOID", "REJECTED"] } } },
+      select: {
+        journalEntry: {
+          select: {
+            journalEntryLines: {
+              where: { chartOfAccountId: investmentGlAccountId },
+              select: { debitAmount: true, creditAmount: true },
+            },
+          },
+        },
+      },
+    });
+    let net = new Decimal(0);
+    for (const r of rows) {
+      for (const l of r.journalEntry?.journalEntryLines ?? []) {
+        net = net.plus(l.debitAmount.toString()).minus(l.creditAmount.toString());
       }
     }
+    return net;
+  }
 
-    return updatedInst;
+  /**
+   * Functional-currency book value of the investment accounts at `throughDate`: principal at the placement-date rate
+   * plus each posted (2dp) accrual at its own rate plus revaluation already booked. Null when it cannot be derived.
+   */
+  static async historicalFunctionalBook(p: {
+    instrument: {
+      id: string;
+      principal: any;
+      currencyId: string;
+      functionalCurrencyId: string | null;
+      startDate: Date;
+      principalGlAccountId: string;
+    };
+    throughDate: Date;
+  }): Promise<Decimal | null> {
+    const inst = p.instrument;
+    if (!inst.functionalCurrencyId) return null;
+    try {
+      const placed = await MultiCurrencyService.convertCurrency({
+        amount: stiRound2(new Decimal(inst.principal.toString())).toNumber(),
+        fromCurrencyId: inst.currencyId,
+        toCurrencyId: inst.functionalCurrencyId,
+        date: inst.startDate,
+      });
+      let book = new Decimal(placed.convertedAmount);
+      const accruals = await prisma.shortTermInvestmentAccrual.findMany({
+        where: { instrumentId: inst.id, accrualDate: { lte: p.throughDate } },
+      });
+      for (const a of accruals) {
+        if (a.reportingAmountFunctional != null) {
+          book = book.plus(a.reportingAmountFunctional.toString());
+        } else {
+          const amt = new Decimal(a.amountInstrumentCcy.toString());
+          if (amt.isZero()) continue;
+          const c = await MultiCurrencyService.convertCurrency({
+            amount: amt.toNumber(),
+            fromCurrencyId: inst.currencyId,
+            toCurrencyId: inst.functionalCurrencyId,
+            date: accrualDateFromIso(a.accrualDate.toISOString().slice(0, 10)),
+          });
+          book = book.plus(c.convertedAmount);
+        }
+      }
+      const reval = await this.bookedRevaluationFunctional(prisma, inst.id, inst.principalGlAccountId);
+      return book.plus(reval);
+    } catch {
+      return null;
+    }
   }
 
   /** YYYY-MM — last calendar day as YYYY-MM-DD (UTC calendar). */
@@ -1422,10 +1527,11 @@ export class ShortTermInvestmentService {
         },
         orderBy: { accrualDate: "desc" },
       });
-      const accrued = lastAccrual
-        ? new Decimal(lastAccrual.runningAccruedBalance.toString())
-        : new Decimal(0);
-      const principal = new Decimal(inst.principal.toString());
+      // The GL holds the posted 2dp accrued interest (round2 of the running balance), not the exact 6dp balance.
+      const accrued = stiRound2(
+        lastAccrual ? new Decimal(lastAccrual.runningAccruedBalance.toString()) : new Decimal(0)
+      );
+      const principal = stiRound2(new Decimal(inst.principal.toString()));
       const carrying = principal.plus(accrued);
 
       let bookFunctional = new Decimal(0);
@@ -1472,8 +1578,12 @@ export class ShortTermInvestmentService {
           toCurrencyId: inst.functionalCurrencyId!,
           date: monthEnd,
         });
-        const revisedCarrying = new Decimal(revised.convertedAmount);
-        const diff = revisedCarrying.minus(bookFunctional);
+        const revisedCarrying = stiRound2(revised.convertedAmount);
+        // Target cumulative revaluation (revised carrying minus book, both on posted 2dp amounts) less what earlier
+        // revaluation journals already booked: only the increment is posted.
+        const bookedBefore = await this.bookedRevaluationFunctional(prisma, inst.id, inst.principalGlAccountId);
+        const targetCumulative = revisedCarrying.minus(stiRound2(bookFunctional));
+        const diff = stiRound2(targetCumulative.minus(bookedBefore));
         if (diff.abs().lt("0.01")) {
           summary.push({ instrumentId: inst.id, outcome: "immaterial" });
           continue;
@@ -1483,70 +1593,35 @@ export class ShortTermInvestmentService {
         const postingMode = settings.postingMode as StiPostingMode;
         const fxRef = `STI-UFX-${inst.id.slice(0, 8)}-${params.yearMonth}-${randomBytes(2).toString("hex").toUpperCase()}`;
 
-        const je = await createJournalEntryWithAuditSequence({
-          transactionDate: monthEnd,
-          referenceNumber: fxRef,
-          description: `STI unrealized FX reval ${params.yearMonth} — ${inst.name}`,
-          totalAmount: diff.abs().toDecimalPlaces(2),
-          currencyId: inst.functionalCurrencyId!,
-          status: postingMode === "APPROVED" ? "POSTED" : "PENDING",
-          createdById: params.actorId,
-        });
-
-        // UAT/Accounting: FX revaluation must adjust the investment carrying value on the Balance Sheet
-        // and book the delta to an Unrealized FX Gain/Loss P&L account.
-        const fxGl = inst.unrealizedFxGlAccountId!;
-        const invGl = inst.principalGlAccountId;
-
-        if (diff.gt(0)) {
-          await prisma.journalEntryLine.create({
-            data: {
-              journalEntryId: je.id,
-              chartOfAccountId: fxGl,
-              debitAmount: new Decimal(0),
-              creditAmount: diff.abs().toDecimalPlaces(3),
-              description: "Unrealized FX gain (functional)",
-            },
-          });
-          await prisma.journalEntryLine.create({
-            data: {
-              journalEntryId: je.id,
-              chartOfAccountId: invGl,
-              debitAmount: diff.abs().toDecimalPlaces(3),
-              creditAmount: new Decimal(0),
-              description: "STI carrying value revaluation (functional)",
-            },
-          });
-        } else {
-          await prisma.journalEntryLine.create({
-            data: {
-              journalEntryId: je.id,
-              chartOfAccountId: fxGl,
-              debitAmount: diff.abs().toDecimalPlaces(3),
-              creditAmount: new Decimal(0),
-              description: "Unrealized FX loss (functional)",
-            },
-          });
-          await prisma.journalEntryLine.create({
-            data: {
-              journalEntryId: je.id,
-              chartOfAccountId: invGl,
-              debitAmount: new Decimal(0),
-              creditAmount: diff.abs().toDecimalPlaces(3),
-              description: "STI carrying value revaluation (functional)",
-            },
-          });
-        }
-
-        await prisma.shortTermInvestmentFxRevaluation.create({
-          data: {
-            instrumentId: inst.id,
-            yearMonth: params.yearMonth,
-            journalEntryId: je.id,
-            priorCarryingFunctional: bookFunctional.toDecimalPlaces(6),
-            revisedCarryingFunctional: revisedCarrying.toDecimalPlaces(6),
+        // Header, both lines and the revaluation record commit together or not at all.
+        await prisma.$transaction(
+          async (tx) => {
+            const je = await ShortTermInvestmentService.createFxJournalInTx(tx, {
+              transactionDate: monthEnd,
+              referenceNumber: fxRef,
+              description: `STI unrealized FX reval ${params.yearMonth} — ${inst.name}`,
+              currencyId: inst.functionalCurrencyId!,
+              status: postingMode === "APPROVED" ? "POSTED" : "PENDING",
+              createdById: params.actorId,
+              diff,
+              fxGlAccountId: inst.unrealizedFxGlAccountId!,
+              investmentGlAccountId: inst.principalGlAccountId,
+              fxGainDescription: "Unrealized FX gain (functional)",
+              fxLossDescription: "Unrealized FX loss (functional)",
+              investmentDescription: "STI carrying value revaluation (functional)",
+            });
+            await tx.shortTermInvestmentFxRevaluation.create({
+              data: {
+                instrumentId: inst.id,
+                yearMonth: params.yearMonth,
+                journalEntryId: je.id,
+                priorCarryingFunctional: stiRound2(bookFunctional).plus(bookedBefore).toDecimalPlaces(6),
+                revisedCarryingFunctional: revisedCarrying.toDecimalPlaces(6),
+              },
+            });
           },
-        });
+          { maxWait: 30_000, timeout: 60_000 }
+        );
 
         summary.push({ instrumentId: inst.id, outcome: "posted" });
       } catch (e: any) {
@@ -1622,7 +1697,7 @@ export class ShortTermInvestmentService {
     },
   } as const;
 
-  static async getDashboard(params: { asOfIso: string; broker?: string }) {
+  static async getDashboard(params: { asOfIso: string; broker?: string; userId?: string }) {
     const asOf = accrualDateFromIso(params.asOfIso);
     const active = await prisma.shortTermInvestmentInstrument.findMany({
       where: {
@@ -1818,7 +1893,8 @@ export class ShortTermInvestmentService {
         accrualDate: { lte: asOf },
         instrument: { status: "ACTIVE" },
       },
-      take: 100,
+      // No small cap: the page counts drafts per investment and labels "Approve N interest journals" from these rows.
+      take: 5000,
       include: { instrument: { select: { name: true } } },
       orderBy: { accrualDate: "desc" },
     });
@@ -1925,23 +2001,42 @@ export class ShortTermInvestmentService {
     }
 
     // placements over the approval threshold wait for the CFO before any instrument exists
-    const pendingRequests = await prisma.approvalRequest.findMany({
-      where: { stageType: "INVESTMENT_BOOKING", status: "PENDING" },
-      orderBy: { requestDate: "desc" },
-      take: 50,
-      select: { id: true, entityData: true, requestDate: true, requestedBy: { select: { firstName: true, lastName: true, email: true } } },
-    }).catch(() => [] as any[]);
+    const pendingRequests = params.userId
+      ? await prisma.approvalRequest.findMany({
+          where: {
+            stageType: "INVESTMENT_BOOKING",
+            status: "PENDING",
+            OR: [
+              { requestedById: params.userId },
+              { approvals: { some: { status: "PENDING", OR: [{ approverId: params.userId }, { delegatedToId: params.userId }] } } },
+            ],
+          },
+          orderBy: { requestDate: "desc" },
+          take: 50,
+          select: { entityData: true, requestDate: true, requestedBy: { select: { firstName: true, lastName: true, email: true } } },
+        }).catch(() => [] as any[])
+      : [];
     const pendingPlacements = pendingRequests.map((r: any) => {
       const d = (r.entityData || {}) as any;
       const who = r.requestedBy ? [r.requestedBy.firstName, r.requestedBy.lastName].filter(Boolean).join(" ") || r.requestedBy.email : null;
+      const initialApy = d.initialApy;
+      const apyAsOf = initialApy && typeof initialApy === "object" && initialApy.percent != null
+        ? Number(initialApy.percent) / 100
+        : initialApy != null && Number.isFinite(Number(initialApy))
+          ? Number(initialApy)
+          : null;
       return {
-        approvalRequestId: r.id,
         name: d.name ?? null,
+        category: d.category ?? null,
         broker: d.broker ?? null,
         principal: d.principal != null ? Number(d.principal) : null,
         currencyCode: d.currencyCode ?? null,
         amountUsd: d.amountUsd != null ? Number(d.amountUsd) : null,
+        apyAsOf,
+        compoundingMethod: d.compoundingMethod ?? null,
+        dayCountConvention: d.dayCountConvention ?? null,
         startDate: d.startDateIso ?? null,
+        maturityDate: d.maturityDateIso ?? null,
         requestedBy: who,
         requestedAt: r.requestDate.toISOString(),
       };
@@ -2172,91 +2267,89 @@ export class ShortTermInvestmentService {
       realizedFxGlAccountId: payload.realizedFxGlAccountId ?? null,
     });
 
-    const row = await prisma.shortTermInvestmentInstrument.create({
-      data: {
-        name: payload.name,
-        category: payload.category ?? undefined,
-        broker: payload.broker ?? undefined,
-        principal: new Decimal(payload.principal.toString()),
-        currencyId: payload.currencyId,
-        functionalCurrencyId: payload.functionalCurrencyId ?? undefined,
-        compoundingMethod,
-        dayCountConvention,
-        settlementBankId: payload.settlementBankId,
-        principalGlAccountId: payload.principalGlAccountId,
-        accruedInterestGlAccountId: payload.accruedInterestGlAccountId,
-        interestIncomeGlAccountId: payload.interestIncomeGlAccountId,
-        negativeYieldExpenseGlAccountId: payload.negativeYieldExpenseGlAccountId,
-        unrealizedFxGlAccountId: payload.unrealizedFxGlAccountId ?? undefined,
-        realizedFxGlAccountId: payload.realizedFxGlAccountId ?? undefined,
-        startDate: accrualDateFromIso(payload.startDateIso),
-        maturityDate: payload.maturityDateIso
-          ? accrualDateFromIso(payload.maturityDateIso)
-          : undefined,
-        createdById: ctx.userId,
-        apyRates: {
-          create: {
-            effectiveFrom: accrualDateFromIso(eff),
-            apy: normalizeApyInputToDecimal(payload.initialApy),
-            createdById: ctx.userId,
+    // Reject up-front when the funding bank is already reconciled past the start date, so nothing is created.
+    await ShortTermInvestmentService.assertStartDateOpenForBank(settlementBank.id, payload.startDateIso);
+
+    // Instrument, placement journal and bank (cashbook) leg are ONE transaction: if the cashbook line cannot be
+    // created (reconciled-period lock etc.) everything rolls back, so the bank ledger and cashbook never diverge.
+    const settings2 = await getOrCreateSettingsRow();
+    const placementMode = settings2.postingMode as StiPostingMode;
+    const placementRef = (id: string) => `STI-PLC-${id.slice(0, 8)}-${payload.startDateIso.replace(/-/g, "")}`;
+    const { recordBankLeg } = await import("./CashbookJournalLinkService");
+    const row = await prisma.$transaction(
+      async (tx) => {
+        const row = await tx.shortTermInvestmentInstrument.create({
+        data: {
+          name: payload.name,
+          category: payload.category ?? undefined,
+          broker: payload.broker ?? undefined,
+          principal: new Decimal(payload.principal.toString()),
+          currencyId: payload.currencyId,
+          functionalCurrencyId: payload.functionalCurrencyId ?? undefined,
+          compoundingMethod,
+          dayCountConvention,
+          settlementBankId: payload.settlementBankId,
+          principalGlAccountId: payload.principalGlAccountId,
+          accruedInterestGlAccountId: payload.accruedInterestGlAccountId,
+          interestIncomeGlAccountId: payload.interestIncomeGlAccountId,
+          negativeYieldExpenseGlAccountId: payload.negativeYieldExpenseGlAccountId,
+          unrealizedFxGlAccountId: payload.unrealizedFxGlAccountId ?? undefined,
+          realizedFxGlAccountId: payload.realizedFxGlAccountId ?? undefined,
+          startDate: accrualDateFromIso(payload.startDateIso),
+          maturityDate: payload.maturityDateIso
+            ? accrualDateFromIso(payload.maturityDateIso)
+            : undefined,
+          createdById: ctx.userId,
+          apyRates: {
+            create: {
+              effectiveFrom: accrualDateFromIso(eff),
+              apy: normalizeApyInputToDecimal(payload.initialApy),
+              createdById: ctx.userId,
+            },
           },
         },
+        include: { apyRates: true },
+      });
+
+        // Written with the tx client (AuditService.log uses the global client) so the audit row rolls back with the booking.
+        await tx.auditLog.create({
+          data: {
+            userId: ctx.userId,
+            action: "CREATE",
+            entityType: "ShortTermInvestmentInstrument",
+            entityId: row.id,
+            newValues: { id: row.id, name: row.name, principal: row.principal.toString() } as any,
+            ipAddress: ctx.ipAddress ? String(ctx.ipAddress).slice(0, 191) : undefined,
+            userAgent: ctx.userAgent ? String(ctx.userAgent).slice(0, 500) : undefined,
+            eventType: classifyAuditEvent("CREATE", "ShortTermInvestmentInstrument"),
+          },
+        });
+
+        // Placement journal: DR principal GL / CR settlement bank GL, plus the matching cashbook payment.
+        const ref = placementRef(row.id);
+        const exists = await tx.journalEntry.findFirst({ where: { referenceNumber: ref }, select: { id: true } });
+        if (!exists) {
+          const placementJE = await assignNextAuditIdAndCreateJournal(tx, {
+            transactionDate: accrualDateFromIso(payload.startDateIso),
+            referenceNumber: ref,
+            description: `Short-term investment placement — ${row.name} (${payload.startDateIso})`,
+            totalAmount: row.principal,
+            currencyId: row.currencyId,
+            status: placementMode === "APPROVED" ? "POSTED" : "PENDING",
+            createdById: ctx.userId,
+          });
+          await tx.journalEntryLine.create({
+            data: { journalEntryId: placementJE.id, chartOfAccountId: row.principalGlAccountId, debitAmount: row.principal, creditAmount: 0, description: `Investment principal placed — ${row.name}` },
+          });
+          await tx.journalEntryLine.create({
+            data: { journalEntryId: placementJE.id, chartOfAccountId: settlementBank.glAccountId!, debitAmount: 0, creditAmount: row.principal, description: `Cash deployed to ${row.name}` },
+          });
+          await recordBankLeg(tx, { bankId: settlementBank.id, journalEntryId: placementJE.id, journalStatus: placementJE.status, type: "PAYMENT", amount: row.principal, transactionDate: accrualDateFromIso(payload.startDateIso), description: `Investment placed: ${row.name}`, reference: ref, contraAccountId: row.principalGlAccountId, createdById: ctx.userId });
+        }
+        return row;
       },
-      include: { apyRates: true },
-    });
-
-    await AuditService.log({
-      userId: ctx.userId,
-      action: "CREATE",
-      entityType: "ShortTermInvestmentInstrument",
-      entityId: row.id,
-      newValues: { id: row.id, name: row.name, principal: row.principal.toString() },
-      ipAddress: ctx.ipAddress ?? undefined,
-      userAgent: ctx.userAgent ?? undefined,
-    });
-
-    // Post the placement journal entry: DR principalGlAccount (Investment Asset) / CR settlement bank.
-    // This records the cash outflow when the investment is placed, matching the settlement JE that
-    // credits the principal GL on maturity. Without this, the asset account has unmatched credits.
-    const placementRef = `STI-PLC-${row.id.slice(0, 8)}-${payload.startDateIso.replace(/-/g, "")}`;
-    const placementJEExists = await prisma.journalEntry.findFirst({
-      where: { referenceNumber: placementRef },
-      select: { id: true },
-    });
-    if (!placementJEExists) {
-      const settings2 = await getOrCreateSettingsRow();
-      const placementMode = settings2.postingMode as StiPostingMode;
-      const placementJE = await createJournalEntryWithAuditSequence({
-        transactionDate: accrualDateFromIso(payload.startDateIso),
-        referenceNumber: placementRef,
-        description: `Short-term investment placement — ${row.name} (${payload.startDateIso})`,
-        totalAmount: row.principal,
-        currencyId: row.currencyId,
-        status: placementMode === "APPROVED" ? "POSTED" : "PENDING",
-        createdById: ctx.userId,
-      });
-      await prisma.journalEntryLine.create({
-        data: {
-          journalEntryId: placementJE.id,
-          chartOfAccountId: row.principalGlAccountId,
-          debitAmount: row.principal,
-          creditAmount: 0,
-          description: `Investment principal placed — ${row.name}`,
-        },
-      });
-      await prisma.journalEntryLine.create({
-        data: {
-          journalEntryId: placementJE.id,
-          chartOfAccountId: settlementBank.glAccountId!,
-          debitAmount: 0,
-          creditAmount: row.principal,
-          description: `Cash deployed to ${row.name}`,
-        },
-      });
-      // the cash paid out is a cashbook line on the settlement bank, so the bank account reconciles
-      const { recordBankLeg } = await import("./CashbookJournalLinkService");
-      await recordBankLeg(null, { bankId: settlementBank.id, journalEntryId: placementJE.id, journalStatus: placementJE.status, type: "PAYMENT", amount: row.principal, transactionDate: accrualDateFromIso(payload.startDateIso), description: `Investment placed: ${row.name}`, reference: placementRef, contraAccountId: row.principalGlAccountId, createdById: ctx.userId });
-    }
+      { maxWait: 60_000, timeout: 120_000 }
+    );
 
     // Backfill from instrument `startDate` through fiscal "today" immediately so backdated
     // instruments do not appear to accrue only from `createdAt` (which happens if nothing
@@ -2282,6 +2375,27 @@ export class ShortTermInvestmentService {
     return initialAccrualCatchUpWarning
       ? ({ ...row, initialAccrualCatchUpWarning } as typeof row & { initialAccrualCatchUpWarning: string })
       : row;
+  }
+
+  /**
+   * The funding bank is reconciled up to a date: nothing may be booked to it on or before that date. Checked at
+   * request time and again at booking, so the maker is told immediately instead of the CFO's approval failing.
+   */
+  static async assertStartDateOpenForBank(bankId: string, startDateIso: string) {
+    const last = await prisma.cashbookReconciliationSession.findFirst({
+      where: { bankId, status: "FINALIZED" },
+      orderBy: { statementDate: "desc" },
+      select: { statementDate: true, bank: { select: { name: true } } },
+    });
+    if (!last) return;
+    const through = last.statementDate.toISOString().slice(0, 10);
+    if (String(startDateIso).slice(0, 10) <= through) {
+      const fmt = (iso: string) => new Date(`${iso}T00:00:00Z`).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+      throw Object.assign(
+        new Error(`Start date must be after ${fmt(through)} because ${last.bank?.name || "this bank"} is reconciled up to ${fmt(through)}.`),
+        { statusCode: 409, code: "BANK_PERIOD_RECONCILED" }
+      );
+    }
   }
 
   static async appendApyRate(params: {

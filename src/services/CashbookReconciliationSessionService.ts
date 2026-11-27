@@ -6,6 +6,7 @@ import {
 import { prisma } from "../utils/database";
 import PeriodLockService from "./PeriodLockService";
 import AuditService from "./AuditService";
+import { getStatementFinishBlockers } from "./bankReconciliationFinishRules";
 
 const BALANCE_EPS = 0.01;
 
@@ -122,6 +123,8 @@ export class CashbookReconciliationSessionService {
     };
     if (!params.includeReconciled) {
       where.isReconciled = false;
+      // the opening balance receipt is inside the statement's opening balance, never an item to reconcile
+      where.NOT = { AND: [{ reference: { startsWith: "OB-" } }, { description: { startsWith: "Opening balances" } }] };
     }
 
     const entries = await prisma.cashbookEntry.findMany({
@@ -547,8 +550,30 @@ export class CashbookReconciliationSessionService {
     const linked: any[] = await prisma.$queryRawUnsafe("SELECT bank_statement_id FROM cashbook_reconciliation_statements WHERE session_id = ? LIMIT 1", session.id);
     const statementId = linked[0]?.bank_statement_id || null;
     if (statementId) {
-      const unmatched = await prisma.bankStatementItem.count({ where: { statementId, isMatched: false } });
-      if (unmatched) throw new Error(`${unmatched} statement line(s) are not matched to the cashbook; match them, or book the ones that are not in the books (charges, interest).`);
+      const statementLines = await prisma.bankStatementItem.findMany({
+        where: { statementId },
+        select: { id: true, isMatched: true, matchedTransactionId: true },
+      });
+      // a line matched to several entries (one deposit covering several receipts) has one row per entry
+      const matchRows: any[] = await prisma.$queryRawUnsafe("SELECT m.item_id, m.cashbook_entry_id FROM bank_statement_item_matches m JOIN bank_statement_items i ON i.id = m.item_id WHERE i.statementId = ?", statementId);
+      const unmatched = statementLines.filter((line) => !line.isMatched || (!line.matchedTransactionId && !matchRows.some((m) => m.item_id === line.id))).length;
+      const matchedEntryIdsAll = statementLines.filter((line) => line.isMatched).flatMap((line) => {
+        const own = matchRows.filter((m) => m.item_id === line.id).map((m) => m.cashbook_entry_id);
+        return own.length ? own : [line.matchedTransactionId];
+      });
+      const selectedIds = session.lines.filter((line) => line.selected).map((line) => line.cashbookEntryId);
+      const currentTotalReceived = session.lines.filter((line) => line.selected && line.cashbookEntry.type === CashbookEntryType.RECEIPT).reduce((sum, line) => sum + num(line.cashbookEntry.amount), 0);
+      const currentTotalPaid = session.lines.filter((line) => line.selected && line.cashbookEntry.type === CashbookEntryType.PAYMENT).reduce((sum, line) => sum + num(line.cashbookEntry.amount), 0);
+      const difference = round2(num(session.statementEndBalance) - round2((opening ?? 0) + currentTotalReceived - currentTotalPaid));
+      const finishBlockers = getStatementFinishBlockers({
+        statementPresent: true,
+        openingBalance: opening,
+        unmatchedStatementLines: unmatched,
+        matchedEntryIds: matchedEntryIdsAll,
+        selectedEntryIds: selectedIds,
+        difference,
+      });
+      if (finishBlockers.length) throw Object.assign(new Error(finishBlockers.join(" ")), { statusCode: 409 }); // a business-rule refusal, not a server failure
     }
 
     const selectedLines = session.lines.filter((l) => l.selected);
@@ -587,15 +612,11 @@ export class CashbookReconciliationSessionService {
     await prisma.$transaction(
       async (tx) => {
         // claimed only while still unreconciled: two reconciliations finishing at once cannot both clear an entry
-        const claimed = await tx.cashbookEntry.updateMany({
-          where: { id: { in: entryIds }, isReconciled: false },
-          data: {
-            isReconciled: true,
-            reconciledAt: now,
-            reconciledById: params.userId,
-            cashbookReconciliationSessionId: params.sessionId,
-          },
-        });
+        // raw UPDATE: Prisma updateMany on MySQL does not re-check isReconciled at write time (UAT-D-301 family)
+        const claimedRows = entryIds.length
+          ? Number(await tx.$executeRaw`UPDATE cashbook_entries SET isReconciled = 1, reconciledAt = ${now}, reconciledById = ${params.userId}, cashbook_reconciliation_session_id = ${params.sessionId}, updatedAt = NOW(3) WHERE id IN (${Prisma.join(entryIds)}) AND isReconciled = 0`)
+          : 0;
+        const claimed = { count: claimedRows };
         if (claimed.count !== entryIds.length) {
           throw new Error("Some of the ticked entries were reconciled elsewhere a moment ago; reload the reconciliation.");
         }
@@ -642,6 +663,7 @@ export class CashbookReconciliationSessionService {
       });
       if (linked[0]) {
         await tx.$executeRawUnsafe("DELETE FROM cashbook_reconciliation_statements WHERE session_id = ?", params.sessionId);
+        await tx.$executeRawUnsafe("DELETE FROM bank_statement_item_matches WHERE item_id IN (SELECT id FROM bank_statement_items WHERE statementId = ?)", linked[0].bank_statement_id);
         await tx.bankStatementItem.deleteMany({ where: { statementId: linked[0].bank_statement_id } });
         await tx.bankStatement.delete({ where: { id: linked[0].bank_statement_id } }).catch(() => null);
       }

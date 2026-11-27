@@ -6,6 +6,7 @@ import { EmailNotificationService } from './EmailNotificationService';
 import { companyNameShortFromEnv } from "../config/companyDisplay";
 import { PortfolioCompanyAccountingService } from './PortfolioCompanyAccountingService';
 import { join } from 'path';
+import * as XLSX from "xlsx";
 import { readFileSync } from 'fs';
 import {
   canonicalFieldDefaults,
@@ -17,11 +18,12 @@ import {
   normalizeOperationalKpiPayload,
   OPERATIONAL_KPI_NUMERIC_INVALID,
 } from "../config/operationalKpiFieldSchema";
-import { totalsFromIncomeLineItems, totalsFromSofpCurrent } from "../utils/reportingDerivedKpis";
+import { totalsFromIncomeLineItems, totalsFromSofpCurrent, totalsFromCashflowLineItems } from "../utils/reportingDerivedKpis";
 import { InvestmentMonitoringKpiService } from "./InvestmentMonitoringKpiService";
 import AuditService from "./AuditService";
 import { ReportingPeriodKpiService, priorPeriodRevenueFromSnapshot } from "./ReportingPeriodKpiService";
 import { isReportTypeAcceptWithoutAccounting } from "../config/financialReportAcceptPolicy";
+import { JournalEntryService } from "./JournalEntryService";
 
 export type FinancialReportType = 
   'INCOME_STATEMENTS' | 
@@ -100,7 +102,11 @@ export class FinancialReportService {
       where: { id: report.portfolioCompanyId },
       select: { userId: true },
     });
-    const ownsCompany = company?.userId === applicantUserId;
+    const teamMember = await prisma.investeeCompanyTeamMember.findFirst({
+      where: { portfolioCompanyId: report.portfolioCompanyId, userId: applicantUserId, status: "ACTIVE" },
+      select: { id: true },
+    });
+    const ownsCompany = company?.userId === applicantUserId || !!teamMember;
     const isSubmitter = report.submittedById === applicantUserId;
     if (!ownsCompany && !isSubmitter) {
       throw new Error("Report does not belong to you");
@@ -198,8 +204,9 @@ export class FinancialReportService {
     const rhs = t.totalLiabilities + t.equity;
     const diff = Math.abs(t.totalAssets - rhs);
     if (diff > 0.02) {
-      throw new Error(
-        `Accounting Error: Balance Sheet is out of balance by $${diff.toFixed(2)}. (${periodLabel})`
+      throw Object.assign(
+        new Error(`Accounting Error: Balance Sheet is out of balance by $${diff.toFixed(2)}. (${periodLabel})`),
+        { statusCode: 400 }
       );
     }
   }
@@ -497,6 +504,20 @@ export class FinancialReportService {
     return out;
   }
 
+  private static preserveSourceNotes(normalized: any, dataSnapshot: any): any {
+    const rawNotes = dataSnapshot && typeof dataSnapshot === "object" ? dataSnapshot.sourceNotes : null;
+    if (!rawNotes || typeof rawNotes !== "object" || Array.isArray(rawNotes)) return normalized;
+    const notes = Object.fromEntries(
+      Object.entries(rawNotes)
+        .filter(([key, value]) => /^[A-Za-z][A-Za-z0-9_-]{0,79}$/.test(key) && typeof value === "string")
+        .slice(0, 100)
+        .map(([key, value]) => [key, String(value).replace(/\u0000/g, "").trim().slice(0, 2000)])
+        .filter(([, value]) => value.length > 0)
+    );
+    if (!normalized || typeof normalized !== "object" || Array.isArray(normalized)) return normalized;
+    return { ...normalized, ...(Object.keys(notes).length ? { sourceNotes: notes } : {}) };
+  }
+
   private static normalizeReportDataOrThrow(reportType: string, dataSnapshot: any): any {
     if (dataSnapshot === null || dataSnapshot === undefined) return null;
     if (typeof dataSnapshot !== "object") {
@@ -511,7 +532,16 @@ export class FinancialReportService {
       for (const k of Object.keys(defaults)) {
         out[k] = this.parseStrictLineItemNumber(k, src[k], defaults[k]);
       }
-      return out;
+      // Convention (RPT-005): costs are entered as positive amounts and the statement subtracts them.
+      const costKeys = new Set(["returnsRefundsAndAllowances", "lessInterestExpense", "lessIncomeTaxExpense"]);
+      for (const f of incomeStatementSchema.fields as any[]) {
+        if (f.section === "Cost of goods sold" || f.section === "Operating expenses") costKeys.add(f.key);
+      }
+      const negatives = (incomeStatementSchema.fields as any[]).filter((f) => costKeys.has(f.key) && Number(out[f.key]) < 0).map((f) => f.label);
+      if (negatives.length) {
+        throw Object.assign(new Error(`Enter costs as positive amounts, the income statement subtracts them. Negative values were entered for: ${negatives.join(", ")}.`), { statusCode: 400 });
+      }
+      return this.preserveSourceNotes(out, dataSnapshot);
     }
 
     if (rt === "STATEMENT_OF_FINANCIAL_POSITION" || rt === "BALANCE_SHEET") {
@@ -550,7 +580,7 @@ export class FinancialReportService {
       if (this.sofpPeriodHasAnyNonZero(result.priorPeriod)) {
         this.assertStatementOfFinancialPositionBalanced("prior period", result.priorPeriod);
       }
-      return result;
+      return this.preserveSourceNotes(result, dataSnapshot);
     }
 
     if (rt === "CASHFLOW_STATEMENTS" || rt === "CASHFLOW_STATEMENT") {
@@ -560,7 +590,23 @@ export class FinancialReportService {
       for (const k of Object.keys(defaults)) {
         out[k] = this.parseStrictLineItemNumber(k, src[k], defaults[k]);
       }
-      return out;
+      // RPT-007: opening cash plus operating, investing and financing movements must equal the closing cash entered.
+      const v = (k: string) => Number(out[k]) || 0;
+      const operating = v("cashReceiptsCustomers") + v("cashReceiptsOtherOperations")
+        - v("cashPaidInventoryPurchases") - v("cashPaidGeneralOperatingAndAdministrativeExpenses") - v("cashPaidWageExpenses") - v("cashPaidInterest") - v("cashPaidIncomeTaxes");
+      const investing = v("investingReceiptsSaleOfPropertyAndEquipment") + v("investingReceiptsCollectionOfPrincipalOnLoans") + v("investingReceiptsSaleOfInvestmentSecurities")
+        - v("investingPaidPurchaseOfPropertyAndEquipment") - v("investingPaidMakingLoansToOtherEntities") - v("investingPaidPurchaseOfInvestmentSecurities");
+      const financing = v("financingReceiptsIssuanceOfStock") + v("financingReceiptsBorrowing")
+        - v("financingPaidRepurchaseOfStockTreasuryStock") - v("financingPaidRepaymentOfLoans") - v("financingPaidDividends");
+      const computedClosing = v("cashAtBeginningOfYear") + operating + investing + financing;
+      const entered = v("cashAtEndOfYear");
+      if ((operating !== 0 || investing !== 0 || financing !== 0 || entered !== 0) && Math.abs(computedClosing - entered) > 0.02) {
+        const f = (x: number) => x.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        throw Object.assign(new Error(
+          `Cash flow does not reconcile: opening cash ${f(v("cashAtBeginningOfYear"))} + operating ${f(operating)} + investing ${f(investing)} + financing ${f(financing)} = ${f(computedClosing)}, but closing cash is ${f(entered)}.`
+        ), { statusCode: 400 });
+      }
+      return this.preserveSourceNotes(out, dataSnapshot);
     }
 
     if (rt === "OPERATIONAL_KPIS") {
@@ -571,14 +617,14 @@ export class FinancialReportService {
           ? (dataSnapshot as any).operational
           : dataSnapshot;
       const operational = normalizeOperationalKpiPayload(raw ?? {});
-      return { operational };
+      return this.preserveSourceNotes({ operational }, dataSnapshot);
     }
 
     if (rt === "NON_FINANCIAL_KPIS") {
-      return this.normalizeNonFinancialKpisStrict(dataSnapshot);
+      return this.preserveSourceNotes(this.normalizeNonFinancialKpisStrict(dataSnapshot), dataSnapshot);
     }
 
-    return this.normalizeNumericObjectDeep(dataSnapshot);
+    return this.preserveSourceNotes(this.normalizeNumericObjectDeep(dataSnapshot), dataSnapshot);
   }
   /** Public guard for investee endpoints that write period-scoped reporting data. */
   static async assertOpenReportingRequestExists(portfolioCompanyId: string, reportingPeriod: Date | string) {
@@ -598,9 +644,7 @@ export class FinancialReportService {
     );
     if (Number(rows?.[0]?.c ?? 0) <= 0) {
       const org = companyNameShortFromEnv();
-      throw new Error(
-        `No open reporting request found for reportingPeriod ${iso}. ${org} must open a request before KPI/file submission.`
-      );
+      throw Object.assign(new Error(`No open reporting request found for reportingPeriod ${iso}. ${org} must open a request before KPI/file submission.`), { statusCode: 409 });
     }
   }
   private static reportingPeriodIso(date: Date): string {
@@ -648,7 +692,7 @@ export class FinancialReportService {
       originalFileName: storedName,
       reportingPeriod: params.reportingPeriod,
     });
-    
+
     const uploadResult = await remoteUploadService.uploadSingleFile(
       {
         buffer: params.fileBuffer,
@@ -726,6 +770,30 @@ export class FinancialReportService {
     const id = randomUUID();
     await this.assertOpenReportingRequestExists(params.portfolioCompanyId, params.reportingPeriod);
 
+    // One editable draft per company, statement type and period: saving again updates it in place
+    // instead of stacking a duplicate row (UAT C5, repeated Save draft / failed submit).
+    const existing = (await prisma.$queryRawUnsafe(
+      `SELECT id FROM financial_reports
+        WHERE portfolioCompanyId = ? AND reportType = ? AND reportingPeriod = ? AND status IN ('DRAFT', 'NEEDS_REVISION', 'REJECTED')
+        ORDER BY FIELD(status, 'NEEDS_REVISION', 'REJECTED', 'DRAFT'), createdAt DESC LIMIT 1`,
+      params.portfolioCompanyId,
+      params.reportType,
+      this.formatDate(params.reportingPeriod),
+    )) as Array<{ id: string }>;
+    if (existing.length > 0) {
+      await prisma.$executeRawUnsafe(
+        `UPDATE financial_reports SET parsedSnapshot = ?, title = ?, description = ?, submittedById = ? WHERE id = ?`,
+        params.dataSnapshot
+          ? JSON.stringify(this.normalizeReportDataOrThrow(params.reportType, params.dataSnapshot))
+          : null,
+        params.title,
+        params.description || null,
+        params.submittedById,
+        existing[0].id,
+      );
+      return { id: existing[0].id, reportType: params.reportType, reportUrl: null, fileUrl: null, storagePath: null };
+    }
+
     await prisma.$executeRawUnsafe(
       `INSERT INTO financial_reports (
         id,
@@ -774,6 +842,55 @@ export class FinancialReportService {
   /**
    * Attach/upload the file for an existing draft report.
    */
+  /**
+   * Reads label/number pairs out of an attached workbook so the reviewer can compare the source file with the
+   * values the investee typed. Every sheet is scanned: a text cell followed by the first numeric cell on its row.
+   * Nothing is mapped or guessed here; the comparison endpoint does the matching.
+   */
+  static extractSourceRows(fileBuffer: Buffer, fileName: string): Array<{ sheet: string; cell: string; label: string; value: number; year?: number }> {
+    const rows: Array<{ sheet: string; cell: string; label: string; value: number; year?: number }> = [];
+    const asNumber = (v: any): number | null =>
+      typeof v === "number" && Number.isFinite(v) ? v
+        : typeof v === "string" && v.trim() !== "" && Number.isFinite(Number(v.replace(/,/g, ""))) ? Number(v.replace(/,/g, "")) : null;
+    const asYear = (v: any): number | null => {
+      const m = /^(?:FY\s*)?((?:19|20)\d{2})$/i.exec(String(v ?? "").trim());
+      return m ? Number(m[1]) : null;
+    };
+    try {
+      const wb = XLSX.read(fileBuffer, { type: "buffer", cellDates: false });
+      for (const sheetName of wb.SheetNames) {
+        const sheet = wb.Sheets[sheetName];
+        const grid: any[][] = XLSX.utils.sheet_to_json(sheet, { header: 1, raw: true, defval: null }) as any[][];
+        // A header row with two or more year labels (2025, 2024, FY2023 ...) makes this a multi-year sheet: every year column is kept
+        // against its own year instead of only the first number on the row.
+        let yearCols: Array<{ c: number; year: number }> = [];
+        grid.forEach((cells, r) => {
+          const ys = cells.map((v, c) => ({ c, year: asYear(v) })).filter((x): x is { c: number; year: number } => x.year !== null);
+          if (ys.length >= 2 && !yearCols.length) { yearCols = ys; return; }
+          const labelIdx = cells.findIndex((c) => typeof c === "string" && /[A-Za-z]/.test(c));
+          if (labelIdx < 0) return;
+          if (yearCols.length) {
+            for (const yc of yearCols) {
+              const n = asNumber(cells[yc.c]);
+              if (n !== null) rows.push({ sheet: sheetName, cell: XLSX.utils.encode_cell({ r, c: yc.c }), label: String(cells[labelIdx]).trim(), value: n, year: yc.year });
+            }
+            return;
+          }
+          for (let c = labelIdx + 1; c < cells.length; c++) {
+            const n = asNumber(cells[c]);
+            if (n !== null) {
+              rows.push({ sheet: sheetName, cell: XLSX.utils.encode_cell({ r, c }), label: String(cells[labelIdx]).trim(), value: n });
+              break;
+            }
+          }
+        });
+      }
+    } catch (e) {
+      console.warn("[financial-report] source extract failed for", fileName, (e as any)?.message);
+    }
+    return rows.slice(0, 600);
+  }
+
   static async attachFileToReport(params: {
     reportId: string;
     submittedById: string;
@@ -823,6 +940,13 @@ export class FinancialReportService {
     );
 
     const url = uploadResult.downloadURL;
+
+    const sourceRows = /\.(xlsx|xls|csv)$/i.test(params.originalFileName) ? this.extractSourceRows(params.fileBuffer, params.originalFileName) : [];
+    await prisma.$executeRawUnsafe(
+      `UPDATE financial_reports SET mappingSnapshot = ? WHERE id = ?`,
+      JSON.stringify({ sourceFile: { name: params.originalFileName, extractedAt: new Date().toISOString(), rows: sourceRows } }),
+      report.id
+    );
 
     await this.auditFinancialReportEvent({
       userId: params.submittedById,
@@ -1412,6 +1536,44 @@ export class FinancialReportService {
       throw new Error('Report has not been submitted for review');
     }
 
+    // Validate accounting dates before changing the report status or publishing approved KPI snapshots.
+    // A future transaction date is a reviewer-side timing issue, not a reason to ask the investee to revise data.
+    if (params.action === "ACCEPT" && !isReportTypeAcceptWithoutAccounting(report.reportType)) {
+      try {
+        const valuationPayload = params.valuationAdjustment || params.valuation;
+        if (!valuationPayload && !params.dividend && !(Array.isArray(params.dividends) && params.dividends.length > 0)) {
+          // Refuse before any status change so a reviewer's missing input never sends the report back to the investee.
+          throw Object.assign(new Error(
+            "ACCEPT must include accounting automation payload (valuationAdjustment/valuation and/or dividend/dividends)."
+          ), { statusCode: 400 });
+        }
+        if (valuationPayload) {
+          const valuationDate = valuationPayload.valuationDate || valuationPayload.date || report.periodEnd || new Date();
+          await JournalEntryService.assertNotFutureDated(new Date(valuationDate));
+        }
+
+        const dividends = this.normalizeDividends({ dividend: params.dividend, dividends: params.dividends });
+        for (const dividend of dividends) {
+          const dividendDate = dividend.dividendDate || dividend.date || report.periodEnd || new Date();
+          await JournalEntryService.assertNotFutureDated(new Date(dividendDate));
+        }
+
+      } catch (refusal: any) {
+        // Same audit row as a refusal raised later in the accept flow: the report was not touched.
+        await this.auditFinancialReportEvent({
+          userId: params.reviewerId,
+          action: "FINANCIAL_REPORT_ACCEPT_REFUSED",
+          reportId: params.reportId,
+          portfolioCompanyId: report.portfolioCompanyId,
+          companyName: report.companyName,
+          oldValues: { status: report.status },
+          newValues: { status: report.status, reason: String(refusal?.message || "").slice(0, 300) },
+        });
+        if (!refusal.statusCode) refusal.statusCode = 400;
+        throw refusal;
+      }
+    }
+
     let status: FinancialReportStatus =
       params.action === "ACCEPT" ? "ACCEPTED" : params.action === "NEEDS_REVISION" ? "NEEDS_REVISION" : "REJECTED";
 
@@ -1424,9 +1586,33 @@ export class FinancialReportService {
       return isNaN(parsed) ? null : parsed;
     };
 
-    const totalRevenue = parseNumeric(params.totalRevenue);
-    const netProfit = parseNumeric(params.netProfit);
-    const cashFlowNet = parseNumeric(params.cashFlowNet);
+    let totalRevenue = parseNumeric(params.totalRevenue);
+    let netProfit = parseNumeric(params.netProfit);
+    let cashFlowNet = parseNumeric(params.cashFlowNet);
+
+    // Approval is what publishes figures to the official dashboard. When the reviewer does not type totals,
+    // take them from the statement the investee submitted (UAT C5 RPT-012).
+    if (params.action === "ACCEPT" && (totalRevenue === null || netProfit === null || cashFlowNet === null)) {
+      try {
+        const snap: any =
+          typeof (report as any).parsedSnapshot === "string"
+            ? JSON.parse((report as any).parsedSnapshot)
+            : (report as any).parsedSnapshot;
+        const rtype = String(report.reportType || "").toUpperCase();
+        if (snap && typeof snap === "object") {
+          if (rtype === "INCOME_STATEMENTS") {
+            const t = totalsFromIncomeLineItems(snap);
+            if (totalRevenue === null) totalRevenue = t.revenue;
+            if (netProfit === null) netProfit = t.netIncomeApprox;
+          } else if (rtype === "CASHFLOW_STATEMENTS") {
+            const t = totalsFromCashflowLineItems(snap);
+            if (cashFlowNet === null && (t.cashBeginning || t.cashEnding)) cashFlowNet = t.cashEnding - t.cashBeginning;
+          }
+        }
+      } catch {
+        /* totals stay null when the snapshot is unreadable */
+      }
+    }
 
     await prisma.$executeRawUnsafe(
       `UPDATE financial_reports
@@ -1473,9 +1659,9 @@ export class FinancialReportService {
 
         if (!skipAccountingAutomation) {
           if (!hasAutomation) {
-            throw new Error(
+            throw Object.assign(new Error(
               "ACCEPT must include accounting automation payload (valuationAdjustment/valuation and/or dividend/dividends)."
-            );
+            ), { statusCode: 400 });
           }
         }
 
@@ -1514,7 +1700,7 @@ export class FinancialReportService {
           }
         }
 
-        await this.notifyOutcome(report, 'ACCEPTED', params.comment);
+        this.notifyReviewOutcomeInBackground(report, 'ACCEPTED', params.comment);
         await this.auditFinancialReportEvent({
           userId: params.reviewerId,
           action: reviewAuditAction,
@@ -1536,6 +1722,27 @@ export class FinancialReportService {
           },
         });
       } catch (error: any) {
+        // A refusal caused by what the reviewer entered (valuation date, missing approved period, missing payload) is not
+        // the investee's fault: put the report back exactly as it was, tell nobody else, and report a client error.
+        if (/^(Cannot update valuation until|Valuation date .* is before|A journal cannot be dated after today|ACCEPT must include)/i.test(String(error?.message || ""))) {
+          await prisma.$executeRawUnsafe(
+            `UPDATE financial_reports SET status = ?, reviewerComment = ? WHERE id = ?`,
+            String(report.status),
+            report.reviewerComment ?? null,
+            params.reportId
+          );
+          await this.auditFinancialReportEvent({
+            userId: params.reviewerId,
+            action: "FINANCIAL_REPORT_ACCEPT_REFUSED",
+            reportId: params.reportId,
+            portfolioCompanyId: report.portfolioCompanyId,
+            companyName: report.companyName,
+            oldValues: { status: report.status },
+            newValues: { status: report.status, reason: String(error.message).slice(0, 300) },
+          });
+          if (!error.statusCode) error.statusCode = /^Cannot update valuation until/i.test(String(error.message)) ? 409 : 400;
+          throw error;
+        }
         console.error('❌ Failed to sync accepted financial report:', error);
         await prisma.$executeRawUnsafe(
           `UPDATE financial_reports
@@ -1545,11 +1752,8 @@ export class FinancialReportService {
           error.message || 'Sync error',
           params.reportId
         );
-        await this.notifyOutcome(
-          report,
-          "NEEDS_REVISION",
-          `${params.comment ? params.comment + "\n" : ""}Accept could not complete (accounting sync): ${error.message || error}. Please contact support or resubmit after corrections.`
-        );
+        const syncComment = `${params.comment ? params.comment + "\n" : ""}Accept could not complete (accounting sync): ${error.message || error}. Please contact support or resubmit after corrections.`;
+        this.notifyReviewOutcomeInBackground(report, "NEEDS_REVISION", syncComment);
         await this.auditFinancialReportEvent({
           userId: params.reviewerId,
           action: "FINANCIAL_REPORT_ACCEPT_SYNC_FAILED",
@@ -1584,13 +1788,70 @@ export class FinancialReportService {
             : null,
         },
       });
-      await this.notifyOutcome(report, status, params.comment);
+      this.notifyReviewOutcomeInBackground(report, status, params.comment);
     }
   }
 
   static async enqueueProcessingJob(reportId: string) {
     console.log(`🧾 Queueing financial report processing for report ${reportId}`);
     // Placeholder for queue integration – hook into background worker
+  }
+
+  /** Statement category of a report type, as used by the reporting request checklist. */
+  private static statementCategory(reportType: string): "INCOME" | "BALANCE" | "CASHFLOW" | null {
+    const u = String(reportType || "").toUpperCase();
+    if (u.startsWith("INCOME")) return "INCOME";
+    if (u.startsWith("BALANCE") || u === "STATEMENT_OF_FINANCIAL_POSITION") return "BALANCE";
+    if (u.startsWith("CASHFLOW") || u.startsWith("CASH_FLOW")) return "CASHFLOW";
+    return null;
+  }
+
+  /**
+   * RPT-002: a period cannot be submitted while a financial statement the reporting request asked for is missing.
+   * The checklist comes from the REQUEST that opened the period; documents already submitted for the period count.
+   */
+  private static async assertRequiredStatementsForSubmit(portfolioCompanyId: string, reportingPeriodIso: string, bundleSlice: any[]) {
+    const rows = await prisma.$queryRawUnsafe<any[]>(
+      `SELECT JSON_EXTRACT(meta, '$.mandatoryAttachments') AS m
+         FROM reporting_notification_logs
+        WHERE portfolio_company_id = ? AND reporting_period = ? AND event_type = 'REQUEST'
+        ORDER BY created_at DESC LIMIT 1`,
+      portfolioCompanyId,
+      reportingPeriodIso
+    );
+    let required: any[] = [];
+    try {
+      const raw = rows[0]?.m;
+      required = typeof raw === "string" ? JSON.parse(raw) : Array.isArray(raw) ? raw : [];
+    } catch {
+      required = [];
+    }
+    const wanted: Array<{ key: "INCOME" | "BALANCE" | "CASHFLOW"; label: string }> = [];
+    for (const item of required) {
+      const name = String(item?.name || item || "");
+      if (/income statement/i.test(name)) wanted.push({ key: "INCOME", label: "Income statement" });
+      else if (/financial position|balance sheet/i.test(name)) wanted.push({ key: "BALANCE", label: "Balance sheet" });
+      else if (/cash ?flow/i.test(name)) wanted.push({ key: "CASHFLOW", label: "Cash flow statement" });
+    }
+    if (!wanted.length) return;
+    const existing = await prisma.$queryRawUnsafe<any[]>(
+      `SELECT reportType FROM financial_reports
+        WHERE portfolioCompanyId = ? AND reportingPeriod = ? AND status IN ('PENDING','ACCEPTED')`,
+      portfolioCompanyId,
+      reportingPeriodIso
+    );
+    const present = new Set<string>();
+    for (const r of [...bundleSlice, ...existing]) {
+      const cat = this.statementCategory(r.reportType);
+      if (cat) present.add(cat);
+    }
+    const missing = wanted.filter((w) => !present.has(w.key)).map((w) => w.label);
+    if (missing.length) {
+      throw Object.assign(
+        new Error(`Cannot submit: ${missing.join(", ")} ${missing.length === 1 ? "is" : "are"} required for ${reportingPeriodIso} and not provided. Nothing was submitted.`),
+        { statusCode: 400 }
+      );
+    }
   }
 
   static async submitDraft(reportId: string, userId: string) {
@@ -1658,7 +1919,7 @@ export class FinancialReportService {
     }
     const uniqueIds = [...new Set(idsToSubmit)];
     if (uniqueIds.length === 0) {
-      throw new Error("No draft, needs-revision, or rejected reports found to submit");
+      throw Object.assign(new Error("No draft, needs-revision, or rejected reports found to submit. They may already have been submitted together."), { statusCode: 409 });
     }
 
     const bundle = await prisma.$queryRawUnsafe<any[]>(
@@ -1698,6 +1959,7 @@ export class FinancialReportService {
         const iso = new Date(rp).toISOString().split("T")[0];
         return r.portfolioCompanyId === g.portfolioCompanyId && iso === g.reportingPeriod;
       });
+      await this.assertRequiredStatementsForSubmit(g.portfolioCompanyId, g.reportingPeriod, bundleSlice);
       await this.assertVarianceExplanationIfRequiredForSubmit({
         portfolioCompanyId: g.portfolioCompanyId,
         reportingPeriodIso: g.reportingPeriod,
@@ -1742,6 +2004,50 @@ export class FinancialReportService {
         this.notifySubmission(report.portfolioCompanyId, report.reportType, report.title, report.periodStart, report.periodEnd)
       )
     ).catch((err) => console.error("[submitDrafts] notifySubmission:", err));
+
+    // In-app alert for the analyst who owns the investee (one per company and period, so a three-statement
+    // package or a corrected resubmission raises a single alert that names the period).
+    void this.notifyAnalystInApp(bundle).catch((err) => console.error("[submitDrafts] notifyAnalystInApp:", err));
+  }
+
+  private static async notifyAnalystInApp(bundle: any[]) {
+    const groups = new Map<string, any[]>();
+    for (const r of bundle) {
+      const period = r.reportingPeriod ? this.toEmailDate(r.reportingPeriod).toISOString().slice(0, 10) : "";
+      const key = `${r.portfolioCompanyId}|${period}`;
+      groups.set(key, [...(groups.get(key) || []), r]);
+    }
+    for (const [key, rows] of groups) {
+      const [companyId, period] = key.split("|");
+      const company: any[] = (await prisma.$queryRawUnsafe(
+        `SELECT pc.name, pc.fundId, a.assignedAnalystId FROM portfolio_companies pc LEFT JOIN applications a ON a.id = pc.initialDealId WHERE pc.id = ? LIMIT 1`,
+        companyId
+      )) as any[];
+      // The deal's assigned analyst; when the deal has none, the investment analysts who review reports.
+      let analystIds: string[] = company[0]?.assignedAnalystId ? [company[0].assignedAnalystId] : [];
+      if (!analystIds.length) {
+        const staff = await prisma.user.findMany({
+          where: { userDepartment: "Investments", roleCode: { in: ["INVESTMENT_ANALYST", "INV_ANALYST"] } },
+          select: { id: true },
+          take: 10,
+        });
+        analystIds = staff.map((x) => x.id);
+      }
+      if (!analystIds.length) continue;
+      const corrected = rows.some((r) => ["NEEDS_REVISION", "REJECTED"].includes(String(r.status)));
+      const names = rows.map((r) => String(r.title || r.reportType)).join(", ");
+      await prisma.notification.createMany({
+        data: analystIds.map((analystId) => ({
+          userId: analystId,
+          type: corrected ? "FINANCIAL_REPORT_CORRECTED" : "FINANCIAL_REPORT_SUBMITTED",
+          title: corrected ? "Corrected report resubmitted" : "Report submitted for review",
+          message: `${company[0]?.name || "An investee"} ${corrected ? "resubmitted a corrected report" : "submitted a report"} for ${period}: ${names}.`,
+          relatedEntity: "FinancialReport",
+          relatedEntityId: rows[0].id,
+          data: { path: "/portfolio/reporting", portfolioCompanyId: companyId, reportingPeriod: period, reportIds: rows.map((r) => r.id) },
+        })),
+      });
+    }
   }
 
   private static async notifySubmission(portfolioCompanyId: string, reportType: string, title: string, periodStart: Date, periodEnd: Date) {
@@ -1776,6 +2082,54 @@ export class FinancialReportService {
       periodStart,
       periodEnd
     });
+  }
+
+  /** Fire-and-forget review notifications: never delay or fail the review response. */
+  private static notifyReviewOutcomeInBackground(report: any, status: FinancialReportStatus, comment?: string) {
+    setImmediate(() => {
+      Promise.resolve()
+        .then(() => this.notifyOutcome(report, status, comment))
+        .catch((e) => console.error("[reviewReport] notifyOutcome failed (non-blocking):", e?.message || e))
+        .then(() => this.notifyApplicantInApp(report, status, comment))
+        .catch((e) => console.error("[reviewReport] notifyApplicantInApp failed (non-blocking):", e?.message || e));
+    });
+  }
+
+  private static async notifyApplicantInApp(report: any, status: FinancialReportStatus, comment?: string) {
+    // The analyst alerts for this report are resolved once it has been reviewed (accepted, rejected or sent back).
+    await prisma.$executeRawUnsafe(
+      `UPDATE notifications SET isRead = 1, updatedAt = NOW(3)
+        WHERE type IN ('FINANCIAL_REPORT_SUBMITTED','FINANCIAL_REPORT_CORRECTED') AND isRead = 0 AND CAST(data AS CHAR) LIKE ?`,
+      `%${String(report.id).replace(/[^a-zA-Z0-9-]/g, "")}%`
+    ).catch(() => undefined);
+    try {
+      const company = await prisma.portfolioCompany.findUnique({
+        where: { id: report.portfolioCompanyId },
+        select: {
+          user: { select: { email: true } },
+          investmentImplementation: { select: { applicationId: true } },
+        },
+      });
+      const applicationId = company?.investmentImplementation?.applicationId;
+      const recipientEmail = report.contactEmail || company?.user?.email;
+      if (!applicationId || !recipientEmail) return;
+
+      const label = status === "ACCEPTED" ? "accepted" : status === "NEEDS_REVISION" ? "needs revision" : "rejected";
+      const period = report.reportingPeriod || report.periodEnd;
+      const periodLabel = period ? this.toEmailDate(period).toISOString().split("T")[0] : "the submitted period";
+      const commentText = String(comment || "").trim();
+      await prisma.applicationNotification.create({
+        data: {
+          applicationId,
+          recipientEmail,
+          notificationType: `FINANCIAL_REPORT_${status}`,
+          title: `Financial report ${label}`,
+          message: `${report.title || "Your financial report"} for ${periodLabel} was ${label}.${commentText ? ` Reviewer note: ${commentText}` : ""}`,
+        },
+      });
+    } catch (error: any) {
+      console.error("Failed to persist applicant financial-report notification", error?.message || error);
+    }
   }
 
   private static async notifyOutcome(report: any, status: FinancialReportStatus, comment?: string) {
@@ -1942,6 +2296,20 @@ export class FinancialReportService {
       return Number(Number(provided).toFixed(2));
     }
 
+    const postedValuations = await prisma.$queryRawUnsafe<Array<{ newAmount: number | string }>>(
+      `SELECT newAmount
+         FROM portfolio_company_valuations
+        WHERE portfolioCompanyId = ?
+          AND journalEntryId IS NOT NULL
+        ORDER BY valuationDate DESC, createdAt DESC
+        LIMIT 1`,
+      portfolioCompanyId
+    );
+    const lastPostedAmount = postedValuations[0]?.newAmount;
+    if (lastPostedAmount !== undefined && Number.isFinite(Number(lastPostedAmount))) {
+      return Number(Number(lastPostedAmount).toFixed(2));
+    }
+
     const company = await prisma.portfolioCompany.findUnique({
       where: { id: portfolioCompanyId },
       select: { financialKpis: true }
@@ -1949,12 +2317,58 @@ export class FinancialReportService {
 
     const kpis = company?.financialKpis;
     const latest = kpis?.latestValuation?.amount ?? kpis?.latest?.PORTFOLIO_FAIR_VALUE;
-
     if (latest !== undefined && latest !== null && Number.isFinite(Number(latest))) {
       return Number(Number(latest).toFixed(2));
     }
 
-    return 0;
+    const implementation = await prisma.investmentImplementation.findUnique({
+      where: { portfolioCompanyId },
+      select: {
+        commitmentCurrencyId: true,
+        fundDisbursements: {
+          where: { status: "DISBURSED" },
+          select: {
+            amount: true,
+            amountCommitmentCurrency: true,
+            commitmentCurrencyId: true,
+            paymentCurrencyId: true,
+          },
+        },
+      },
+    });
+    const disbursements = implementation?.fundDisbursements || [];
+    if (disbursements.length === 0) return 0;
+
+    const defaultCurrency =
+      (await prisma.currency.findFirst({ where: { isDefault: true }, select: { id: true } })) ||
+      (await prisma.currency.findFirst({ select: { id: true } }));
+    if (!defaultCurrency?.id) {
+      throw new Error("Cannot derive the initial valuation basis because the system currency is not configured.");
+    }
+
+    let fundedCostBasis = 0;
+    for (const disbursement of disbursements) {
+      const commitmentCurrencyId =
+        disbursement.commitmentCurrencyId || implementation?.commitmentCurrencyId || null;
+      const paymentCurrencyId = disbursement.paymentCurrencyId || null;
+      if (commitmentCurrencyId !== defaultCurrency.id) {
+        throw new Error(
+          "Cannot derive the initial valuation basis: the disbursed commitment currency differs from the system currency. Configure an approved currency conversion first."
+        );
+      }
+      if (disbursement.amountCommitmentCurrency == null && paymentCurrencyId !== defaultCurrency.id) {
+        throw new Error(
+          "Cannot derive the initial valuation basis: a disbursement is missing its system-currency amount."
+        );
+      }
+      const amount = Number(disbursement.amountCommitmentCurrency ?? disbursement.amount);
+      if (!Number.isFinite(amount) || amount < 0) {
+        throw new Error("Cannot derive the initial valuation basis from invalid disbursement data.");
+      }
+      fundedCostBasis += amount;
+    }
+
+    return Number(fundedCostBasis.toFixed(2));
   }
 
   /**
@@ -1983,15 +2397,15 @@ export class FinancialReportService {
     // Update period-specific KPIs
     snapshot.kpiValues = snapshot.kpiValues || {};
     snapshot.kpiValues[periodKey] = snapshot.kpiValues[periodKey] || {};
-    
+
     if (totalRevenue !== null) {
       snapshot.kpiValues[periodKey].TOTAL_REVENUE = totalRevenue;
     }
-    
+
     if (netProfit !== null) {
       snapshot.kpiValues[periodKey].NET_PROFIT = netProfit;
     }
-    
+
     if (cashFlowNet !== null) {
       snapshot.kpiValues[periodKey].CASH_FLOW_NET = cashFlowNet;
     }
@@ -2118,33 +2532,14 @@ export class FinancialReportService {
       }
     }
 
-    if (totalRevenue !== null) {
-      snapshot.kpiValues[periodKey].TOTAL_REVENUE = totalRevenue;
-    }
-    
-    if (netProfit !== null) {
-      snapshot.kpiValues[periodKey].NET_PROFIT = netProfit;
-    }
-    
-    if (cashFlowNet !== null) {
-      snapshot.kpiValues[periodKey].CASH_FLOW_NET = cashFlowNet;
-    }
+    // Submitted figures are NOT approved: keep them apart from kpiValues / latestKpiValues, which feed the
+    // official dashboard. They move over only when a reviewer accepts the report (UAT C5 RPT-012).
+    snapshot.pendingKpiValues = snapshot.pendingKpiValues || {};
+    snapshot.pendingKpiValues[periodKey] = snapshot.pendingKpiValues[periodKey] || {};
+    if (totalRevenue !== null) snapshot.pendingKpiValues[periodKey].TOTAL_REVENUE = totalRevenue;
+    if (netProfit !== null) snapshot.pendingKpiValues[periodKey].NET_PROFIT = netProfit;
+    if (cashFlowNet !== null) snapshot.pendingKpiValues[periodKey].CASH_FLOW_NET = cashFlowNet;
 
-    // Update latest KPI values (use the most recent period)
-    snapshot.latestKpiValues = snapshot.latestKpiValues || {};
-    if (totalRevenue !== null) {
-      snapshot.latestKpiValues.TOTAL_REVENUE = totalRevenue;
-    }
-    if (netProfit !== null) {
-      snapshot.latestKpiValues.NET_PROFIT = netProfit;
-    }
-    if (cashFlowNet !== null) {
-      snapshot.latestKpiValues.CASH_FLOW_NET = cashFlowNet;
-    }
-    snapshot.latestMetrics = snapshot.latestKpiValues;
-
-    // Update metadata
-    snapshot.lastReportDate = periodKey;
     snapshot.lastUpdatedAt = new Date().toISOString();
 
     const newManualEntries = snapshot.kpiValues[periodKey].manualEntries || {};
