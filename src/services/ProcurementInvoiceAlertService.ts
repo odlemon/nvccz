@@ -6,7 +6,6 @@ import { logger } from "../utils/logger";
 /** Invoices still awaiting a decision; a flag on an approved, paid or rejected invoice alerts nobody. */
 const OPEN_STATUSES = ["DRAFT", "PENDING", "PENDING_APPROVAL"];
 /** Who reviews a flagged invoice: those who capture and those who approve supplier invoices. */
-const REVIEW_GRANTS = ["procurement.invoices.approve", "procurement.intake.manage"];
 const NOTIFICATION_TYPE = "PROCUREMENT_INVOICE_FLAGGED";
 
 /**
@@ -99,15 +98,20 @@ export class ProcurementInvoiceAlertService {
     return out;
   }
 
-  /** The reviewers: users whose role holds an invoice review grant, and whoever raised the purchase order. */
+  /**
+   * The reviewers: business users who approve supplier invoices (the procurement grant, resolved through the procurement
+   * role assignment like every API check), and whoever raised the purchase order. Platform administrators hold every
+   * grant by right and are not told; the list is unique by user. It used to read the legacy role JSON for "approve OR
+   * capture", which put every finance and AP account (and every admin) on each alert.
+   */
   static async recipients(invoice: any) {
-    const users = await prisma.user.findMany({
-      select: { id: true, email: true, firstName: true, lastName: true, role: { select: { permissions: true } } },
-    });
-    return users.filter((u) => {
-      if (invoice?.purchaseOrder?.createdById && u.id === invoice.purchaseOrder.createdById) return true;
-      const perms = Array.isArray(u.role?.permissions) ? u.role.permissions : [];
-      return perms.some((p: any) => REVIEW_GRANTS.includes(p?.name) && p?.value === true);
+    const { businessUsersWithAll } = await import("./notifications/ProcurementNotifier");
+    const ids = new Set<string>(await businessUsersWithAll("procurement.invoices.approve"));
+    if (invoice?.purchaseOrder?.createdById) ids.add(invoice.purchaseOrder.createdById);
+    if (!ids.size) return [];
+    return prisma.user.findMany({
+      where: { id: { in: [...ids] }, status: "ACTIVE" as any },
+      select: { id: true, email: true, firstName: true, lastName: true },
     });
   }
 
@@ -135,12 +139,29 @@ export class ProcurementInvoiceAlertService {
       ? await prisma.notification.findMany({
           where: { userId: { in: people.map((u) => u.id) }, relatedEntityId: invoiceId, type: { in: [NOTIFICATION_TYPE, "PROCUREMENT_INVOICE_EXCEPTION"] } },
           orderBy: { createdAt: "desc" },
-          select: { userId: true, data: true },
+          select: { id: true, userId: true, data: true, isRead: true },
         })
       : [];
     const lastByUser = new Map<string, any>();
-    for (const n of lastNotices) if (!lastByUser.has(n.userId)) lastByUser.set(n.userId, n.data);
-    const notified = people.filter((u) => (lastByUser.get(u.id) as any)?.fingerprint !== fingerprint);
+    for (const n of lastNotices) if (!lastByUser.has(n.userId)) lastByUser.set(n.userId, n);
+    const changed = people.filter((u) => (lastByUser.get(u.id)?.data as any)?.fingerprint !== fingerprint);
+    // One live alert per person per invoice: a person who has not read the last one gets it updated with the new
+    // reasons instead of a second row (the match re-runs on capture, on reading the document and on every receipt).
+    const unread = changed.map((u) => lastByUser.get(u.id)).filter((n) => n && n.isRead === false);
+    const unreadIds = unread.map((n) => n.id);
+    const reasonList = reasons.map((r) => r.message);
+    const summary = reasonList.join("; ").slice(0, 900);
+    for (const n of unread) {
+      const prev = (n.data && typeof n.data === "object" ? n.data : {}) as any;
+      await prisma.notification.update({
+        where: { id: n.id },
+        data: {
+          message: `Invoice ${invoice.invoiceNumber} from ${invoice.vendor?.name ?? "Vendor"} cannot be approved as it stands: ${summary}`,
+          data: { ...prev, reasons: reasonList, fingerprint, updatedForReasons: new Date().toISOString() },
+        },
+      }).catch(() => undefined);
+    }
+    const notified = changed.filter((u) => !(lastByUser.get(u.id) && lastByUser.get(u.id).isRead === false));
 
     if (notified.length) {
       // the one shared dispatcher: the rule, the in-app row, the branded email and the log
@@ -155,7 +176,7 @@ export class ProcurementInvoiceAlertService {
         },
       });
     }
-    logger.info("Flagged invoice alert", { invoiceId, reasons: reasons.length, notified: notified.length });
-    return { notified: notified.length, reasons, fingerprint };
+    logger.info("Flagged invoice alert", { invoiceId, reasons: reasons.length, notified: notified.length, updated: unreadIds.length });
+    return { notified: notified.length, updated: unreadIds.length, reasons, fingerprint };
   }
 }

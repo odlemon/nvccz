@@ -86,7 +86,7 @@ export class CashbookReconciliationSessionController {
     } catch (error: any) {
       console.error("CashbookReconciliationSessionController.createDraft:", error);
       const msg = error?.message || "Failed to create session";
-      if (msg.includes("already reconciled") || msg.includes("not POSTED") || msg.includes("after statement")) {
+      if (msg.includes("already reconciled") || msg.includes("not POSTED") || msg.includes("after statement") || msg.includes("reconciliation in progress")) {
         return ResponseHelper.badRequest(res, msg);
       }
       if (msg.includes("not found")) return ResponseHelper.notFound(res, msg);
@@ -176,6 +176,10 @@ export class CashbookReconciliationSessionController {
   static async finish(req: AuthRequest, res: Response) {
     try {
       if (!requireBankReconciliation(req, res)) return;
+      // Preparing a reconciliation needs bank_reconciliation; signing it off (locking the cleared entries) is ledger approval.
+      if (!userHasEffectivePermission(req.user, "manage_ledger")) {
+        return res.status(403).json({ success: false, message: "Signing off a bank reconciliation needs an approver with ledger posting authority (manage_ledger). Ask a Finance Manager to finish it." });
+      }
       const data = await CashbookReconciliationSessionService.finish({
         sessionId: req.params.sessionId,
         userId: req.user!.id,

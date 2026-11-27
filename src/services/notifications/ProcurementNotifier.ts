@@ -56,7 +56,7 @@ export const NOTIFICATION_EVENTS: Record<EventKey, EventDef> = {
   },
   REQUISITION_REJECTED: {
     key: "REQUISITION_REJECTED", label: "Requisition rejected", audience: "The requester", defaults: on(), page: "requisitions",
-    template: (v) => ({ title: `Requisition ${v.ref} rejected`, sentence: `${v.ref} was rejected.`, facts: [["Requisition", v.ref], ["Rejected by", v.actor], ["Reason", v.reason]] }),
+    template: (v) => ({ title: `${v.ref} rejected`, sentence: `${v.ref} was rejected${v.actor ? ` by ${v.actor}` : ""}${v.reason ? `: ${v.reason}` : "."}`, facts: [["Requisition", v.ref], ["Rejected by", v.actor], ["Reason", v.reason]] }),
   },
   RFQ_INVITATION: {
     key: "RFQ_INVITATION", label: "RFQ invitation", audience: "Each invited vendor (by email; vendors have no in-app account)", defaults: on(true, false), page: "tenders",
@@ -154,11 +154,29 @@ export async function describeRules() {
 
 /** Active staff who hold a procurement permission (resolved with the same check the API uses). Cached briefly. */
 let permCache: { at: number; users: any[] } | null = null;
-export async function usersWithPermission(...permissions: string[]): Promise<string[]> {
+async function activeStaff(): Promise<any[]> {
   if (!permCache || Date.now() - permCache.at > 60_000) {
-    permCache = { at: Date.now(), users: await prisma.user.findMany({ where: { status: "ACTIVE" as any }, include: { role: true } }).catch(() => []) };
+    // Procurement grants live on the procurement role assignment (userHasEffectivePermission reads it); without it only
+    // platform administrators resolved as holders, whatever the procurement roles said.
+    const withAssignment = { role: true, procurementRoleAssignment: { include: { subject: { include: { activeVersion: true } } } } } as any;
+    const users = await prisma.user.findMany({ where: { status: "ACTIVE" as any }, include: withAssignment })
+      .catch(() => prisma.user.findMany({ where: { status: "ACTIVE" as any }, include: { role: true } }).catch(() => []));
+    permCache = { at: Date.now(), users };
   }
-  return permCache.users.filter((u) => permissions.some((p) => userHasEffectivePermission(u, p))).map((u) => u.id);
+  return permCache.users;
+}
+/** Platform administrators hold every procurement grant by right; they are not a business audience for fan-out alerts. */
+const PLATFORM_ADMIN = new Set(["CEO", "ADMIN", "ADMINISTRATOR", "SYSTEM_ADMIN", "SYSADMIN", "SYSTEM_ADMINISTRATOR", "SUPER_ADMIN", "SUPERADMIN"]);
+export const isPlatformAdmin = (u: any) =>
+  [u?.roleCode, u?.role?.name].some((r) => PLATFORM_ADMIN.has(String(r || "").trim().toUpperCase().replace(/[\s-]+/g, "_")));
+export async function usersWithPermission(...permissions: string[]): Promise<string[]> {
+  return (await activeStaff()).filter((u) => permissions.some((p) => userHasEffectivePermission(u, p))).map((u) => u.id);
+}
+/** Holders of every one of the permissions, platform administrators left out (falls back to them when nobody else holds it). */
+export async function businessUsersWithAll(...permissions: string[]): Promise<string[]> {
+  const holders = (await activeStaff()).filter((u) => permissions.every((p) => userHasEffectivePermission(u, p)));
+  const business = holders.filter((u) => !isPlatformAdmin(u));
+  return (business.length ? business : holders).map((u) => u.id);
 }
 export const clearRecipientCache = () => { permCache = null; };
 
@@ -168,11 +186,12 @@ const esc = (v: unknown) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "
 const clean = (facts: Array<[string, any]>) => facts.filter(([, v]) => v !== undefined && v !== null && String(v).trim() !== "");
 
 /** The single email body every procurement notification uses (the branded header, footer and signature wrap it). */
-export function renderEmailBody(def: EventDef, sentence: string, facts: Array<[string, any]>, link?: string, linkLabel = "Open in Procurement") {
+export function renderEmailBody(def: EventDef, sentence: string, facts: Array<[string, any]>, link?: string, linkLabel = "Open in Procurement", trackingPixelUrl?: string) {
   const rows = clean(facts).map(([k, v]) => `<tr><td style="padding:6px 12px;color:#64748b;font-size:13px;white-space:nowrap">${esc(k)}</td><td style="padding:6px 12px;font-size:14px;color:#0f172a">${esc(v)}</td></tr>`).join("");
   return `<p style="font-size:15px;line-height:1.5;color:#0f172a;margin:0 0 14px">${esc(sentence)}</p>`
     + (rows ? `<table role="presentation" style="border-collapse:collapse;border:1px solid #e2e8f0;border-radius:8px;margin:0 0 16px">${rows}</table>` : "")
-    + (link ? `<p style="margin:0 0 6px"><a href="${esc(link)}" style="display:inline-block;background:#4f46e5;color:#fff;text-decoration:none;padding:9px 16px;border-radius:8px;font-size:14px">${esc(linkLabel)}</a></p>` : "");
+    + (link ? `<p style="margin:0 0 6px"><a href="${esc(link)}" style="display:inline-block;background:#4f46e5;color:#fff;text-decoration:none;padding:9px 16px;border-radius:8px;font-size:14px">${esc(linkLabel)}</a></p>` : "")
+    + (trackingPixelUrl ? `<img src="${esc(trackingPixelUrl)}" width="1" height="1" alt="" style="display:block;width:1px;height:1px;border:0" />` : "");
 }
 
 /** More email recipients than this are mailed in the background. */
@@ -182,7 +201,7 @@ const baseUrl = () => String(process.env.FRONTEND_URL || process.env.APP_BASE_UR
 
 // ------------------------------------------------------------------------------------------------ dispatch
 
-async function log(rows: Array<{ eventKey: string; recipientId?: string | null; recipientEmail?: string | null; channel: string; status: string; reason?: string | null; entityType?: string | null; entityId?: string | null; title?: string | null }>) {
+export async function log(rows: Array<{ eventKey: string; recipientId?: string | null; recipientEmail?: string | null; channel: string; status: string; reason?: string | null; entityType?: string | null; entityId?: string | null; title?: string | null }>) {
   if (!rows.length) return;
   try {
     const marks = rows.map(() => "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(3))").join(", ");
@@ -208,8 +227,16 @@ export type NotifyInput = {
   linkLabel?: string;
   /** an absolute link for the email button, when the page is not a staff page (a vendor's own quotation link) */
   link?: string;
+  /** Optional email identity for notifications raised by another module through this dispatcher. */
+  emailBranding?: { tagline?: string; signatureName?: string; fromKey?: "verification" | "security" | "notifications" | "investment" | "payroll" | "procurement" | "finance" | "events" | "it" | "platform" | "default" };
+  /** Optional open-tracking pixel; callers create a unique, opaque URL per recipient. */
+  trackingPixelUrl?: string;
   /** the person who caused the event; not notified unless the event is their own receipt */
   actorId?: string | null;
+  /** Wait for the email transport before returning (only for callers that act on the delivery result, such as RFQ invitations). Default: mail is sent after the response. */
+  waitForEmail?: boolean;
+  /** Called when a background send ends, once per address, so the caller can record the delivery state it shows (RFQ invitations). Never throws into the notifier. */
+  onEmailResult?: (r: { email: string; status: "SENT" | "BLOCKED" | "FAILED"; error: string | null }) => void | Promise<void>;
 };
 
 export async function notify(key: EventKey, input: NotifyInput) {
@@ -222,16 +249,16 @@ export async function notify(key: EventKey, input: NotifyInput) {
 
   if (!rule.enabled) {
     await log([{ ...base, channel: "ALL", status: "DISABLED", reason: "The rule for this event is switched off" }]);
-    return { key, enabled: false, inApp: 0, emailSent: 0, emailBlocked: 0, emailFailed: 0, skipped: 0 };
+    return { key, enabled: false, inApp: 0, emailSent: 0, emailBlocked: 0, emailFailed: 0, emailQueued: 0, skipped: 0 };
   }
 
   // staff: active accounts only; the person who caused the event is left out unless it is their own receipt
   const users: any[] = wanted.length ? await prisma.user.findMany({ where: { id: { in: wanted } }, select: { id: true, email: true, status: true, firstName: true, lastName: true } }) : [];
   const staff = users.filter((u) => String(u.status ?? "ACTIVE").toUpperCase() === "ACTIVE" && (def.notifyActor || !input.actorId || u.id !== input.actorId));
   const link = `${baseUrl()}/procurement/${PAGE_PATH[def.page] ?? ""}`.replace(/\/$/, "");
-  const body = renderEmailBody(def, msg.sentence, msg.facts, input.link ?? (baseUrl() ? link : undefined), input.linkLabel);
+  const body = renderEmailBody(def, msg.sentence, msg.facts, input.link ?? (baseUrl() ? link : undefined), input.linkLabel, input.trackingPixelUrl);
   const type = input.type ?? `PROCUREMENT_${key}`;
-  let inApp = 0, emailSent = 0, emailBlocked = 0, emailFailed = 0, skipped = 0;
+  let inApp = 0, emailSent = 0, emailBlocked = 0, emailFailed = 0, skipped = 0, emailQueued = 0;
 
   // in-app
   if (rule.inApp && staff.length) {
@@ -265,17 +292,20 @@ export async function notify(key: EventKey, input: NotifyInput) {
       let sent = 0, blocked = 0, failed = 0;
       for (let i = 0; i < unique.length; i += 8) {
         await Promise.all(unique.slice(i, i + 8).map(async (t) => {
-          const r = await dispatchProcurementNotification({ title: msg.title, message: msg.sentence, type, email: { to: [t.email], subject: msg.title, bodyInnerHtml: body, preheader: msg.sentence } });
+          const r = await dispatchProcurementNotification({ title: msg.title, message: msg.sentence, type, email: { to: [t.email], subject: msg.title, bodyInnerHtml: body, preheader: msg.sentence }, emailBranding: input.emailBranding });
           const status = r.emailSent ? (r.emailBlocked ? "BLOCKED" : "SENT") : "FAILED";
           if (status === "SENT") sent += 1; else if (status === "BLOCKED") blocked += 1; else failed += 1;
-          emailLogs.push({ ...base, recipientId: t.id ?? null, recipientEmail: t.email, channel: "EMAIL", status, reason: r.emailError ?? (r.emailBlocked ? "Held by the mail guard (outbound mail is blocked unless MAIL_REDIRECT_TO is set)" : null) });
+          const reason = r.emailError ?? (r.emailBlocked ? "Held by the mail guard (outbound mail is blocked unless MAIL_REDIRECT_TO is set)" : null);
+          emailLogs.push({ ...base, recipientId: t.id ?? null, recipientEmail: t.email, channel: "EMAIL", status, reason });
+          if (input.onEmailResult) { try { await input.onEmailResult({ email: t.email, status: status as any, error: reason }); } catch (e: any) { console.error(`[notify ${key}] onEmailResult`, e?.message || e); } }
         }));
       }
       await log(emailLogs);
       return { sent, blocked, failed };
     };
-    if (unique.length > BULK_EMAILS) {
-      // a very large audience is mailed in the background: the action that raised the event (an invoice, an order) never waits on it
+    if (unique.length > BULK_EMAILS || (!input.waitForEmail && unique.length > 0)) {
+      // mail is sent after the response: the action that raised the event (an approval, an order) never waits on the mail server; results are written to the notification log when the send ends
+      emailQueued += unique.length;
       void sendAll().catch((e) => console.error(`[notify ${key}] bulk email`, e?.message || e));
     } else {
       const r = await sendAll();
@@ -284,7 +314,7 @@ export async function notify(key: EventKey, input: NotifyInput) {
   } else {
     await log([{ ...base, channel: "EMAIL", status: "DISABLED", reason: "Email is switched off for this event" }]);
   }
-  return { key, enabled: true, inApp, emailSent, emailBlocked, emailFailed, skipped };
+  return { key, enabled: true, inApp, emailSent, emailBlocked, emailFailed, emailQueued, skipped };
 }
 
 const PAGE_PATH: Record<string, string> = { requisitions: "requisitions", approvals: "approvals", tenders: "tenders", evaluation: "evaluation", orders: "purchase-orders", vendors: "vendors", invoices: "invoices", accounts: "accounts" };

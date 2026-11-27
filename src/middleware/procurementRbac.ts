@@ -56,6 +56,8 @@ export function procurementRouteRequirement(method: string, rawPath: string): Re
   if (path.startsWith("/rfq") || path.startsWith("/rfqs")) return requirement("rfq", read ? "view" : "manage");
 
   if (path.startsWith("/vendor-registration")) return requirement("vendors", read ? "view" : "manage");
+  // A vendor's own change history, shown on its profile (the route also accepts audit.view).
+  if (path === "/vendor-audit-events" && read) return { any: [p("vendors", "view"), p("vendors", "manage"), p("audit", "view")] };
   if (/^\/vendors\/[^/]+\/(bank-details|bank-account)$/.test(path)) return requirement("vendor_banks", read ? "view" : "manage");
   if (path.startsWith("/vendors")) return requirement("vendors", read ? "view" : "manage");
   if (path.startsWith("/vendor-banks")) return requirement("vendor_banks", read ? "view" : "manage");

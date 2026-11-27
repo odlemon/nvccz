@@ -8,6 +8,7 @@ import { buildTaxComplianceData } from "./VendorTaxComplianceService";
 import { VendorRegistrationDedupeService } from "./VendorRegistrationDedupeService";
 import AuditService from "./AuditService";
 import { VENDOR_PORTAL_ACTOR_ID } from "../constants/vendorPortalActor";
+import { ProcurementTrackedEmailService } from "./ProcurementTrackedEmailService";
 
 export type PublicVendorRegistrationBankInput = {
   bankName: string;
@@ -42,6 +43,7 @@ export class VendorSelfRegistrationService {
     settlementCurrencyCode?: string;
     itf263CertificateText?: string;
     taxClearanceExpiryDate?: string | Date;
+    invitationToken?: string;
     banks: PublicVendorRegistrationBankInput[];
   }) {
     // The vendor portal's form has sent `industry` and `phoneNumber`; without these a self-registered vendor had no category
@@ -60,9 +62,20 @@ export class VendorSelfRegistrationService {
     if (!emailRegex.test(email)) {
       throw new Error("Invalid email format");
     }
+    await ProcurementTrackedEmailService.assertRegistrationOpen();
+    const invitation = await ProcurementTrackedEmailService.assertInvitation(body.invitationToken, email);
     const banks = body.banks;
     if (!Array.isArray(banks) || banks.length === 0) {
       throw new Error("banks is required and must contain at least one bank account");
+    }
+    // Account numbers are digits only. Spaces and dashes typed as grouping are dropped; anything else is refused,
+    // since payments are released to whatever is stored here.
+    for (const b of banks) {
+      const digits = String(b?.accountNumber ?? "").replace(/[\s-]/g, "");
+      if (!/^\d{5,32}$/.test(digits)) {
+        throw new Error("Bank account number must contain digits only (5 to 32 digits)");
+      }
+      b.accountNumber = digits;
     }
 
     let taxNumber = body.taxNumber;
@@ -207,6 +220,16 @@ export class VendorSelfRegistrationService {
           },
         });
         bankRows.push(row);
+      }
+
+      if (invitation) {
+        const claimed = await tx.procurementEmailTracking.updateMany({
+          where: { id: invitation.id, kind: "VENDOR_REGISTRATION_INVITE", status: { in: ["SENT", "BLOCKED"] }, vendorId: null },
+          data: { status: "REGISTERED", vendorId: vendor.id },
+        });
+        if (claimed.count !== 1) {
+          throw Object.assign(new Error("This registration invitation has already been used."), { status: 403, code: "INVITATION_ALREADY_USED" });
+        }
       }
 
       return { vendor, bankRows };

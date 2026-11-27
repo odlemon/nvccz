@@ -1,4 +1,6 @@
 //@ts-nocheck
+import { createHash } from "crypto";
+import { portfolioPortalUrl } from "../utils/portfolioEmailBranding";
 import { PrismaClient } from '@prisma/client';
 import { randomUUID } from 'crypto';
 
@@ -8,10 +10,18 @@ import { EmailNotificationService } from './EmailNotificationService';
 import { FirebaseStorageService } from './FirebaseStorageService';
 import { InvestmentMemoWorkflowService } from './investmentMemo/InvestmentMemoWorkflowService';
 import { InvestmentMemoProvisionService } from './investmentMemo/InvestmentMemoProvisionService';
+import { getFundIcPolicy } from './portfolio/portfolioStageAExtras';
+import { computeDecision, isComplete } from './portfolio/icVotePolicy';
 
-const BOARD_VOTING_ROLE_CODES = ["BOARD_CHAIR", "BOARD_MEMBER", "INV_COMM_MEM", "CIO"];
+// Roles created in Portfolio Settings derive their code from the role name, so the Investment Committee names are
+// listed too. Extra codes can be added per environment with BOARD_VOTING_EXTRA_ROLE_CODES (comma separated).
+const BOARD_VOTING_ROLE_CODES = [
+  "BOARD_CHAIR", "BOARD_MEMBER", "INV_COMM_MEM", "CIO",
+  "INVESTMENT_COMMITTEE_MEMBER", "INVESTMENT_COMMITTEE_CHAIR", "IC_MEMBER", "IC_CHAIR",
+  ...String(process.env.BOARD_VOTING_EXTRA_ROLE_CODES || "").split(",").map((c) => c.trim().toUpperCase()).filter(Boolean),
+];
 
-type BoardVoteChoice = "APPROVE" | "REJECT";
+type BoardVoteChoice = "APPROVE" | "REJECT" | "ABSTAIN";
 
 interface InternalBoardVoteSummary {
   boardReview: any;
@@ -27,11 +37,13 @@ interface InternalBoardVoteSummary {
   }>;
   approvePower: number;
   rejectPower: number;
+  abstainPower: number;
   totalConfiguredPower: number;
   totalCastPower: number;
   remainingPower: number;
   majorityDecision: BoardVoteChoice | "TIE" | null;
   isVotingComplete: boolean;
+  policy: { quorumYesCount: number; approvalThresholdPct: number };
 }
 
 interface PublicBoardVoteSummary {
@@ -40,6 +52,10 @@ interface PublicBoardVoteSummary {
   votingOpen: boolean;
   /** True when this user may POST a vote (open, in progress, and they have not voted). */
   canVote: boolean;
+  /** Requester is an IC member with voting power (may vote when open). */
+  eligible: boolean;
+  policy: { quorumYesCount: number; approvalThresholdPct: number };
+  abstainPower?: number | null;
   approvePower: number | null;
   rejectPower: number | null;
   remainingPower: number | null;
@@ -133,10 +149,23 @@ export class BoardReviewService {
 
   private static normalizeVoteInput(vote: string): BoardVoteChoice {
     const normalized = (vote || "").toUpperCase();
-    if (normalized !== "APPROVE" && normalized !== "REJECT") {
-      throw new Error("Invalid vote. Vote must be either APPROVE or REJECT");
+    if (normalized !== "APPROVE" && normalized !== "REJECT" && normalized !== "ABSTAIN") {
+      throw new Error("Invalid vote. Vote must be APPROVE, REJECT or ABSTAIN");
     }
     return normalized as BoardVoteChoice;
+  }
+
+  /** Strict eligibility: IC role, not disabled, voting power > 0. */
+  private static async getEligibleMembers() {
+    const rows = await prisma.user.findMany({
+      where: {
+        roleCode: { in: BOARD_VOTING_ROLE_CODES },
+        boardVotingDisabled: false,
+        votingPower: { gt: 0 }
+      },
+      select: { id: true, firstName: true, lastName: true, roleCode: true, votingPower: true }
+    });
+    return rows.map((m: any) => ({ ...m, votingPower: Number(m.votingPower) }));
   }
 
   private static async calculateVoteSummary(boardReviewId: string): Promise<InternalBoardVoteSummary> {
@@ -182,11 +211,21 @@ export class BoardReviewService {
            ORDER BY v.createdAt ASC
         `;
 
-    const strictBoard = process.env.NVCCZ_STRICT_BOARD_VOTE === "true";
-    const members = await UserService.getBoardVotingMembers();
-    const memberIndex = new Map(members.map(member => [member.id, member]));
+    const eligibleMembers = await this.getEligibleMembers();
+    const allMembers = await UserService.getBoardVotingMembers();
+    const memberIndex = new Map(allMembers.map(member => [member.id, member]));
+    const appRow = await prisma.application.findUnique({
+      where: { id: boardReview.applicationId },
+      select: { fundId: true }
+    });
+    const policy = await getFundIcPolicy(appRow?.fundId ?? null);
 
-    const rawVotes = await votesPromise;
+    const fetchedVotes = await votesPromise;
+    // A decided review keeps the tally it was decided on: votes recorded after completedAt are not counted.
+    const frozenAt = boardReview.status === "COMPLETED" && boardReview.completedAt ? new Date(boardReview.completedAt).getTime() : null;
+    const rawVotes = Array.isArray(fetchedVotes) && frozenAt != null
+      ? fetchedVotes.filter((v: any) => new Date(v.createdAt).getTime() <= frozenAt)
+      : fetchedVotes;
     const votes = Array.isArray(rawVotes)
       ? rawVotes.map((vote: any) => {
           const member = memberIndex.get(vote.userId);
@@ -206,49 +245,42 @@ export class BoardReviewService {
         })
       : [];
 
-    const totalConfiguredPower = members.reduce((sum, member) => {
-      const raw = member.votingPower != null ? Number(member.votingPower) : 0;
-      const power = raw > 0 ? raw : strictBoard ? 0 : 1;
-      return sum + power;
-    }, 0);
+    const totalConfiguredPower = eligibleMembers.reduce((sum, member) => sum + Number(member.votingPower || 0), 0);
 
     let approvePower = 0;
     let rejectPower = 0;
+    let abstainPower = 0;
     let totalCastPower = 0;
 
     votes.forEach(vote => {
       totalCastPower += vote.votingPower;
       if (vote.vote === "APPROVE") {
         approvePower += vote.votingPower;
+      } else if (vote.vote === "ABSTAIN") {
+        abstainPower += vote.votingPower;
       } else {
         rejectPower += vote.votingPower;
       }
     });
 
     const remainingPower = Math.max(0, totalConfiguredPower - totalCastPower);
-
-    let majorityDecision: BoardVoteChoice | "TIE" | null = null;
-    if (approvePower > rejectPower) {
-      majorityDecision = "APPROVE";
-    } else if (rejectPower > approvePower) {
-      majorityDecision = "REJECT";
-    } else if (totalCastPower > 0 && approvePower === rejectPower) {
-      majorityDecision = "TIE";
-    }
-
-    const isVotingComplete = remainingPower <= 0.0001 || totalCastPower >= totalConfiguredPower;
+    const majorityDecision = computeDecision(approvePower, rejectPower, abstainPower, policy.approvalThresholdPct) as any;
+    const isVotingComplete = isComplete(totalConfiguredPower, remainingPower);
 
     return {
       boardReview,
       votes,
       approvePower,
       rejectPower,
+      abstainPower,
       totalConfiguredPower,
       totalCastPower,
       remainingPower,
       majorityDecision,
-      isVotingComplete
-    };
+      isVotingComplete,
+      policy,
+      eligibleUserIds: new Set(eligibleMembers.map((m: any) => m.id))
+    } as any;
   }
 
   static async submitVote(
@@ -270,13 +302,23 @@ export class BoardReviewService {
       select: {
         id: true,
         status: true,
+        completedAt: true,
         requiresExplicitVoteOpen: true,
-        voteInviteSentAt: true
+        voteInviteSentAt: true,
+        application: { select: { boardDecision: true } }
       }
     });
 
     if (!boardReview) {
       throw new Error("Board review not found");
+    }
+
+    // Once the IC decision is made the tally is frozen: a later vote is refused (409), never added to it.
+    if (boardReview.status === "COMPLETED" || boardReview.completedAt || (boardReview as any).application?.boardDecision) {
+      const err: any = new Error("The IC decision has been made; voting is closed and the tally is final");
+      err.statusCode = 409;
+      err.code = "IC_DECISION_FINAL";
+      throw err;
     }
 
     if (boardReview.status !== "IN_PROGRESS") {
@@ -300,7 +342,8 @@ export class BoardReviewService {
         lastName: true,
         userDepartment: true,
         roleCode: true,
-        votingPower: true
+        votingPower: true,
+        boardVotingDisabled: true
       }
     });
 
@@ -308,20 +351,14 @@ export class BoardReviewService {
       throw new Error("Voter not found");
     }
 
-    const strictBoard = process.env.NVCCZ_STRICT_BOARD_VOTE === "true";
-    if (
-      strictBoard &&
-      (voter.userDepartment !== "Investments" || !this.isBoardVotingRole(voter.roleCode))
-    ) {
+    // Strict eligibility: only Investment Committee members with voting power may vote.
+    if (!this.isBoardVotingRole(voter.roleCode) || voter.boardVotingDisabled) {
       throw new Error("You are not authorized to vote on this board review");
     }
 
-    let effectiveVotingPower = voter.votingPower != null ? Number(voter.votingPower) : 0;
+    const effectiveVotingPower = voter.votingPower != null ? Number(voter.votingPower) : 0;
     if (!effectiveVotingPower || effectiveVotingPower <= 0) {
-      if (strictBoard) {
-        throw new Error("Voting power is not configured for this user. Please contact an administrator.");
-      }
-      effectiveVotingPower = 1;
+      throw new Error("Voting power is not configured for this user. Please contact an administrator.");
     }
 
     const boardReviewVoteDelegate = (prisma as any).boardReviewVote;
@@ -369,8 +406,18 @@ export class BoardReviewService {
       `;
     }
 
+    await prisma.auditLog.create({
+      data: {
+        userId: voterId,
+        action: "BOARD_VOTE_CAST",
+        entityType: "BoardReview",
+        entityId: boardReview.id,
+        newValues: { applicationId, vote: normalizedVote, votingPower: effectiveVotingPower }
+      }
+    }).catch(() => undefined);
+
     let summary = await this.calculateVoteSummary(boardReview.id);
-    const quorumYes = Number(process.env.BOARD_VOTE_QUORUM_YES_COUNT || 3);
+    const quorumYes = Number(summary.policy?.quorumYesCount ?? 3);
     if (
       quorumYes > 0 &&
       summary.boardReview.status === "IN_PROGRESS" &&
@@ -412,11 +459,10 @@ export class BoardReviewService {
       }
 
       if (application.currentStage === "UNDER_BOARD_REVIEW") {
-        const members = await UserService.getBoardVotingMembers();
-        const totalConfiguredPower = members.reduce((sum, member) => {
-          const value = member.votingPower ? Number(member.votingPower) : 0;
-          return sum + value;
-        }, 0);
+        const members = await this.getEligibleMembers();
+        const totalConfiguredPower = members.reduce((sum, member) => sum + Number(member.votingPower || 0), 0);
+        const appFund = await prisma.application.findUnique({ where: { id: applicationId }, select: { fundId: true } });
+        const placeholderPolicy = await getFundIcPolicy(appFund?.fundId ?? null);
 
         const placeholderSummary: InternalBoardVoteSummary = {
           boardReview: {
@@ -427,12 +473,15 @@ export class BoardReviewService {
           votes: [],
           approvePower: 0,
           rejectPower: 0,
+          abstainPower: 0,
           totalConfiguredPower,
           totalCastPower: 0,
           remainingPower: totalConfiguredPower,
           majorityDecision: null,
-          isVotingComplete: totalConfiguredPower <= 0
-        };
+          isVotingComplete: false,
+          policy: placeholderPolicy,
+          eligibleUserIds: new Set(members.map((m: any) => m.id))
+        } as any;
 
         return this.buildPublicVoteSummary(placeholderSummary, requestingUserId);
       }
@@ -447,7 +496,10 @@ export class BoardReviewService {
   private static isVotingOpenForBoardReview(boardReview: {
     requiresExplicitVoteOpen?: boolean | null;
     voteInviteSentAt?: Date | null;
+    status?: string | null;
   }): boolean {
+    // A decided review is closed to votes (submitVote answers 409); the summary must not say voting is open.
+    if (boardReview.status === "COMPLETED") return false;
     const requiresOpen = Boolean(boardReview.requiresExplicitVoteOpen);
     if (!requiresOpen) {
       return true;
@@ -473,21 +525,33 @@ export class BoardReviewService {
           createdAt: userVoteRow.createdAt
         }
       : null;
+    const eligible = Boolean(
+      requestingUserId && (summary as any).eligibleUserIds && (summary as any).eligibleUserIds.has(requestingUserId)
+    );
     const canVote =
-      boardStatus === "IN_PROGRESS" && votingOpen && !userVoteRow;
+      boardStatus === "IN_PROGRESS" && votingOpen && !userVoteRow && eligible;
 
+    const progress = {
+      votesCast: summary.votes.length,
+      eligibleMembers: (summary as any).eligibleUserIds ? (summary as any).eligibleUserIds.size : null,
+      quorumRequired: summary.policy?.quorumYesCount ?? null,
+      result: boardStatus === "COMPLETED" ? "Final" : "Pending"
+    };
     if (!votesVisible) {
       return {
+        progress,
         boardStatus,
         votingOpen,
         canVote,
+        eligible,
+        policy: summary.policy,
         approvePower: null,
         rejectPower: null,
         remainingPower: null,
         totalConfiguredPower: null,
         totalCastPower: null,
         majorityDecision: null,
-        isVotingComplete: summary.isVotingComplete,
+        isVotingComplete: false,
         votesVisible: false,
         votes: [],
         userVote: userVotePayload
@@ -497,9 +561,13 @@ export class BoardReviewService {
     const visibleVotes = summary.votes;
 
     return {
+      progress,
       boardStatus,
       votingOpen,
       canVote: false,
+      eligible,
+      policy: summary.policy,
+      abstainPower: summary.abstainPower,
       approvePower: summary.approvePower,
       rejectPower: summary.rejectPower,
       remainingPower: summary.remainingPower,
@@ -692,7 +760,10 @@ export class BoardReviewService {
             newValues: {
               applicationId: params.applicationId,
               fileName: params.memorandumFile.originalname,
-              source: "create_board_review"
+              source: "create_board_review",
+              version: 1,
+              sha256: createHash("sha256").update(params.memorandumFile.buffer).digest("hex"),
+              sizeBytes: params.memorandumFile.buffer.length
             }
           }
         });
@@ -773,6 +844,19 @@ export class BoardReviewService {
     }
   }
 
+  static async recordImReplaceAttempt(applicationId: string, boardReviewId: string, actorUserId?: string): Promise<void> {
+    if (!actorUserId) return;
+    await prisma.auditLog.create({
+      data: {
+        userId: actorUserId,
+        action: "BOARD_IM_REPLACE_DENIED",
+        entityType: "BoardReview",
+        entityId: boardReviewId,
+        newValues: { applicationId, reason: "Final investment memorandum is immutable" }
+      }
+    });
+  }
+
   private static async assertCanViewInvestmentMemorandum(actorUserId: string): Promise<void> {
     const strictBoard = process.env.NVCCZ_STRICT_BOARD_VOTE === "true";
     if (!strictBoard) {
@@ -797,8 +881,7 @@ export class BoardReviewService {
 
   /** Frontend URL for board members to open the applications list (vote CTA in emails). */
   private static boardVoteListingsUrl(): string {
-    const base = (process.env.FRONTEND_URL || "http://app.kyntaro.com").replace(/\/$/, "");
-    return `${base}/portfolio/applications`;
+    return portfolioPortalUrl("staff", "/portfolio/deals");
   }
 
   private static async writeInvestmentMemorandumToReview(
@@ -1055,13 +1138,25 @@ export class BoardReviewService {
       }
     });
 
+    const uploadEvent = await prisma.auditLog.findFirst({
+      where: { entityType: "BoardReview", entityId: br.id, action: "BOARD_IM_UPLOADED" },
+      orderBy: { createdAt: "asc" },
+      include: { user: { select: { firstName: true, lastName: true } } }
+    } as any);
+    const meta: any = (uploadEvent as any)?.newValues || {};
+    const uploader: any = (uploadEvent as any)?.user;
     return {
       applicationId,
       imDocumentUrl: br.imDocumentUrl ?? null,
       imDocumentFileName: br.imDocumentFileName ?? null,
       imStatus: br.imStatus || "NONE",
-      businessName: br.application?.businessName ?? null
-    };
+      businessName: br.application?.businessName ?? null,
+      version: meta.version ?? 1,
+      sha256: meta.sha256 ?? null,
+      uploadedBy: uploader ? `${uploader.firstName} ${uploader.lastName}`.trim() : null,
+      uploadedAt: (uploadEvent as any)?.createdAt ?? null,
+      locked: true
+    } as any;
   }
 
   /**
@@ -1214,20 +1309,21 @@ export class BoardReviewService {
       }
 
       const voteSummary = await this.calculateVoteSummary(boardReview.id);
-      const strictBoard = process.env.NVCCZ_STRICT_BOARD_VOTE === "true";
-      const votingCompleteEnough =
-        voteSummary.isVotingComplete ||
-        (!strictBoard &&
-          voteSummary.majorityDecision &&
-          voteSummary.majorityDecision !== "TIE");
+      const votingCompleteEnough = voteSummary.isVotingComplete;
 
       if (options?.allowQuorumEarlyApproval) {
         if (voteSummary.majorityDecision !== "APPROVE") {
           throw new Error("Quorum early approval requires an APPROVE majority.");
         }
       } else if (!votingCompleteEnough) {
-        throw new Error(
-          "Voting is not complete. All board members must submit their votes before finalizing."
+        const approving = voteSummary.votes.filter((v: any) => v.vote === "APPROVE").length;
+        const needed = Number(voteSummary.policy?.quorumYesCount ?? 3);
+        // Early approval is normally applied as the deciding vote is cast. When the quorum was reached some other way (the
+        // fund's quorum was lowered after votes were cast, or the automatic finalise failed), Finalise was refused with a
+        // message saying the condition it states had been met ("2 of 2 required approving votes").
+        const quorumMet = needed > 0 && approving >= needed && voteSummary.majorityDecision === "APPROVE";
+        if (!quorumMet) throw new Error(
+          `Quorum not reached: ${approving} of ${needed} required approving votes, and ${voteSummary.votes.length} of ${voteSummary.eligibleUserIds?.size ?? "all"} eligible members have voted. The review stays in IC review until every member has voted or ${needed} members approve.`
         );
       }
 
@@ -1283,6 +1379,22 @@ export class BoardReviewService {
         }
       });
 
+      await prisma.auditLog.create({
+        data: {
+          userId: (boardReview as any).reviewerId,
+          action: "BOARD_REVIEW_COMPLETED",
+          entityType: "BoardReview",
+          entityId: boardReview.id,
+          newValues: {
+            applicationId,
+            outcome: investmentApproved ? "APPROVED" : "REJECTED",
+            approvePower: voteSummary.approvePower,
+            rejectPower: voteSummary.rejectPower,
+            abstainPower: voteSummary.abstainPower
+          }
+        }
+      }).catch(() => undefined);
+
       // Update application stage
       const updatedApplication = await prisma.application.update({
         where: { id: applicationId },
@@ -1294,6 +1406,7 @@ export class BoardReviewService {
       });
 
       console.log(`Application ${applicationId} stage updated from ${boardReview.application.currentStage} to ${nextStage}`);
+      await BoardReviewService.syncCompanyStatusForDeal(applicationId, investmentApproved);
 
       // Note: User and portfolio company are NOT created here anymore
       // They are created during due diligence completion (new workflow)
@@ -1388,7 +1501,7 @@ export class BoardReviewService {
 
       return updatedBoardReview;
     } catch (error: any) {
-      throw new Error(`Failed to complete board review: ${error.message}`);
+      throw error instanceof Error ? error : new Error(String(error?.message || error));
     }
   }
 
@@ -1499,6 +1612,29 @@ export class BoardReviewService {
     }
   }
 
+  static readonly APPROVED_DEAL_STAGES = new Set(["BOARD_APPROVED", "INVESTMENT_IMPLEMENTATION", "DISBURSED", "PORTFOLIO", "EXITED"]);
+
+  /**
+   * Keep the company record in step with the board decision: approved deal -> APPROVED portfolio company,
+   * rejected deal -> REJECTED (kept for audit, hidden from portfolio lists, no reporting reminders).
+   */
+  static async syncCompanyStatusForDeal(applicationId: string, approved: boolean): Promise<void> {
+    try {
+      const app: any[] = (await prisma.$queryRawUnsafe("SELECT applicantEmail FROM applications WHERE id = ?", applicationId)) as any[];
+      const email = app[0]?.applicantEmail || "";
+      const to = approved ? "APPROVED" : "REJECTED";
+      const from = approved ? "('PROSPECT','PENDING')" : "('PROSPECT','PENDING','APPROVED')";
+      // Never downgrade a company that already holds a disbursement.
+      const guard = approved ? "" : " AND NOT EXISTS (SELECT 1 FROM investment_implementations ii JOIN fund_disbursements d ON d.investmentImplementationId = ii.id WHERE ii.portfolioCompanyId = portfolio_companies.id AND d.status = 'DISBURSED')";
+      await prisma.$executeRawUnsafe(
+        `UPDATE portfolio_companies SET status = ?, updatedAt = NOW(3) WHERE (initialDealId = ? OR (initialDealId IS NULL AND LOWER(contactEmail) = LOWER(?))) AND status IN ${from}${guard}`,
+        to, applicationId, email,
+      );
+    } catch (e: any) {
+      console.error("Could not sync company status with the board decision", { applicationId, error: e?.message });
+    }
+  }
+
   /**
    * Create user account and portfolio company from application data
    */
@@ -1572,7 +1708,6 @@ export class BoardReviewService {
         });
         
         console.log(`Created user account: ${user.id}`);
-        console.log(`Temporary password: ${tempPassword}`);
       }
 
       // Create portfolio company
@@ -1587,12 +1722,18 @@ export class BoardReviewService {
           website: null,
           description: application.businessDescription,
           logoUrl: null,
-          status: "APPROVED",
+          // Pre-approval prospect: the applicant needs the investee portal to sign the term sheet, but the
+          // company only becomes an APPROVED portfolio company when the board approves the deal.
+          status: BoardReviewService.APPROVED_DEAL_STAGES.has(String(application.currentStage || "")) ? "APPROVED" : "PROSPECT",
           companySize: application.businessStage === 'STARTUP' ? 'SMALL' : 
                       application.businessStage === 'OPERATIONAL' ? 'MEDIUM' : 'SMALL',
           employeeCount: null,
           annualRevenue: null,
-          fundingStage: "SEED",
+          // Was always "SEED", so a Series A applicant showed as Seed on the company record and in the investee portal.
+          fundingStage: (() => {
+            const raw = String(application.businessStage || "").trim().toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_|_$/g, "");
+            return ["SEED", "SERIES_A", "SERIES_B", "SERIES_C", "GROWTH", "BUYOUT", "PRE_SEED"].includes(raw) ? raw : "SEED";
+          })(),
           contactPerson: application.applicantName,
           contactPhone: application.applicantPhone,
           contactEmail: application.applicantEmail,
@@ -1600,10 +1741,17 @@ export class BoardReviewService {
         }
       });
 
+      // Link the investee record to the deal it came from (registration number is completed later by the portfolio team).
+      try {
+        await prisma.$executeRawUnsafe("UPDATE portfolio_companies SET initialDealId = ? WHERE id = ?", application.id, portfolioCompany.id);
+      } catch (linkError: any) {
+        console.error(`Could not link portfolio company to its originating deal: ${linkError.message}`);
+      }
+
       console.log(`Created user account and portfolio company for application ${application.id}`);
       console.log(`User ID: ${user.id}, Portfolio Company ID: ${portfolioCompany.id}`);
       if (tempPassword) {
-        console.log(`Temporary password: ${tempPassword}`);
+        console.log("Temporary password generated and sent to the applicant by email (value not logged).");
       }
 
       // Send investment approved and account created email (only if user was just created)

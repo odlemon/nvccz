@@ -10,10 +10,12 @@ import { SourcingController as Src } from "../controllers/SourcingController";
 import { P2pController as P2p } from "../controllers/P2pController";
 import { ProcurementAuditController } from "../controllers/ProcurementAuditController";
 import { ProcurementInsightsController as Insights } from "../controllers/ProcurementInsightsController";
+import { ProcurementRegistrationController as Registration } from "../controllers/ProcurementRegistrationController";
 import procurementRegistersRoutes from "./procurementRegistersRoutes";
 import { authenticate } from "../middleware/authenticate";
-import { requireAnyPermission, requireCeoOrAdmin, requireInternalStaffUser } from "../middleware/permissionAuth";
+import { requireAnyPermission, requireInternalStaffUser } from "../middleware/permissionAuth";
 import { PROCUREMENT_PERMISSIONS as PROC_PERMS } from "../config/procurementPermissions";
+import { requireProcurementPermission, requireProcurementRoutePermission } from "../middleware/procurementRbac";
 import multer from "multer";
 
 const quotationCaptureUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 * 1024 * 1024, files: 20 } });
@@ -258,6 +260,9 @@ router.use((req: any, res: any, next: any) => {
   }
   next();
 });
+// Every authenticated staff Procurement route is mapped here, including nested registers.
+// Unknown routes fail closed until they receive an explicit permission mapping.
+router.use(requireProcurementRoutePermission);
 
 // The caller's effective procurement grants, which the V23 workspace gates its controls on.
 router.get("/me/access", ProcurementAccessController.getMyAccess);
@@ -266,8 +271,8 @@ router.get("/me/access", ProcurementAccessController.getMyAccess);
 router.get("/invoices/payment-file", requireAnyPermission([PROC_PERMS.invoicesPay]), ProcurementController.exportPaymentBankFile);
 
 const { ProcurementNtsRemainingController } = require("../controllers/ProcurementNtsRemainingController");
-router.get("/settings", requireCeoOrAdmin(), ProcurementNtsRemainingController.getSettings);
-router.put("/settings", requireAnyPermission([PROC_PERMS.auditView]), ProcurementNtsRemainingController.putSettings);
+router.get("/settings", requireProcurementPermission("settings", "view"), ProcurementNtsRemainingController.getSettings);
+router.put("/settings", requireProcurementPermission("settings", "administer"), ProcurementNtsRemainingController.putSettings);
 router.post(
   "/compliance-reminders/run",
   requireAnyPermission([PROC_PERMS.vendorsManage, PROC_PERMS.vendorsApprove]),
@@ -292,13 +297,26 @@ router.put("/invoice-auto-approval", ProcurementApprovalMatrixController.saveInv
 // What a requester needs to fill in a requisition: the projects it can be charged to (every employee raises
 // requisitions, so no procurement grant is required).
 router.get("/requisition-projects", ProcurementController.listRequisitionProjects);
-router.get("/currencies", requireAnyPermission([PROC_PERMS.rfqManage, PROC_PERMS.rfqView]), ProcurementController.listRfqCurrencies);
+router.get("/currencies", requireAnyPermission([PROC_PERMS.dashboardView, PROC_PERMS.rfqManage, PROC_PERMS.rfqView]), ProcurementController.listRfqCurrencies);
 
 // The procurement audit trail, newest first, from the audit_logs rows the services write.
 router.get("/audit-events", requireAnyPermission([PROC_PERMS.auditView]), ProcurementAuditController.listEvents);
 router.get("/audit-events/facets", requireAnyPermission([PROC_PERMS.auditView]), ProcurementAuditController.facets);
 router.get("/audit-events/export", requireAnyPermission([PROC_PERMS.auditView]), ProcurementAuditController.exportCsv);
 router.get("/audit-events/:id", requireAnyPermission([PROC_PERMS.auditView]), ProcurementAuditController.getEvent);
+// The vendor-master change history shown on a vendor's profile and in its "Export log": whoever can open the vendor can
+// see who changed it and when (training handbook session 02, "change saves and is traceable"), without the
+// organisation-wide audit grant. Vendor rows only, newest first.
+router.get(
+  "/vendor-audit-events",
+  requireAnyPermission([PROC_PERMS.vendorsView, PROC_PERMS.vendorsManage, PROC_PERMS.auditView]),
+  (req, _res, next) => {
+    const q = { ...(req.query as Record<string, unknown>), entityType: "Vendor", page: "1", pageSize: String((req.query as any).pageSize ?? "200") };
+    Object.defineProperty(req, "query", { value: q, writable: true, configurable: true });
+    next();
+  },
+  ProcurementAuditController.listEvents,
+);
 
 // SRD §34-§40: notification rules and log, numbering formats, currency and exchange rates, reports and their exports, dashboards, statuses.
 const settingsRead = requireAnyPermission([PROC_PERMS.auditView, PROC_PERMS.rfqView, PROC_PERMS.ordersView]);
@@ -306,6 +324,12 @@ const settingsWrite = requireAnyPermission([PROC_PERMS.auditView]);
 router.get("/notification-rules", settingsRead, Insights.getRules);
 router.put("/notification-rules", settingsWrite, Insights.putRules);
 router.get("/notification-log", requireAnyPermission([PROC_PERMS.auditView]), Insights.notificationLog);
+router.get("/email-status", requireAnyPermission([PROC_PERMS.ordersView, PROC_PERMS.ordersSend, PROC_PERMS.rfqManage, PROC_PERMS.auditView]), Insights.emailStatus);
+router.get("/vendor-links", settingsWrite, Insights.vendorLinks);
+router.get("/vendor-registration/settings", requireAnyPermission([PROC_PERMS.vendorsManage]), Registration.settings);
+router.put("/vendor-registration/settings", requireAnyPermission([PROC_PERMS.vendorsManage]), Registration.updateSettings);
+router.get("/vendor-registration/invites", requireAnyPermission([PROC_PERMS.vendorsManage]), Registration.listInvites);
+router.post("/vendor-registration/invites", requireAnyPermission([PROC_PERMS.vendorsManage]), Registration.sendInvites);
 router.post("/notification-jobs/run", settingsWrite, Insights.runJobs);
 router.get("/numbering", settingsRead, Insights.getNumbering);
 router.put("/numbering", settingsWrite, Insights.putNumbering);
@@ -547,6 +571,7 @@ router.get("/requisitions", ProcurementController.getAllPurchaseRequisitions);
  *       401:
  *         description: Unauthorized
  */
+router.get("/requisitions/:id/pdf", ProcurementController.getRequisitionPdf);
 router.get("/requisitions/:id", ProcurementController.getPurchaseRequisitionById);
 
 /**
@@ -644,6 +669,7 @@ router.put("/requisitions/:id/reject", ProcurementController.rejectPurchaseRequi
 
 // SRD §11/§12: return for amendment, comments, delegation, decision history, position, attachments.
 router.post("/requisitions/context", Flow.context);
+router.post("/requisitions/vendor-names", Flow.vendorNames);
 router.put("/requisitions/:id/return", Flow.returnForAmendment);
 router.post("/requisitions/:id/comments", Flow.comment);
 router.post("/requisitions/:id/delegate", Flow.delegate);
@@ -718,6 +744,7 @@ router.get("/purchase-orders/approval-queue", P2p.poApprovalQueue);
 router.post("/purchase-orders/:id/submit-for-approval", requireAnyPermission([PROC_PERMS.ordersManage, PROC_PERMS.ordersSend]), P2p.poSubmitForApproval);
 router.post("/purchase-orders/:id/approval/decide", P2p.poDecide);
 router.get("/purchase-orders/:id/approvals", requireAnyPermission([PROC_PERMS.ordersView]), P2p.poApprovals);
+router.get("/purchase-orders/:id/history", requireAnyPermission([PROC_PERMS.ordersView]), Insights.poHistory);
 router.get("/p2p/config", P2p.config);
 
 // §29-§31 the optional AI layer. Every route is gated in the service by the organisation's switch, groups, types and limits.
@@ -733,6 +760,7 @@ router.get("/ai/extractions/:id/confirmed", requireAnyPermission([PROC_PERMS.aiU
 router.post("/ai/extractions/:id/discard", requireAnyPermission([PROC_PERMS.aiUse]), P2p.aiDiscard);
 router.get("/purchase-orders/:id", requireAnyPermission([PROC_PERMS.ordersView]), ProcurementController.getPurchaseOrderById);
 router.post("/purchase-orders/:id/send", requireAnyPermission([PROC_PERMS.ordersSend]), ProcurementController.sendPurchaseOrder);
+router.post("/purchase-orders/:id/resend-email", requireAnyPermission([PROC_PERMS.ordersSend]), ProcurementController.resendPurchaseOrderEmail);
 router.post(
   "/purchase-orders/:id/amend",
   requireAnyPermission([PROC_PERMS.ordersManage]),
@@ -923,6 +951,11 @@ router.put("/rfqs/:id/scoring-config", Src.gone("Evaluation criteria are set wit
 // SRD §15-§20 (sourcing, opening, evaluation, award). Access to submissions is decided server-side in SourcingAccessService.
 router.get("/rfqs/award-queue", Src.awardQueue);
 router.get("/rfqs/:id/sourcing", Src.state);
+router.post("/rfqs/:id/resend-invitations", requireAnyPermission([PROC_PERMS.rfqManage]), Src.resendInvitations);
+router.post("/rfqs/:id/invitations/:vendorId/portal-link", requireAnyPermission([PROC_PERMS.rfqManage]), Src.vendorPortalLink);
+router.post("/rfqs/:id/opening/otp", Src.requestOpeningOtp);
+router.get("/rfqs/:id/opening/openers", Src.openers);
+router.put("/rfqs/:id/opening/openers", Src.setOpeners);
 router.get("/rfqs/:id/opening", Src.opening);
 router.get("/rfqs/:id/opening/verify", Src.verifyOpening);
 router.post("/rfqs/:id/open", Src.open);
@@ -1010,6 +1043,7 @@ router.get("/rfqs/:id/reopen-events", requireAnyPermission([PROC_PERMS.rfqView])
 router.post("/rfqs/:id/clarifications", requireAnyPermission([PROC_PERMS.rfqManage]), ProcurementController.postRfqClarification);
 router.get("/rfqs/:id/clarifications", requireAnyPermission([PROC_PERMS.rfqView]), ProcurementController.getRfqClarifications);
 
+router.get("/invoices/:id/pdf", requireAnyPermission([PROC_PERMS.invoicesView]), ProcurementController.getInvoicePdf);
 router.get("/purchase-orders/:id/pdf", requireAnyPermission([PROC_PERMS.ordersView]), ProcurementController.getPurchaseOrderPdf);
 router.patch(
   "/purchase-orders/:poId/lines/:lineId/cancel", requireAnyPermission([PROC_PERMS.ordersManage]),
@@ -1090,11 +1124,11 @@ router.post("/grn-return-to-vendor", requireAnyPermission([PROC_PERMS.receivingM
  *             properties:
  *               isTaxable:
  *                 type: boolean
- *                 description: Whether the invoice is taxable. If true, VAT will be calculated automatically using the standard VAT rate (15.5%). If false, tax amount will be set to 0. If not provided, existing invoice tax amounts will be kept.
+ *                 description: Whether the invoice is taxable. If true, VAT will be calculated automatically using the standard VAT rate (15%). If false, tax amount will be set to 0. If not provided, existing invoice tax amounts will be kept.
  *                 example: true
  *           examples:
  *             taxable:
- *               summary: Taxable invoice (VAT calculated automatically at 15.5%)
+ *               summary: Taxable invoice (VAT calculated automatically at 15%)
  *               value:
  *                 isTaxable: true
  *             nonTaxable:
@@ -1120,6 +1154,11 @@ router.patch(
 );
 router.post("/invoices/:id/finance-handoff", requireAnyPermission([PROC_PERMS.invoicesApprove, PROC_PERMS.invoicesPay]), ProcurementController.patchInvoiceFinanceHandoff);
 router.get("/invoices/:id/finance-handoff", requireAnyPermission([PROC_PERMS.invoicesView]), ProcurementController.getInvoiceFinanceHandoff);
+
+// MAC-INT-004/008: send an approved invoice to Accounting as one AP bill (idempotent; a resend never double posts).
+router.put("/invoices/:id/accounting-sync", requireAnyPermission([PROC_PERMS.invoicesApprove, PROC_PERMS.invoicesPay]), ProcurementController.runAccountingSync);
+router.post("/invoices/:id/accounting-sync", requireAnyPermission([PROC_PERMS.invoicesApprove, PROC_PERMS.invoicesPay]), ProcurementController.runAccountingSync);
+router.get("/invoices/:id/accounting-sync", requireAnyPermission([PROC_PERMS.invoicesView]), ProcurementController.getAccountingSyncStatus);
 
 // Re-run the three-way match. It also runs on its own when an invoice is created and when a GRN
 // on the same PO is recorded, approved or rejected; this is for an approver who wants it now.
@@ -1456,6 +1495,7 @@ router.get("/goods-received-notes", requireAnyPermission([PROC_PERMS.receivingVi
  *       404:
  *         description: Not found
  */
+router.get("/goods-received-notes/:id/pdf", requireAnyPermission([PROC_PERMS.receivingView]), ProcurementController.getGrnPdf);
 router.get("/goods-received-notes/:id", requireAnyPermission([PROC_PERMS.receivingView]), ProcurementController.getGoodsReceivedNoteById);
 router.post("/goods-received-notes/upload", requireAnyPermission([PROC_PERMS.receivingManage]), requisitionUpload.array("files", 10), P2p.uploadReceiptFiles);
 router.post("/goods-received-notes", requireAnyPermission([PROC_PERMS.receivingManage]), ProcurementController.createGoodsReceivedNote);

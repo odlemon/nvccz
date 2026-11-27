@@ -55,6 +55,27 @@ function dispatchApplicantEmailsAfterBoardReviewCreate(
 }
 
 export class BoardReviewController {
+  /** Records every attempt to replace the final IM, whoever makes it. */
+  static async auditImReplaceAttempt(req: Request, res: Response, next: any): Promise<void> {
+    try {
+      const { applicationId } = req.params;
+      const br = await BoardReviewService.getBoardReviewByApplicationId(applicationId);
+      await BoardReviewService.recordImReplaceAttempt(applicationId, br?.id || applicationId, (req as any).user?.id);
+    } catch (e: any) {
+      logger.error("Could not audit IM replace attempt", { error: e?.message });
+    }
+    next();
+  }
+
+  static async denyImReplace(req: Request, res: Response): Promise<void> {
+    ResponseHelper.error(
+      res,
+      "The final Investment Memorandum is locked. It cannot be replaced or edited once voting has been opened.",
+      undefined,
+      409
+    );
+  }
+
   /**
    * Create board review + upload final IM. **Multipart:** required field `document` only. Recommendation, scores, and decision flags are updated later via **PUT** `/board-reviews/:applicationId`.
    */
@@ -265,7 +286,9 @@ export class BoardReviewController {
       });
     } catch (error: any) {
       logger.error("Error completing board review", { error: error.message });
-      ResponseHelper.error(res, `Failed to complete board review: ${error.message}`, undefined, 500);
+      const cleaned = String(error?.message || "").replace(/^(Failed to complete board review:\s*)+/i, "").trim();
+      const businessRule = /voting|tie|vote|quorum|already|not found|must|cannot|not allowed|not complete/i.test(cleaned);
+      ResponseHelper.error(res, businessRule ? cleaned : `Failed to complete board review: ${cleaned}`, undefined, businessRule ? 400 : 500);
     }
   }
 
@@ -295,7 +318,7 @@ export class BoardReviewController {
       ResponseHelper.success(res, "Vote recorded successfully", summary);
     } catch (error: any) {
       logger.error("Error submitting board vote", { error: error.message });
-      ResponseHelper.error(res, `Failed to submit vote: ${error.message}`, undefined, 400);
+      ResponseHelper.error(res, `Failed to submit vote: ${error.message}`, error.code, error.statusCode === 409 ? 409 : 400);
     }
   }
 

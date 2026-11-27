@@ -11,6 +11,7 @@ import AuditService from "../services/AuditService";
 import { ShortTermInvestmentService } from "../services/ShortTermInvestmentService";
 import { AccountingGoalSyncService } from "../services/AccountingGoalSyncService";
 import { logger } from "../utils/logger";
+import { backgroundJobsAreDisabled } from "../config/backgroundJobs";
 import { emailTransport, getFromAddress } from "../config/email.config";
 import { companyNameShortFromEnv } from "../config/companyDisplay";
 import { LpPortalMfaService } from "../services/lpPortal/LpPortalMfaService";
@@ -18,8 +19,14 @@ import {
   assertPortalLoginAllowed,
   normalizeAuthPortal,
   type AuthPortal,
+  hasInvesteeLink,
+  resolveLpAccess,
 } from "../utils/portalAuth";
-const JWT_SECRET = process.env.JWT_SECRET || "your_jwt_secret";
+import { isGpStaff, isLpUser } from "../services/lpPortal/LpPortalAccessService";
+import { portfolioPortalUrl } from "../utils/portfolioEmailBranding";
+// Keep the login signer aligned with authenticate() when local dev has no
+// JWT_SECRET configured; otherwise login succeeds but every protected call 401s.
+const getJwtSecret = () => process.env.JWT_SECRET || "your_jwt_secret_here";
 
 // MySQL may close an idle pooled connection between the API health check and
 // the first query in a login request. Login lookup is read-only, so retry that
@@ -43,10 +50,12 @@ function signUserJwt(
   user: any,
   roleDisplay: string | null,
   roleCodeEffective: string | null,
-  portal: AuthPortal = "staff"
+  portal: AuthPortal = "staff",
+  extraClaims: Record<string, any> = {}
 ) {
   return jwt.sign(
     {
+      ...extraClaims,
       userId: user.id,
       roleId: user.roleId,
       roleName: roleDisplay,
@@ -58,9 +67,20 @@ function signUserJwt(
       tokenVersion: user.tokenVersion ?? 0,
       aud: portal,
     },
-    JWT_SECRET,
+    getJwtSecret(),
     { expiresIn: "7d" }
   );
+}
+
+/** Which portal a password-reset link opens for this user (role first; a portal hint is honoured only with a real link). */
+async function resolveResetPortal(user: any, hint: unknown): Promise<"staff" | "lp" | "investee"> {
+  const role = String(user?.roleCode || user?.role?.name || "").trim().toUpperCase().replace(/[^A-Z0-9]+/g, "_");
+  if (isLpUser(user)) return "lp";
+  if (["INVESTEE", "APPLICANT", "INVESTEE_USER", "INVESTEE_ADMIN"].includes(role)) return "investee";
+  const h = String(hint || "").trim().toLowerCase();
+  if (h === "lp" && (await resolveLpAccess(user.id)) && !isGpStaff(user)) return "lp";
+  if ((h === "investee" || h === "apply") && (await hasInvesteeLink(user.id, user.email))) return "investee";
+  return "staff";
 }
 
 export class AuthController {
@@ -112,6 +132,20 @@ export class AuthController {
 
       const isMatch = await bcrypt.compare(password, user.password);
       if (!isMatch) {
+        // Security audit: a wrong password for a real account is recorded (who, when, from where; never the password).
+        try {
+          const failIp = (req as any).ip || req.headers["x-forwarded-for"] || (req as any).socket?.remoteAddress || null;
+          await AuditService.log({
+            userId: user.id,
+            action: "LOGIN_FAILED",
+            entityType: "User",
+            entityId: user.id,
+            ipAddress: typeof failIp === "string" ? failIp : (Array.isArray(failIp) ? failIp[0] : String(failIp ?? "")),
+            userAgent: (req.headers["user-agent"] as string) || null,
+          });
+        } catch (auditError) {
+          console.error("Could not record the failed sign-in:", auditError);
+        }
         return res.status(401).json({
           success: false,
           message: "Invalid credentials."
@@ -162,6 +196,25 @@ export class AuthController {
             lastName: user.lastName,
           },
         });
+      }
+
+      // Stage C2: "Require MFA" policy (Portfolio Settings > Security). An internal user who has not enrolled signs in
+      // with a restricted token: every route except /api/auth/* answers 403 MFA_ENROLMENT_REQUIRED until they enrol.
+      if (portal === "staff") {
+        try {
+          const pol = await require("../services/portfolio/portfolioStageC2").getPolicies();
+          if (pol.requireMfa === true) {
+            const restricted = signUserJwt(user, roleDisplay, roleCodeEffective, portal, { mfaEnrol: true });
+            await prisma.auditLog.create({ data: { userId: user.id, action: "MFA_ENROLMENT_REQUIRED", entityType: "User", entityId: user.id, newValues: { portal }, ipAddress: String((req as any).ip || "").slice(0, 100) || null, userAgent: String(req.headers["user-agent"] || "").slice(0, 180) || null } }).catch(() => {});
+            return res.status(200).json({
+              success: true,
+              message: "Multi-factor authentication enrolment is required before you can continue.",
+              mfaEnrolmentRequired: true,
+              token: restricted,
+              user: { id: user.id, email: user.email, firstName: user.firstName, lastName: user.lastName },
+            });
+          }
+        } catch (e) { /* policy lookup failure must not lock everyone out */ }
       }
 
       const token = signUserJwt(user, roleDisplay, roleCodeEffective, portal);
@@ -224,7 +277,7 @@ export class AuthController {
         }
       });
 
-      if (!isApplicant) {
+      if (!isApplicant && !backgroundJobsAreDisabled()) {
         setImmediate(() => {
           logger.info("Auth login trigger: background sync requested", {
             userId: user.id,
@@ -237,7 +290,7 @@ export class AuthController {
             String(process.env.STI_LOGIN_ACCRUAL || "").toLowerCase() === "on"
               ? ShortTermInvestmentService.maybeRunDailyAccrualAfterLogin(user.id)
               : Promise.resolve(),
-            AccountingGoalSyncService.maybeRunAfterLogin(user.id),
+            // Goal/KPI sync is event-driven now (journal posted/reversed -> AccountingGoalSyncScheduler); no login trigger.
           ]);
         });
       }
@@ -357,7 +410,7 @@ export class AuthController {
 
       const user = await prisma.user.findUnique({
         where: { email: normalizedEmail },
-        select: { id: true, email: true, firstName: true, lastName: true }
+        select: { id: true, email: true, firstName: true, lastName: true, roleCode: true, role: { select: { name: true } } }
       });
 
       // For security, always return success, even if user doesn't exist
@@ -401,8 +454,13 @@ export class AuthController {
 
       console.log(`[Forgot Password] Reset token created for user: ${user.id}`);
 
-      const frontendUrl = process.env.FRONTEND_URL || "http://app.kyntaro.com";
-      const resetUrl = `${frontendUrl}/reset-password?token=${rawToken}`;
+      // The link opens the portal the user signs in to: LP users the LP portal, investees and applicants the investee
+      // portal (same origins as the portfolio invite emails, portfolioPortalUrl); staff keep FRONTEND_URL.
+      const resetPortal = await resolveResetPortal(user, req.body?.portal);
+      const resetUrl =
+        resetPortal === "staff"
+          ? `${(process.env.FRONTEND_URL || "http://app.kyntaro.com").replace(/\/+$/, "")}/reset-password?token=${rawToken}`
+          : portfolioPortalUrl(resetPortal, `/reset-password?token=${rawToken}`);
 
       const from = getFromAddress("it");
       const shortName = companyNameShortFromEnv();
@@ -586,7 +644,13 @@ export class AuthController {
 
   async me(req: Request, res: Response, next: NextFunction) {
     try {
-      const userId = (req as any).user.userId;
+      // authenticate() attaches the persisted user row, whose identifier is `id`.
+      // Older token-only handlers used `userId`; accept both shapes for compatibility.
+      const authenticatedUser = (req as any).user;
+      const userId = authenticatedUser?.id || authenticatedUser?.userId;
+      if (!userId) {
+        return res.status(401).json({ success: false, message: "Unauthorized" });
+      }
       
       const user = await prisma.user.findUnique({
         where: { id: userId },
@@ -642,8 +706,13 @@ export class AuthController {
       if (!userId) return res.status(401).json({ success: false, message: "Unauthorized" });
       if (!token) return res.status(400).json({ success: false, message: "token is required" });
       const data = await LpPortalMfaService.confirmEnrollment(userId, String(token));
+      await AuditService.log({ userId, action: "MFA_ENROLLED", entityType: "User", entityId: userId, ipAddress: String((req as any).ip || "").slice(0, 100) || null, userAgent: (req.headers["user-agent"] as string) || null }).catch(() => {});
       res.json({ success: true, data });
     } catch (error: any) {
+      try {
+        const uid = (req as any).user?.id;
+        if (uid) await AuditService.log({ userId: uid, action: "MFA_ENROLMENT_FAILED", entityType: "User", entityId: uid, ipAddress: String((req as any).ip || "").slice(0, 100) || null, userAgent: (req.headers["user-agent"] as string) || null });
+      } catch { /* audit must not break the response */ }
       res.status(error.statusCode || 400).json({ success: false, message: error.message });
     }
   }
@@ -667,14 +736,36 @@ export class AuthController {
   async mfaVerifyLogin(req: Request, res: Response, next: NextFunction) {
     try {
       const { mfaPendingToken, token } = req.body;
+      // Staff and investee sign-ins pass their portal; the LP client sends none and keeps the LP default.
+      const mfaPortal: AuthPortal = req.body?.portal ? normalizeAuthPortal(req.body.portal) : "lp";
+      const mfaAudit = async (action: string, userId: string | null) => {
+        try {
+          if (!userId) return;
+          await AuditService.log({
+            userId,
+            action,
+            entityType: "User",
+            entityId: userId,
+            ipAddress: String((req as any).ip || "").slice(0, 100) || null,
+            userAgent: (req.headers["user-agent"] as string) || null,
+          });
+        } catch (_e) {
+          /* audit must not break sign-in */
+        }
+      };
       if (!mfaPendingToken || !token) {
         return res.status(400).json({ success: false, message: "mfaPendingToken and token are required" });
       }
-      const userId = await LpPortalMfaService.consumePendingToken(String(mfaPendingToken));
+      const userId = await LpPortalMfaService.peekPendingToken(String(mfaPendingToken));
       if (!userId) return res.status(401).json({ success: false, message: "Invalid or expired MFA session" });
 
       const ok = await LpPortalMfaService.verifyTotp(userId, String(token));
-      if (!ok) return res.status(401).json({ success: false, message: "Invalid TOTP code" });
+      if (!ok) {
+        await mfaAudit("MFA_FAILED", userId);
+        const left = await LpPortalMfaService.recordPendingFailure(String(mfaPendingToken));
+        return res.status(401).json({ success: false, message: left > 0 ? "Invalid TOTP code" : "Too many incorrect codes. Sign in again." });
+      }
+      await LpPortalMfaService.consumePendingToken(String(mfaPendingToken));
 
       const user = await prisma.user.findUnique({
         where: { id: userId },
@@ -687,11 +778,19 @@ export class AuthController {
         return res.status(403).json({ success: false, code: availability.code, message: availability.message });
       }
 
+      // The LP membership may have been revoked after the pending MFA token
+      // was issued. Re-check portal access before producing a signed JWT.
+      const portalCheck = await assertPortalLoginAllowed(mfaPortal, user, String(user.email || ""));
+      if (!portalCheck.ok) {
+        return res.status(403).json({ success: false, message: portalCheck.message });
+      }
+
       const roleNameFromDb = user.role?.name ? String(user.role.name).trim() : null;
       const roleCodeEffective =
         (user.roleCode && String(user.roleCode).trim()) || roleNameFromDb || null;
       const roleDisplay = roleNameFromDb || roleCodeEffective;
-      const jwtToken = signUserJwt(user, roleDisplay, roleCodeEffective, "lp");
+      const jwtToken = signUserJwt(user, roleDisplay, roleCodeEffective, mfaPortal);
+      await mfaAudit("MFA_VERIFIED", user.id);
       await prisma.$executeRaw`UPDATE users SET last_login_at = NOW(3), lastSeen = NOW(3) WHERE id = ${user.id}`;
 
       res.json({

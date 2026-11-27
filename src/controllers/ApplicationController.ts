@@ -10,13 +10,77 @@ import { parseDate } from "../utils/dateHelper";
 import { userCanAccessApplication } from "../utils/applicationFundAccess";
 import { RBZ_EXCHANGE_CONTROL_DOCUMENT_TYPE } from "../config/applicationStatutoryCompliance";
 import { DealCollaborationService } from "../services/DealCollaborationService";
+import jwt from "jsonwebtoken";
+import { isExternalPortalUser } from "../utils/portalAuth";
+
+/**
+ * Fund context for a new application. The public apply form is unauthenticated, so a fundId in its body is user
+ * controlled and is never trusted: public submissions bind to the server-configured intake fund
+ * (PORTFOLIO_PUBLIC_INTAKE_FUND_ID) or stay unallocated for staff to allocate. A signed-in staff member (Add Deal)
+ * may choose the fund. UAT INT-005.
+ */
+const INTAKE_LOCKS = new Map<string, Promise<void>>();
+
+async function resolveIntakeFundId(req: Request, requested: string | undefined | null): Promise<string | undefined> {
+  try {
+    const hdr = String(req.headers.authorization || "");
+    if (hdr.startsWith("Bearer ")) {
+      const decoded: any = jwt.verify(hdr.slice(7), process.env.JWT_SECRET || "your_jwt_secret_here");
+      const uid = decoded?.userId || decoded?.id;
+      if (uid) {
+        const user: any = await prisma.user.findUnique({ where: { id: String(uid) }, include: { role: true } });
+        if (user && !isExternalPortalUser(user)) return requested || undefined;
+      }
+    }
+  } catch {
+    /* invalid or expired token: treat as public */
+  }
+  const configured = String(process.env.PORTFOLIO_PUBLIC_INTAKE_FUND_ID || "").trim();
+  if (requested && requested !== configured) {
+    logger.warn("Public application supplied a fundId that was ignored", { requested });
+  }
+  if (!configured) return undefined;
+  // A stale intake-fund setting (fund deleted, or the id belongs to another database) must not turn every public
+  // submission into "Fund not found" for the applicant: fall back to unallocated and leave it for staff to allocate.
+  const fund = await prisma.fund.findUnique({ where: { id: configured }, select: { id: true, status: true } });
+  if (!fund || fund.status !== "OPEN") {
+    logger.error("PORTFOLIO_PUBLIC_INTAKE_FUND_ID does not name an open fund; public application left unallocated", {
+      configured,
+      status: fund?.status ?? null,
+    });
+    return undefined;
+  }
+  return configured;
+}
+import { attachDealLeads, setDealLead } from "../services/portfolio/portfolioStageAExtras";
 
 export class ApplicationController {
   /**
    * Create a new application (PUBLIC - no authentication required)
    * Supports both multipart/form-data (with files) and application/json (with document URLs)
    */
+  /**
+   * Intake is serialised per applicant email so a double-click or a retry that arrives while the first request is
+   * still running waits for it and then hits the existing-email check, instead of creating a second deal (UAT INT-004).
+   */
   static async createApplication(req: Request, res: Response): Promise<void> {
+    const key = String((req.body && req.body.applicantEmail) || "").trim().toLowerCase();
+    if (!key) return ApplicationController.createApplicationUnlocked(req, res);
+    const previous = INTAKE_LOCKS.get(key) || Promise.resolve();
+    let release!: () => void;
+    const mine = new Promise<void>((resolve) => { release = resolve; });
+    const chained = previous.then(() => mine);
+    INTAKE_LOCKS.set(key, chained);
+    try {
+      await previous;
+      await ApplicationController.createApplicationUnlocked(req, res);
+    } finally {
+      release();
+      if (INTAKE_LOCKS.get(key) === chained) INTAKE_LOCKS.delete(key);
+    }
+  }
+
+  static async createApplicationUnlocked(req: Request, res: Response): Promise<void> {
     // Declare files outside try block so it's accessible in catch
     let files: Express.Multer.File[] = [];
     let isMultipart = false;
@@ -52,10 +116,44 @@ export class ApplicationController {
         applicationFormData,
       } = req.body;
 
+      fundId = await resolveIntakeFundId(req, fundId);
+
       // Validate required fields
       if (!applicantName || !applicantEmail || !businessName || !requestedAmount) {
-        ResponseHelper.error(res, "Missing required fields: applicantName, applicantEmail, businessName, requestedAmount", undefined, 400);
+        const missingCore = (
+          [
+            ["applicantName", applicantName],
+            ["applicantEmail", applicantEmail],
+            ["businessName", businessName],
+            ["requestedAmount", requestedAmount],
+          ] as Array<[string, unknown]>
+        )
+          .filter(([, v]) => !v)
+          .map(([k]) => k);
+        ResponseHelper.error(res, `Missing required fields: ${missingCore.join(", ")}`, undefined, 400);
         return;
+      }
+
+      {
+        const missingFields = [
+          ["applicantPhone", applicantPhone],
+          ["applicantAddress", applicantAddress],
+          ["businessDescription", businessDescription],
+          ["industry", industry],
+          ["businessStage", businessStage],
+        ].filter(([, v]) => v === undefined || v === null || String(v).trim() === "").map(([k]) => k);
+        if (missingFields.length > 0) {
+          // Structured, PII-free log line: correlation id, error type, stage, time and the NAMES of the missing fields only.
+          logger.warn("Public application intake validation failed", {
+            requestId: String(res.getHeader("X-Request-Id") || (req as any).requestId || ""),
+            errorType: "VALIDATION_ERROR",
+            stage: "INTAKE",
+            missingFields,
+            at: new Date().toISOString(),
+          });
+          ResponseHelper.error(res, `Missing required fields: ${missingFields.join(", ")}`, undefined, 400);
+          return;
+        }
       }
 
       // Check if email already exists in applications (BEFORE any file uploads)
@@ -216,7 +314,14 @@ export class ApplicationController {
         documents: processedDocuments
       };
 
+      const rawDealLeadId = String((req.body && req.body.dealLeadId) || "").trim();
+      if (rawDealLeadId) {
+        const leadUser = await prisma.user.findUnique({ where: { id: rawDealLeadId }, select: { id: true, status: true } });
+        if (!leadUser) throw new Error("Deal lead user not found");
+        if (String(leadUser.status || "ACTIVE").toUpperCase() !== "ACTIVE") throw new Error("Deal lead user is not active");
+      }
       const application = await ApplicationService.createApplication(applicationParams);
+      if (rawDealLeadId) await setDealLead(application.id, rawDealLeadId);
 
       // If files were uploaded with temporary ID, update Firebase paths if needed
       // (The upload already happened with temp ID, but files are linked to application now)
@@ -452,7 +557,8 @@ export class ApplicationController {
         return;
       }
 
-      ResponseHelper.success(res, "Application retrieved successfully", application);
+      const [withLead] = await attachDealLeads([application as any]);
+      ResponseHelper.success(res, "Application retrieved successfully", withLead);
     } catch (error: any) {
       logger.error("Error getting application", { error: error.message });
       ResponseHelper.error(res, `Failed to get application: ${error.message}`, undefined, 500);
@@ -621,6 +727,14 @@ export class ApplicationController {
       ResponseHelper.success(res, "Application stage changed successfully", application);
     } catch (error: any) {
       logger.error("Error changing application stage", { error: error.message });
+      if (/Invalid stage transition/i.test(String(error.message))) {
+        ResponseHelper.error(res, String(error.message).replace(/^Failed to change application stage:\s*/i, ""), undefined, 409);
+        return;
+      }
+      if (/not found/i.test(String(error.message))) {
+        ResponseHelper.error(res, String(error.message), undefined, 404);
+        return;
+      }
       ResponseHelper.error(res, `Failed to change application stage: ${error.message}`, undefined, 500);
     }
   }
@@ -628,6 +742,26 @@ export class ApplicationController {
   /**
    * Legal/compliance — KYC + RBZ document gate for fund disbursement (statutory guardrail).
    */
+  /** PUT /applications/:id/deal-lead  { dealLeadId: string | null } */
+  static async setDealLead(req: Request, res: Response): Promise<void> {
+    try {
+      const { id } = req.params;
+      const raw = req.body?.dealLeadId;
+      const dealLeadId = raw === null || raw === undefined || raw === "" ? null : String(raw);
+      const app = await prisma.application.findUnique({ where: { id }, select: { id: true } });
+      if (!app) {
+        ResponseHelper.error(res, "Application not found", undefined, 404);
+        return;
+      }
+      await setDealLead(id, dealLeadId);
+      const [withLead] = await attachDealLeads([{ id }]);
+      ResponseHelper.success(res, dealLeadId ? "Deal lead set" : "Deal lead cleared", withLead);
+    } catch (error: any) {
+      logger.error("setDealLead", { error: error.message });
+      ResponseHelper.error(res, error.message || "Failed to set deal lead", undefined, 400);
+    }
+  }
+
   static async assignLeadAnalyst(req: Request, res: Response): Promise<void> {
     try {
       const { id } = req.params;
@@ -669,6 +803,17 @@ export class ApplicationController {
     }
   }
 
+  static async rejectAtScreening(req: Request, res: Response): Promise<void> {
+    try {
+      const { ApplicationScoringService } = await import("../services/ApplicationScoringService");
+      await ApplicationScoringService.rejectAtScreening(String(req.params.id), String(req.body?.reason || ""));
+      ResponseHelper.success(res, "Application rejected at screening", { id: req.params.id });
+    } catch (error: any) {
+      const msg = error?.message || "Failed to reject application";
+      ResponseHelper.error(res, msg, undefined, /not found/i.test(msg) ? 404 : 400);
+    }
+  }
+
   static async recordAnalystScreeningScore(req: Request, res: Response): Promise<void> {
     try {
       const { id } = req.params;
@@ -685,7 +830,7 @@ export class ApplicationController {
         return;
       }
 
-      const application = await ApplicationService.recordAnalystScreeningScore(id, actorId, score);
+      const application = await ApplicationService.recordAnalystScreeningScore(id, actorId, score, req.body?.checklist);
       ResponseHelper.success(res, "Screening score recorded", application);
     } catch (error: any) {
       logger.error("recordAnalystScreeningScore", { error: error.message });
@@ -823,7 +968,7 @@ export class ApplicationController {
     try {
       const { id } = req.params;
       const userId = (req as any).user?.id;
-      const { content, mentionUserIds: rawMentions } = req.body || {};
+      const { content, mentionUserIds: rawMentions, visibleToApplicant } = req.body || {};
       const mentionUserIds = Array.isArray(rawMentions)
         ? rawMentions
         : rawMentions != null && rawMentions !== ""
@@ -839,7 +984,8 @@ export class ApplicationController {
         actorId: userId,
         content: String(content || ""),
         mentionUserIds,
-        files: []
+        files: [],
+        visibleToApplicant: visibleToApplicant === true || visibleToApplicant === "true"
       });
 
       return res.status(201).json({
@@ -869,7 +1015,17 @@ export class ApplicationController {
       const mentionUserIds = Array.isArray(req.body.mentionUserIds)
         ? req.body.mentionUserIds
         : typeof req.body.mentionUserIds === "string"
-          ? JSON.parse(req.body.mentionUserIds)
+          ? (() => {
+              // multipart form: either a JSON array string or one raw user id per repeated field
+              const raw = String(req.body.mentionUserIds).trim();
+              if (!raw) return [];
+              try {
+                const parsed = JSON.parse(raw);
+                return Array.isArray(parsed) ? parsed : [String(parsed)];
+              } catch {
+                return [raw];
+              }
+            })()
           : [];
 
       const comment = await DealCollaborationService.createMessage({
@@ -959,6 +1115,7 @@ export class ApplicationController {
     applicantEmail: string;
     businessName: string;
     currentStage: string;
+    dealReference?: string | null;
   }): Promise<void> {
     try {
       await EmailNotificationService.sendApplicationReceivedEmail({
@@ -967,6 +1124,7 @@ export class ApplicationController {
         businessName: application.businessName,
         applicationId: application.id,
         currentStage: application.currentStage,
+        additionalInfo: { dealReference: application.dealReference || null },
       });
       logger.info("Application received email sent successfully", {
         applicationId: application.id,
@@ -1113,7 +1271,8 @@ export class ApplicationController {
         requestedBy: (req as any).user?.id
       });
 
-      ResponseHelper.success(res, "Applications retrieved successfully", result);
+      const appsWithLeads = await attachDealLeads(result.applications as any[]);
+      ResponseHelper.success(res, "Applications retrieved successfully", { ...result, applications: appsWithLeads });
     } catch (error: any) {
       logger.error("Error getting applications", { error: error.message });
       ResponseHelper.error(res, `Failed to get applications: ${error.message}`, undefined, 500);

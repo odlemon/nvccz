@@ -1,6 +1,6 @@
 // @ts-nocheck
 import { prisma } from "../../utils/database";
-import { notify, getRules, usersWithPermission } from "./ProcurementNotifier";
+import { notify, getRules, usersWithPermission, businessUsersWithAll } from "./ProcurementNotifier";
 import { PROCUREMENT_PERMISSIONS as P } from "../../config/procurementPermissions";
 
 /**
@@ -84,7 +84,8 @@ export async function runEscalationJob() {
     orderBy: { createdAt: "desc" },
     take: 1000,
   });
-  const managers = await usersWithPermission(P.rfqAward, P.ordersSend);
+  // Procurement managers (award and send), not every officer who can send an order nor the platform administrators.
+  const managers = await businessUsersWithAll(P.rfqAward, P.ordersSend);
   const done = await alreadySentSet("TASK_ESCALATION", waiting.map((a) => a.id), 400 * DAY);
   const reqIds = [...new Set(waiting.filter((a) => a.request.stageType === "PURCHASE_REQUISITION").map((a) => a.request.entityId))];
   const reqs = reqIds.length ? await prisma.purchaseRequisition.findMany({ where: { id: { in: reqIds } }, select: { id: true, requisitionNumber: true } }) : [];

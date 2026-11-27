@@ -9,6 +9,8 @@ export const RBZ_EXCHANGE_CONTROL_UPLOADER_ROLE_CODES = [
   "LEGAL_MGR",
   "LEGAL_OFF",
   "COMPLIANCE_OFF",
+  "COMPLIANCE_OFFICER",
+  "LEGAL_OFFICER",
   "COMPLIANCE_OFF_INV",
   "LEGAL_ADVISOR",
   "LEGAL_MEM"
@@ -23,7 +25,10 @@ export function userCanUploadRbzExchangeControlDocument(user: {
 } | null | undefined): boolean {
   if (!user) return false;
   if (user.role?.name === "admin") return true;
-  const code = user.roleCode;
-  if (!code) return false;
-  return (RBZ_EXCHANGE_CONTROL_UPLOADER_ROLE_CODES as readonly string[]).includes(code);
+  const allowed = RBZ_EXCHANGE_CONTROL_UPLOADER_ROLE_CODES as readonly string[];
+  if (user.roleCode && allowed.includes(user.roleCode)) return true;
+  // Staff whose user record carries no role code (the code is optional on the user) were refused although their role is
+  // Legal or Compliance; fall back to the role name, normalised the same way as the codes ("Legal Officer" -> LEGAL_OFFICER).
+  const fromName = String(user.role?.name || "").trim().toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_|_$/g, "");
+  return !!fromName && (allowed.includes(fromName) || fromName === "LEGAL_MANAGER");
 }

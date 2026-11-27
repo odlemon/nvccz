@@ -1730,8 +1730,13 @@ export class ProcurementController {
           totalAmount: num(po.totalAmount),
           vendor: po.vendor,
           currency: po.currency,
-          // createProcurementInvoice computes VAT itself with VATService; show the vendor that rate.
-          vatPercent: VATService.calculateVAT(100),
+          // createProcurementInvoice works VAT out at the order's own rate (InvoiceRules.resolveFigures), falling back to the
+          // active rate only for an order with no subtotal. Show the vendor that same rate, or the preview total disagrees
+          // with the invoice that is saved (e.g. a zero-VAT order previewed at 15.5%).
+          vatPercent:
+            num(po.subtotal) > 0
+              ? Math.round((num(po.taxAmount) / num(po.subtotal)) * 10000) / 100
+              : VATService.calculateVAT(100),
           items: po.items.map((it) => ({
             ...it,
             quantity: num(it.quantity),
