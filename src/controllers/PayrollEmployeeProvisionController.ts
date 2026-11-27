@@ -21,7 +21,11 @@ import { prisma } from "../utils/database"
 import { PayrollAuditService } from "../services/payroll/PayrollAuditService"
 import { resolveEmployeePictureUrl } from "../services/payrollEmployeePictureUpload"
 import { UserService } from "../services/UserService"
-import { resolveUsdZwgAvgForSnapshot } from "../services/UsdZwgRateResolver"
+import { resolvePayrollUsdZigRate } from "../services/payroll/PayrollFxService"
+
+// The same rate payroll processing uses (stored ask rate, then live ask quote), so the
+// salary preview and the ZiG allocation check agree with the run (UAT PAY-FX-002).
+const payrollUsdZigRate = () => resolvePayrollUsdZigRate().then((rate) => Number(rate.toString()))
 import { userHasEffectivePermission } from "../config/cfoModulePermissions"
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
@@ -94,7 +98,7 @@ export class PayrollEmployeeProvisionController {
           select: { id: true, name: true, code: true, department: true, permissions: true },
           orderBy: { name: "asc" },
         }),
-        resolveUsdZwgAvgForSnapshot(prisma).catch(() => null),
+        payrollUsdZigRate().catch(() => null),
       ])
       return res.json({
         success: true,
@@ -143,6 +147,9 @@ export class PayrollEmployeeProvisionController {
       if (!email || !EMAIL_RE.test(String(email))) problems.push("A valid email address is required")
       if (!departmentId) problems.push("Department is required")
       if (!roleId) problems.push("Role is required")
+      const startText = contractEffectiveDate === undefined || contractEffectiveDate === null ? "" : String(contractEffectiveDate).trim()
+      if (!startText) problems.push("Start date is required")
+      else if (!/^\d{4}-\d{2}-\d{2}/.test(startText) || Number.isNaN(new Date(startText).getTime()) || new Date(startText).toISOString().slice(0, 10) !== startText.slice(0, 10)) problems.push(`Start date "${startText}" is not a real calendar date. Use YYYY-MM-DD.`)
       const basic = Number(basicSalary)
       if (!Number.isFinite(basic) || basic < 0) problems.push("Basic salary must be a number")
       const usdShare = salarySplitUsdPct === undefined || salarySplitUsdPct === null || salarySplitUsdPct === "" ? 1 : Number(salarySplitUsdPct)
@@ -204,7 +211,7 @@ export class PayrollEmployeeProvisionController {
         return res.status(403).json({ success: false, message: "Your Payroll role cannot add bank or statutory employee details." })
       }
       if (zigShare > 0) {
-        const currentRate = await resolveUsdZwgAvgForSnapshot(prisma).catch(() => null)
+        const currentRate = await payrollUsdZigRate().catch(() => null)
         if (!Number.isFinite(Number(currentRate)) || Number(currentRate) <= 0) {
           return res.status(409).json({ success: false, message: "A current USD/ZiG ask rate is unavailable. Save this employee as USD-only or try again after the daily rate has loaded." })
         }

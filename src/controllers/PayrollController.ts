@@ -1,5 +1,6 @@
 // @ts-nocheck
 import { Request, Response } from 'express';
+import { maskAccount } from '../utils/maskAccount';
 import { PayrollAuditService } from "../services/payroll/PayrollAuditService";
 import { PrismaClient } from '@prisma/client';
 import { Decimal } from '@prisma/client/runtime/library';
@@ -115,6 +116,17 @@ export class PayrollController {
         if (!currency || !['USD', 'ZIG'].includes(String(currency.code).toUpperCase())) return res.status(400).json({ success: false, message: 'Choose an active USD or ZiG currency.' });
       }
       const overlaps = { isActive: true, effectiveDate: end ? { lte: end } : undefined, OR: [{ endDate: null }, { endDate: { gte: start } }] };
+      // A finalised period is closed (UAT PAY-RUN-015): an assignment reaching back into it would silently
+      // change what re-calculation shows for a run that has already posted and paid.
+      // Closed for the employee (they were paid in it) or for their pay group (its run is finalised).
+      const groupIds = (await prisma.employee.findMany({ where: { id: { in: employeeIds } }, select: { payGroupId: true } })).map((e) => e.payGroupId).filter(Boolean) as string[];
+      const closedRun = { status: 'COMPLETED' as const, endDate: { gte: start }, ...(end ? { startDate: { lte: end } } : {}) };
+      const closed = await prisma.employeePayroll.findFirst({
+        where: { OR: [{ employeeId: { in: employeeIds }, payrollRun: closedRun }, ...(groupIds.length ? [{ payrollRun: { ...closedRun, calendarPeriod: { payGroupId: { in: groupIds } } } }] : [])] },
+        select: { payrollRun: { select: { payPeriod: true } } },
+        orderBy: { payrollRun: { endDate: 'desc' } },
+      });
+      if (closed) return res.status(409).json({ success: false, message: `${closed.payrollRun.payPeriod} has already been finalised for at least one selected employee. Start the assignment after that period; corrections to a closed period go through a new adjustment in an open period.` });
       if (kind === 'EARNING') {
         const component = await prisma.allowanceTypes.findFirst({ where: { id: componentId, isActive: true } });
         if (!component) return res.status(400).json({ success: false, message: 'Earning component not found or inactive.' });
@@ -758,7 +770,7 @@ export class PayrollController {
         return res.status(409).json({ success: false, message });
       }
       const isClientError =
-        /must be approved|not found|Cannot process|pending employee change|Only DRAFT|No employees assigned|No active employees|ask rate|already been processed|already being processed|exceed gross pay|liability account mapping|receivable mapping|is configured for|PAYE bands|PAYE bracket|FX rate|exchange rate is set|USD\/ZiG rate|unsupported payroll currency/i.test(message);
+        /must be approved|not found|Cannot process|pending employee change|Only DRAFT|No employees assigned|No active employees|ask rate|already been processed|already being processed|exceed gross pay|liability account mapping|receivable mapping|is configured for|PAYE bands|PAYE bracket|FX rate|exchange rate is set|USD\/ZiG rate|unsupported payroll currency|open pay-group calendar period|changed after this run was approved|no basic salary above zero|is configured for/i.test(message);
       res.status(isClientError ? 400 : 500).json({
         success: false,
         message: isClientError ? message : 'Failed to process payroll run',
@@ -782,9 +794,10 @@ export class PayrollController {
       });
     } catch (error) {
       console.error('Error getting payroll run summary:', error);
-      res.status(500).json({
+      const notFound = error instanceof Error && /not found/i.test(error.message);
+      res.status(notFound ? 404 : 500).json({
         success: false,
-        message: 'Failed to get payroll run summary',
+        message: notFound ? 'Payroll run not found' : 'Failed to get payroll run summary',
         error: error instanceof Error ? error.message : 'Unknown error'
       });
     }
@@ -2596,10 +2609,23 @@ export class PayrollController {
 
       const existing = await prisma.employee.findUnique({
         where: { id },
-        include: { user: { select: { id: true, roleId: true, departmentId: true } } },
+        include: { user: { select: { id: true, roleId: true, departmentId: true, mobileNumber: true, branch: true, costCentre: true, jobTitle: true } } },
       });
       if (!existing) {
         return res.status(404).json({ success: false, message: 'Employee not found' });
+      }
+      // Stale-write check (UAT PAY-SEC-011): a form opened before someone else saved this
+      // employee must not silently overwrite their change (last-write-wins on salary).
+      const expectedUpdatedAt = payrollFormField(req, 'expectedUpdatedAt');
+      if (expectedUpdatedAt) {
+        const expected = new Date(String(expectedUpdatedAt));
+        if (!Number.isNaN(expected.getTime()) && Math.abs(expected.getTime() - existing.updatedAt.getTime()) > 999) {
+          return res.status(409).json({
+            success: false,
+            code: 'EMPLOYEE_CHANGED_SINCE_OPENED',
+            message: `${existing.employeeNumber || 'This employee'} was changed by someone else after you opened it. Reopen the record to see the latest values, then make your change again.`,
+          });
+        }
       }
       if (existing.terminated) {
         return res.status(400).json({
@@ -2771,7 +2797,22 @@ export class PayrollController {
         return tx.employee.findUnique({ where: { id }, include: { user: { select: { firstName: true, lastName: true, email: true, mobileNumber: true, jobTitle: true, branch: true, costCentre: true, department: { select: { name: true, branch: true } }, role: { select: { name: true } } } }, currency: true } });
       });
       if (employee && resolvedPayGroupId !== undefined) (employee as any).payGroupId = resolvedPayGroupId;
-      await PayrollAuditService.record({ action: 'EMPLOYEE_PROFILE_UPDATED', eventClass: 'Change', entityType: 'payroll_employee', entityId: id, entityLabel: employee?.employeeNumber, detail: `Employee profile updated: ${[...Object.keys(data), ...Object.keys(userData)].join(', ')}`, actor: (req as any).user, request: req });
+      // Pay, bank and statutory changes carry before → after values (UAT PAY-SEC-005);
+      // account numbers are masked. Any of them makes the event Sensitive.
+      const tracked: Record<string, string> = { basicSalary: 'Basic salary', salarySplitUsdPct: 'USD share', salarySplitZigPct: 'ZiG share', bankName: 'Bank', branchCode: 'Branch code', accountNumber: 'Account number', idNumber: 'National ID', nssaNumber: 'NSSA number', zimraBpNumber: 'ZIMRA BP', payGroupId: 'Pay group' };
+      const shown = (key: string, value: any) => value == null || value === '' ? '—' : key === 'accountNumber' ? maskAccount(String(value)) : String(value);
+      const valueChanges = Object.keys(data)
+        .filter((key) => tracked[key] && shown(key, (existing as any)[key]) !== shown(key, (data as any)[key]))
+        .map((key) => `${tracked[key]} ${shown(key, (existing as any)[key])} → ${shown(key, (data as any)[key])}`);
+      // Contact and placement fields live on the user record; show their before → after too (UAT PAY-EMP-004).
+      const userTracked: Record<string, string> = { mobileNumber: 'Mobile number', branch: 'Branch', costCentre: 'Cost centre', jobTitle: 'Job title' };
+      const userBefore: any = (existing as any).user || {};
+      for (const key of Object.keys(userData)) {
+        if (userTracked[key] && shown(key, userBefore[key]) !== shown(key, (userData as any)[key])) valueChanges.push(`${userTracked[key]} ${shown(key, userBefore[key])} → ${shown(key, (userData as any)[key])}`);
+      }
+      const otherFields = [...Object.keys(data).filter((key) => !tracked[key]), ...Object.keys(userData).filter((key) => !userTracked[key])];
+      const changeDetail = [valueChanges.join('; '), otherFields.length ? `also updated: ${otherFields.join(', ')}` : ''].filter(Boolean).join('. ');
+      await PayrollAuditService.record({ action: 'EMPLOYEE_PROFILE_UPDATED', eventClass: Object.keys(data).some((key) => tracked[key] && shown(key, (existing as any)[key]) !== shown(key, (data as any)[key])) ? 'Sensitive' : 'Change', entityType: 'payroll_employee', entityId: id, entityLabel: employee?.employeeNumber, detail: `Employee profile updated: ${changeDetail || 'no field changed'}`, actor: (req as any).user, request: req });
 
       res.json({
         success: true,

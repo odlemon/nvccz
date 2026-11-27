@@ -55,7 +55,8 @@ function money2(value: any): string {
 }
 
 function cents(value: any): number {
-  return Math.round((Number(value ?? 0) || 0) * 100)
+  // Same half-up rule as money2, so a file's total always equals the sum of its rows.
+  return Number(money2(value).replace(".", ""))
 }
 
 function statusLabel(status: string): string {
@@ -312,6 +313,7 @@ export class PayrollBankFileService {
     const rules = profile.rules
     const rows: any[] = []
     const issues: any[] = []
+    const excluded: any[] = []
     const severity = rules.strictValidation ? "error" : "warning"
 
     const payCcy = profile.rules.paymentCurrency
@@ -321,7 +323,15 @@ export class PayrollBankFileService {
       const legs = (ep as any).legs || []
       const leg = legs.find((l: any) => String(l.currencyCode || "").toUpperCase() === payCcy)
       const legNet = legs.length ? (leg ? leg.netPay : 0) : payCcy === "USD" ? ep.netPay : 0
-      if (!(Number(legNet) > 0)) continue
+      if (!(Number(legNet) > 0)) {
+        // Zero or negative pay is excluded, never paid, and never dropped silently (UAT PAY-BNK-007).
+        const totalNet = legs.length ? legs.reduce((sum: number, l: any) => sum + Number(l.netPay || 0), 0) : Number(ep.netPay || 0)
+        if (!(totalNet > 0)) {
+          const e0 = ep.employee
+          excluded.push({ employeeNumber: e0.employeeNumber, employeeName: `${e0.user?.firstName ?? ""} ${e0.user?.lastName ?? ""}`.trim(), netPay: money2(totalNet), reason: totalNet < 0 ? "Net pay is negative: not paid." : "Net pay is zero: not paid." })
+        }
+        continue
+      }
       const e = ep.employee
       const name = `${e.user?.firstName ?? ""} ${e.user?.lastName ?? ""}`.trim()
       const row = {
@@ -383,6 +393,7 @@ export class PayrollBankFileService {
       profile,
       rows,
       issues,
+      excluded,
       blockers,
       staffCount: rows.length,
       totalNetPay: totalCents / 100,
@@ -423,6 +434,7 @@ export class PayrollBankFileService {
       canGenerate: ev.canGenerate,
       blockers: ev.blockers,
       issues: ev.issues,
+      excluded: ev.excluded,
       lines: text ? text.replace(/\n$/, "").split("\n") : [],
       rows: ev.rows.map((r) => ({
         employeeNumber: r.employeeNumber,
@@ -503,8 +515,8 @@ export class PayrollBankFileService {
     const fileName = `payroll-bank-file-${slug}-${reference}.${ext}`
     const by = `${user?.firstName ?? ""} ${user?.lastName ?? ""}`.trim() || user?.email || null
     await prisma.$executeRawUnsafe(
-      `INSERT INTO payroll_bank_files (id, reference, payroll_run_id, pay_period, template_id, template_name, file_name, row_count, total_amount, checksum_sha256, content, generated_by_id, generated_by_name)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO payroll_bank_files (id, reference, payroll_run_id, pay_period, template_id, template_name, file_name, row_count, total_amount, checksum_sha256, content, generated_by_id, generated_by_name, generated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(3))`,
       id, reference, runId, label, ev.profile.id, ev.profile.name, fileName, ev.staffCount, ev.totalNetPay.toFixed(2), checksum, content, user?.id ?? null, by,
     )
     await PayrollAuditService.record({
@@ -513,11 +525,11 @@ export class PayrollBankFileService {
       entityType: "payroll_bank_file",
       entityId: id,
       entityLabel: reference,
-      detail: `Period ${label}; profile ${ev.profile.name}; ${ev.staffCount} recipients; total ${ev.run.currency} ${ev.totalNetPay.toFixed(2)}; SHA-256 ${checksum.slice(0, 16)}.${prior.length ? ` Replaces ${prior[0].reference}. Reason: ${regenerateReason}.` : ""} Account numbers are not logged.`,
+      detail: `Period ${label}; profile ${ev.profile.name}; ${ev.staffCount} recipients; total ${ev.run.currency} ${ev.totalNetPay.toFixed(2)};${ev.excluded.length ? ` Excluded (not paid): ${ev.excluded.map((x: any) => `${x.employeeNumber} ${x.netPay}`).join(', ')};` : ''} SHA-256 ${checksum.slice(0, 16)}.${prior.length ? ` Replaces ${prior[0].reference}. Reason: ${regenerateReason}.` : ""} Account numbers are not logged.`,
       actor: user,
       request,
     })
-    return { ...(await this.getFileMeta(id)), downloadPath: `/payroll/bank-files/${id}/download` }
+    return { ...(await this.getFileMeta(id)), excluded: ev.excluded, downloadPath: `/payroll/bank-files/${id}/download` }
   }
 
   // ------------------------------------------------------------------- register
@@ -566,7 +578,7 @@ export class PayrollBankFileService {
     if (!f) throw new BankFileError(404, "BANK_FILE_NOT_FOUND", "Bank file not found.")
     const by = `${user?.firstName ?? ""} ${user?.lastName ?? ""}`.trim() || user?.email || null
     await prisma.$executeRawUnsafe(
-      `UPDATE payroll_bank_files SET download_count = download_count + 1, last_downloaded_at = NOW(3), last_downloaded_by = ? WHERE id = ?`,
+      `UPDATE payroll_bank_files SET download_count = download_count + 1, last_downloaded_at = UTC_TIMESTAMP(3), last_downloaded_by = ? WHERE id = ?`,
       by, id,
     )
     await PayrollAuditService.record({

@@ -421,6 +421,19 @@ export class PayrollCalendarService {
     if (!g) throw bad("Pay group not found", 404);
     const periodLabel = String(params.periodLabel ?? "").trim();
     if (!periodLabel) throw bad("periodLabel is required");
+    // Real calendar dates only (UAT PAY-NFR-008): new Date("2027-02-31") silently became
+    // 3 March, and month 13 was reported as "periodStart is required".
+    const labels: Record<string, string> = { periodStart: "Period start", periodEnd: "Period end", cutoffDate: "Input cut-off", payDate: "Pay date" };
+    for (const key of Object.keys(labels)) {
+      const raw = params[key];
+      if (raw == null || raw === "") continue;
+      const text = String(raw).slice(0, 10);
+      const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
+      const parsed = match ? new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]))) : null;
+      if (!match || !parsed || parsed.toISOString().slice(0, 10) !== text) {
+        throw bad(`${labels[key]} "${String(raw)}" is not a real calendar date. Use YYYY-MM-DD.`);
+      }
+    }
     const periodStart = params.periodStart ? new Date(String(params.periodStart)) : null;
     const periodEnd = params.periodEnd ? new Date(String(params.periodEnd)) : null;
     if (!periodStart || Number.isNaN(periodStart.getTime())) throw bad("periodStart is required");

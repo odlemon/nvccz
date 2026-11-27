@@ -47,7 +47,7 @@ export function payrollAuditRequest(req: Request, res: Response, next: NextFunct
 
     const params = (req as any).params || {}
     const entityId = params.employeeId || params.payrollRunId || params.id || params.requestId || params.documentId || null
-    const normalizedPath = routePath.replace(/\/[0-9a-z_-]{18,}/gi, "/:id")
+    const normalizedPath = routePath.replace(/\/(?=[0-9a-z_-]*[0-9])[0-9a-z_-]{18,}/gi, "/:id")
     const action = `${method} ${normalizedPath}`.slice(0, 128)
     const firstSegment = normalizedPath.split("/").filter(Boolean)[0] || "action"
     const status = Number(res.statusCode) || 0

@@ -37,10 +37,15 @@ export class MultiCurrencyController {
       } = req.body;
 
       // Validation
-      if (!effectiveDate || !fromCurrencyId || !toCurrencyId || !rate) {
+      if (!effectiveDate || !fromCurrencyId || !toCurrencyId || rate === undefined || rate === null || rate === '') {
         res.status(400).json({
           error: 'Missing required fields: effectiveDate, fromCurrencyId, toCurrencyId, rate'
         });
+        return;
+      }
+      const numericRate = Number(rate);
+      if (!Number.isFinite(numericRate) || numericRate <= 0) {
+        res.status(400).json({ success: false, error: 'Exchange rate must be a number greater than zero.' });
         return;
       }
 
@@ -59,6 +64,10 @@ export class MultiCurrencyController {
       });
     } catch (error: any) {
       console.error('Error creating exchange rate:', error);
+      if (error?.code === 'P2002' || /already exists/i.test(String(error?.message || ''))) {
+        res.status(409).json({ success: false, error: 'An exchange rate for this date and currency pair already exists. Edit the existing rate instead.' });
+        return;
+      }
       res.status(500).json({
         error: 'Failed to create exchange rate',
         details: error.message
@@ -240,6 +249,13 @@ export class MultiCurrencyController {
 
       const { id } = req.params;
       const updates = req.body;
+      if (updates && updates.rate !== undefined) {
+        const numericRate = Number(updates.rate);
+        if (!Number.isFinite(numericRate) || numericRate <= 0) {
+          res.status(400).json({ success: false, error: 'Exchange rate must be a number greater than zero.' });
+          return;
+        }
+      }
 
       const updatedExchangeRate = await MultiCurrencyService.updateExchangeRate(id, updates, userId);
 
