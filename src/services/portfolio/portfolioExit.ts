@@ -79,7 +79,11 @@ async function costBasis(companyId: string, upToIso: string): Promise<number> {
 
 async function valuationAdjustments(companyId: string): Promise<{ adjustments: number; latest: number | null }> {
   const rows: any[] = await prisma.$queryRawUnsafe(
-    `SELECT COALESCE(SUM(difference),0) AS a FROM portfolio_company_valuations WHERE portfolioCompanyId = ?`,
+    // Only adjustments whose VAL journal is POSTED are carried in 1502; approved-but-unposted ones must not be reversed.
+    `SELECT COALESCE(SUM(v.difference),0) AS a
+       FROM portfolio_company_valuations v
+       JOIN journal_entries je ON je.id = v.journalEntryId AND je.status = 'POSTED'
+      WHERE v.portfolioCompanyId = ?`,
     companyId
   ).catch(() => [{ a: 0 }]);
   const last: any[] = await prisma.$queryRawUnsafe(
