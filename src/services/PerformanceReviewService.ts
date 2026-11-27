@@ -6,7 +6,7 @@ import { resolveReviewWorkflowStatus, validateManagerScaleInteger } from "./perf
 import { isCEO, isHRLeader, isSysAdmin, computeRawRating, rawRatingBandLabel, computeGoalProgress } from "./performanceScorecardSupport";
 import { EmailNotificationService } from "./EmailNotificationService";
 import { renderPerformanceReviewPdf } from "./performanceDocumentRenderer";
-import { perfScopeOf } from "./PerformanceScope";
+import { perfScopeOf, isPerfAdmin } from "./PerformanceScope";
 
 /** HR / exec / admin may manage reviews across departments. */
 /** Organisation-wide reach over reviews: the caller's role carries the organisation data scope (Performance → Access). */
@@ -212,7 +212,7 @@ export class PerformanceReviewService {
     if (current.length) throw new Error("Peer nominations have already been submitted for this review.");
     for (const nomineeId of ids) {
       const id = require("node:crypto").randomUUID().replace(/-/g, "");
-      await prisma.$executeRawUnsafe("INSERT INTO `performance_review_nominations` (`id`,`reviewId`,`nominatedById`,`nomineeUserId`,`status`,`createdAt`,`updatedAt`) VALUES (?,?,?,?, 'PENDING_APPROVAL', NOW(3), NOW(3))", id, reviewId, actor.id, nomineeId);
+      await prisma.$executeRawUnsafe("INSERT INTO `performance_review_nominations` (`id`,`reviewId`,`nominatedById`,`nomineeUserId`,`status`,`createdAt`,`updatedAt`) VALUES (?,?,?,?, 'PENDING_APPROVAL', UTC_TIMESTAMP(3), UTC_TIMESTAMP(3))", id, reviewId, actor.id, nomineeId);
     }
     await prisma.notification.create({ data: { userId: review.reviewerId, title: "Peer nominations need review", message: "An employee submitted peer reviewer nominations for approval.", type: "PERFORMANCE_REVIEW", relatedEntity: "PerformanceReview", relatedEntityId: reviewId, data: { reviewId } } });
     return this.getReviewWorkflowSnapshot(reviewId);
@@ -231,7 +231,7 @@ export class PerformanceReviewService {
     const isManager = actor.id === n.reviewerId || actor.id === lineManager?.lineManagerUserId;
     if (!isManager && !canBypassPerformanceDepartmentGate(actorUser)) throw new Error("Only the assigned manager or HR leadership may approve peer nominations.");
     if (n.status !== "PENDING_APPROVAL") throw new Error("This peer nomination has already been decided.");
-    await prisma.$executeRawUnsafe("UPDATE `performance_review_nominations` SET `status`=?, `decisionById`=?, `decisionAt`=NOW(3), `updatedAt`=NOW(3) WHERE `id`=? AND `status`='PENDING_APPROVAL'", decision, actor.id, nominationId);
+    await prisma.$executeRawUnsafe("UPDATE `performance_review_nominations` SET `status`=?, `decisionById`=?, `decisionAt`=UTC_TIMESTAMP(3), `updatedAt`=UTC_TIMESTAMP(3) WHERE `id`=? AND `status`='PENDING_APPROVAL'", decision, actor.id, nominationId);
     await prisma.notification.create({ data: { userId: n.nomineeUserId, title: decision === "APPROVED" ? "Peer review assigned" : "Peer nomination declined", message: decision === "APPROVED" ? "You have been approved to provide feedback on a performance review." : "Your peer review nomination was not approved.", type: "PERFORMANCE_REVIEW", relatedEntity: "PerformanceReview", relatedEntityId: n.reviewId, data: { reviewId: n.reviewId } } });
     await prisma.notification.create({ data: { userId: n.revieweeId, title: decision === "APPROVED" ? "Peer reviewer approved" : "Choose another peer reviewer", message: decision === "APPROVED" ? "A nominated peer reviewer was approved." : "A nominated peer reviewer was declined. Contact your manager about the next step.", type: "PERFORMANCE_REVIEW", relatedEntity: "PerformanceReview", relatedEntityId: n.reviewId, data: { reviewId: n.reviewId } } });
     return this.getReviewWorkflowSnapshot(n.reviewId);
@@ -247,7 +247,7 @@ export class PerformanceReviewService {
     if (!canBypassPerformanceDepartmentGate(actorUser) && actor.id !== review.reviewerId && actor.id !== lineManagerId) throw new Error("Only the assigned manager or HR leadership may record the review meeting.");
     const date = new Date(meetingAt);
     if (!meetingAt || Number.isNaN(date.getTime())) throw new Error("Choose a valid review meeting date and time.");
-    await prisma.$executeRawUnsafe("UPDATE `performance_reviews` SET `reviewMeetingAt`=?, `updatedAt`=NOW(3) WHERE `id`=?", date, reviewId);
+    await prisma.$executeRawUnsafe("UPDATE `performance_reviews` SET `reviewMeetingAt`=?, `updatedAt`=UTC_TIMESTAMP(3) WHERE `id`=?", date, reviewId);
     return this.withReviewWorkflow(await prisma.performanceReview.findUnique({ where: { id: reviewId } }));
   }
 
@@ -267,7 +267,9 @@ export class PerformanceReviewService {
     const columnSql = isEmployee ? "employeeSignedOffAt" : "managerSignedOffAt";
     // UAT PM-08-008: a second signature by the same party is refused rather than silently ignored.
     if (isEmployee ? workflow.employeeSignedOffAt : workflow.managerSignedOffAt) throw new Error(`You have already signed off this review as the ${isEmployee ? "employee" : "manager"}.`);
-    await prisma.$executeRawUnsafe(`UPDATE performance_reviews SET ${columnSql}=COALESCE(${columnSql},NOW(3)), updatedAt=NOW(3) WHERE id=?`, reviewId);
+    // PM-12-004: the conditional write makes simultaneous sign-offs resolve to one; the others get the duplicate message.
+    const signed = await prisma.$executeRawUnsafe(`UPDATE performance_reviews SET ${columnSql}=UTC_TIMESTAMP(3), updatedAt=UTC_TIMESTAMP(3) WHERE id=? AND ${columnSql} IS NULL AND isLocked=0`, reviewId);
+    if (!signed) throw new Error(`You have already signed off this review as the ${isEmployee ? "employee" : "manager"}.`);
     return this.withReviewWorkflow(await prisma.performanceReview.findUnique({ where: { id: reviewId } }));
   }
 
@@ -692,7 +694,7 @@ export class PerformanceReviewService {
       ]);
 
       return {
-        reviews: await Promise.all(reviews.map((review) => this.withReviewWorkflow(review))),
+        reviews: await Promise.all(reviews.map((review: any) => this.withReviewWorkflow(Array.isArray(review?.reviewFeedback) ? { ...review, reviewFeedback: this.redactConfidentialFeedback(review.reviewFeedback, review, actor) } : review))),
         pagination: {
           page,
           limit,
@@ -717,6 +719,24 @@ export class PerformanceReviewService {
     const keys = Object.keys(patch).filter((k) => ["selfRatingValue", "suggestedRatingValue", "ratingOverrideReason"].includes(k));
     if (!keys.length) return;
     await prisma.$executeRawUnsafe(`UPDATE \`performance_reviews\` SET ${keys.map((k) => `\`${k}\`=?`).join(",")} WHERE \`id\`=?`, ...keys.map((k) => (patch as any)[k]), id);
+  }
+
+  /**
+   * UAT PM-09-009 confidential peer feedback. Private feedback is for the manager and HR: the reviewee never sees it.
+   * Anonymous feedback hides who wrote it from everyone except HR (organisation scope or performance admin).
+   * The author always sees their own entry.
+   */
+  static redactConfidentialFeedback(rows: any[], review: any, actor: any) {
+    const viewerId = actor?.id;
+    const hr = perfScopeOf(actor) === "organization" || isPerfAdmin(actor);
+    const isReviewee = viewerId && viewerId === review?.revieweeId;
+    return rows
+      .filter((f) => !(isReviewee && f.isPrivate && f.feedbackProviderId !== viewerId))
+      .map((f) => {
+        if (!f.isAnonymous || hr || f.feedbackProviderId === viewerId) return f;
+        const { feedbackProvider, feedbackProviderId, ...rest } = f;
+        return { ...rest, feedbackProviderId: null, feedbackProvider: null, providerLabel: "Anonymous peer" };
+      });
   }
 
   static async getPerformanceReviewById(id: string, actor: { id: string }) {
@@ -764,7 +784,17 @@ export class PerformanceReviewService {
         throw new Error(`Performance review with ID ${id} not found`);
       }
 
-      const sources = await this.ratingSources(id);
+      const sources: any = await this.ratingSources(id);
+      // PM-09-007: HR calibration / amended dispute outcome sits beside the agreed rating; the final rating prefers it.
+      try {
+        const { PerformanceReviewDisputeService } = await import("./PerformanceReviewDisputeService");
+        const cal = await PerformanceReviewDisputeService.calibration(id);
+        const finalRating = cal.calibratedRatingValue ?? (review as any)?.ratingValue ?? null;
+        Object.assign(sources, cal, { calibratedRatingLabel: rawRatingBandLabel(cal.calibratedRatingValue), finalRatingValue: finalRating, finalRatingLabel: rawRatingBandLabel(finalRating) });
+      } catch (e: any) { console.warn("[performance-reviews] calibration read failed", e?.message); }
+      if (review && Array.isArray((review as any).reviewFeedback)) {
+        (review as any).reviewFeedback = this.redactConfidentialFeedback((review as any).reviewFeedback, review, actor);
+      }
       return this.withReviewWorkflow({ ...review, ...sources, suggestedRatingLabel: rawRatingBandLabel(sources.suggestedRatingValue), selfRatingLabel: rawRatingBandLabel(sources.selfRatingValue), ratingLabel: rawRatingBandLabel(review.ratingValue) });
     } catch (error) {
       throw new Error(`Failed to get performance review: ${error.message}`);
@@ -928,8 +958,25 @@ export class PerformanceReviewService {
           }
         }
       });
+      // UAT PM-12-001: an agreed-rating change is audited with before/after, the KPI suggestion and the override reason.
+      if (request.ratingValue !== undefined && Number(request.ratingValue) !== Number(existingReview.ratingValue)) {
+        const src: any = await this.ratingSources(id).catch(() => ({}));
+        await AuditService.log({
+          userId: actor.id,
+          action: "RATING_CHANGE",
+          entityType: "PerformanceReviewRating",
+          entityId: id,
+          oldValues: { ratingValue: existingReview.ratingValue },
+          newValues: {
+            ratingValue: review.ratingValue,
+            suggestedRatingValue: src.suggestedRatingValue ?? null,
+            ratingOverrideReason: src.ratingOverrideReason ?? null,
+            policy: "Client six-point scale; ratings 1 and 6 need a 200-character justification; a rating that differs from the KPI suggestion needs an override reason",
+          },
+        }).catch((e: any) => console.warn("[performance-reviews] rating audit failed", e?.message));
+      }
 
-      return review;
+      return review && Array.isArray((review as any).reviewFeedback) ? { ...review, reviewFeedback: this.redactConfidentialFeedback((review as any).reviewFeedback, review, actor) } : review;
     } catch (error) {
       throw new Error(`Failed to update performance review: ${error.message}`);
     }
@@ -1018,7 +1065,7 @@ export class PerformanceReviewService {
         }
       });
 
-      return review;
+      return review && Array.isArray((review as any).reviewFeedback) ? { ...review, reviewFeedback: this.redactConfidentialFeedback((review as any).reviewFeedback, review, actor) } : review;
     } catch (error) {
       throw new Error(`Failed to advance performance review stage: ${error.message}`);
     }
@@ -1589,7 +1636,8 @@ export class PerformanceReviewService {
             ? computeGoalProgress({ actualValue: goal.preciseCurrentValue ?? goal.currentValue, targetValue: goal.preciseTargetValue ?? goal.targetValue, isReverseKpi: goal.isReverseKpi }).progressPct
             : goal.progressPercentage ? Number(goal.progressPercentage) : 0,
           currentValue: goal.preciseCurrentValue ?? goal.currentValue,
-          targetValue: goal.preciseTargetValue ?? goal.targetValue
+          targetValue: goal.preciseTargetValue ?? goal.targetValue,
+          weight: (goal as any).scorecardWeight != null ? Number((goal as any).scorecardWeight) : null
         })),
         tasks: tasks.map((task) => ({
           taskId: task.id,
@@ -1652,10 +1700,12 @@ export class PerformanceReviewService {
 
       // Six-point client scale with every rating source shown separately (UAT PM-05-016/017/021, PM-08-007 frozen snapshot).
       const sources = await this.ratingSources(reviewId);
-      const scaleLine = (label: string, v: number | null) => `${label}: ${v == null ? "Not rated" : `${v} – ${rawRatingBandLabel(v)}`}`;
+      // Plain ASCII separators: the PDF standard font cannot encode en dashes or middle dots (they printed as "?").
+      const pdfSafe = (t: any) => String(t ?? "").replace(/[–—]/g, "-").replace(/·/g, "-");
+      const scaleLine = (label: string, v: number | null) => `${label}: ${v == null ? "Not rated" : `${v} - ${pdfSafe(rawRatingBandLabel(v))}`}`;
       const snap: any = review.quantitativeSnapshot || {};
       const kpiLines = Array.isArray(snap.goals) && snap.goals.length
-        ? snap.goals.map((g: any) => `${g.title}: target ${g.targetValue ?? "—"}, actual ${g.currentValue ?? "—"}, achievement ${g.progressPercentage != null ? `${Number(g.progressPercentage).toFixed(2)}%` : "—"}`)
+        ? snap.goals.map((g: any) => `${pdfSafe(g.title)}: weight ${g.weight ?? g.scorecardWeight ?? "-"}, target ${g.targetValue ?? "-"}, actual ${g.currentValue ?? "-"}, achievement ${g.progressPercentage != null ? `${Number(g.progressPercentage).toFixed(2)}%` : "-"}`)
         : ["No KPI results were captured for this review."];
       const sections = [
         {
@@ -1679,8 +1729,27 @@ export class PerformanceReviewService {
         {
           heading: "KPI results",
           lines: [...kpiLines, ...(snap.generatedAt ? [`Captured ${String(snap.generatedAt).slice(0, 10)}`] : [])]
-        }
+        },
+        // UAT PM-11-001: the signed PDF names its signatories and when each signed.
+        await (async () => {
+          const wf: any = await this.getReviewWorkflowSnapshot(reviewId).catch(() => ({}));
+          const finaliser = await prisma.user.findUnique({ where: { id: actor.id }, select: { firstName: true, lastName: true } }).catch(() => null);
+          const who = (u: any) => [u?.firstName, u?.lastName].filter(Boolean).join(" ") || "-";
+          const when = (d: any) => (d ? new Date(d).toISOString().slice(0, 16).replace("T", " ") + " UTC" : "Not signed");
+          const cal: any = await prisma.$queryRawUnsafe("SELECT calibratedRatingValue, calibrationReason FROM performance_reviews WHERE id=?", reviewId).then((r: any[]) => r[0] || {}).catch(() => ({}));
+          return {
+            heading: "Sign-off",
+            lines: [
+              `Review meeting: ${when(wf.reviewMeetingAt)}`,
+              `Employee: ${pdfSafe(who(review.reviewee))} - signed ${when(wf.employeeSignedOffAt)}`,
+              `Manager: ${pdfSafe(who(review.reviewer))} - signed ${when(wf.managerSignedOffAt)}`,
+              `Finalised by: ${pdfSafe(who(finaliser))} - ${when(new Date())}`,
+              ...(cal.calibratedRatingValue != null ? [`HR final rating: ${cal.calibratedRatingValue} - ${pdfSafe(rawRatingBandLabel(Number(cal.calibratedRatingValue)))} (${pdfSafe(cal.calibrationReason)})`] : []),
+            ],
+          };
+        })()
       ];
+      for (const sec of sections as any[]) sec.lines = sec.lines.map(pdfSafe);
 
       const subjectName = `${review.reviewee.firstName || ""} ${review.reviewee.lastName || ""}`.trim();
       const documentPayload = {
@@ -1706,6 +1775,9 @@ export class PerformanceReviewService {
         sections: documentPayload.sections
       });
 
+      // PM-12-004: claim the lock atomically so two simultaneous finalizations produce one signed snapshot.
+      const claimed = await prisma.$executeRawUnsafe("UPDATE performance_reviews SET isLocked=1 WHERE id=? AND isLocked=0", review.id);
+      if (!claimed) throw new Error("This review is already finalized: someone finalised it a moment ago.");
       const updated = await prisma.performanceReview.update({
         where: { id: review.id },
         data: {

@@ -1352,6 +1352,9 @@ router.post("/board/generate", orgRule, PerformanceScorecardController.generateB
 router.get("/board/persisted", orgRule, PerformanceScorecardController.getBoardScorecardPersisted);
 router.put("/board/edit", orgRule, PerformanceScorecardController.editBoardScorecardPersisted);
 
+// Organization BSC (Scorecards → Organization BSC tab). Ported from performance-backend; it was missing here, so the
+// tab fell through to "/:scorecardId" and 404ed. Must stay above the catch-all. Access is checked in the controller.
+router.get("/org-bsc", PerformanceScorecardController.getOrgBSCDashboard);
 router.get("/:scorecardId", byIdRule("view"), PerformanceScorecardController.getScorecardById);
 router.put("/:scorecardId/edit", byIdRule("write"), PerformanceScorecardController.editScorecard);
 

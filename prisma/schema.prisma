@@ -4660,6 +4660,10 @@ model PerformanceReview {
   selfRatingValue      Int?
   suggestedRatingValue Int?
   ratingOverrideReason String?  @db.Text
+  calibratedRatingValue Int?
+  calibrationReason   String?  @db.Text
+  calibratedById      String?
+  calibratedAt        DateTime?
   quantitativeSnapshot Json?
   documentPath         String?                     @db.Text
   documentStatus       String                      @default("DRAFT")
@@ -13790,4 +13794,27 @@ model PerformanceStrategyAssumption {
   createdAt   DateTime  @default(now()) @map("created_at")
 
   @@map("performance_strategy_assumptions")
+}
+
+/// UAT PM-09-003/004: employee dispute of a finalised rating. Accessed through raw SQL in PerformanceReviewDisputeService.
+model PerformanceReviewDispute {
+  id             String    @id @default(cuid())
+  reviewId       String
+  raisedById     String
+  reason         String    @db.Text
+  evidence       String?   @db.Text
+  status         String    @default("OPEN") @db.VarChar(32)
+  originalRating Int?
+  decision       String?   @db.VarChar(16)
+  amendedRating  Int?
+  mediationNote  String?   @db.Text
+  decisionNote   String?   @db.Text
+  decidedById    String?
+  decidedAt      DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@index([reviewId])
+  @@index([status])
+  @@map("performance_review_disputes")
 }

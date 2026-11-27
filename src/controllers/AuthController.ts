@@ -725,6 +725,8 @@ export class AuthController {
     try {
       const userId = (req as any).user?.id;
       if (userId) {
+        // Revoke every token issued to this user (sign out everywhere); authenticate rejects stale tokenVersion.
+        await prisma.user.update({ where: { id: userId }, data: { tokenVersion: { increment: 1 } } });
         await AuditService.log({ userId, action: "LOGOUT", entityType: "User", entityId: userId });
       }
       res.status(200).json({ success: true, message: "Logged out" });

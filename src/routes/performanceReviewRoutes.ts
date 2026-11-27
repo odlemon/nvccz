@@ -5,6 +5,7 @@ import { authenticate } from "../middleware/authenticate";
 import { methodGuard } from "../middleware/methodGuard"
 import { requireAnyPermission } from "../middleware/permissionAuth"
 import { PerformanceReviewService } from "../services/PerformanceReviewService"
+import { PerformanceReviewDisputeService } from "../services/PerformanceReviewDisputeService"
 import { prisma } from "../utils/database";
 import { scoped, orgOnly, personInScope, departmentInScope } from "../services/PerformanceScope";
 
@@ -598,6 +599,23 @@ router.get("/reports/rating-distribution", authenticate, guard, scoped(async (re
  *       500:
  *         description: Internal server error
  */
+// UAT PM-09-003/004/007: rating disputes and HR calibration. Registered before "/:id" so "/disputes" is not read as an id.
+// Reviewees reach these with the view permission; the service checks the caller is the reviewee, the manager or HR.
+const disputeGuard = requireAnyPermission(READ_KEYS);
+const disputeRun = (fn) => async (req: any, res: any) => {
+  try {
+    res.json({ success: true, data: await fn(req) });
+  } catch (e: any) {
+    res.status(e?.statusCode || (/not found/i.test(String(e?.message)) ? 404 : 400)).json({ success: false, message: e?.message || "Error" });
+  }
+};
+router.get("/disputes", authenticate, disputeGuard, disputeRun((req) => PerformanceReviewDisputeService.list(req.user, req.query?.status)));
+router.get("/disputes/:disputeId", authenticate, disputeGuard, disputeRun((req) => PerformanceReviewDisputeService.get(req.params.disputeId, req.user)));
+router.post("/disputes/:disputeId/resolve", authenticate, disputeGuard, disputeRun((req) => PerformanceReviewDisputeService.resolve(req.params.disputeId, req.user, req.body || {})));
+router.get("/:id/disputes", authenticate, disputeGuard, disputeRun((req) => PerformanceReviewDisputeService.forReview(req.params.id, req.user)));
+router.post("/:id/disputes", authenticate, disputeGuard, disputeRun((req) => PerformanceReviewDisputeService.raise(req.params.id, req.user, req.body || {})));
+router.post("/:id/calibrate", authenticate, disputeGuard, disputeRun((req) => PerformanceReviewDisputeService.calibrate(req.params.id, req.user, req.body || {})));
+
 router.get("/:id", authenticate, guard, PerformanceReviewController.getPerformanceReviewById);
 
 /**
