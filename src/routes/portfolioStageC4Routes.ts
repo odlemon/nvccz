@@ -375,10 +375,26 @@ router.post("/fund-requests", authenticate, denyInvesteeOnStaffApi, async (req: 
     if (!bank) return bad(res, 400, "That bank account is inactive or has no ledger account.", "BANK_INVALID");
     if (String(bank.currencyId) !== String(b.paymentCurrencyId)) return bad(res, 400, "The bank account currency does not match the selected currency.", "BANK_CURRENCY_MISMATCH");
 
+    // Refuse at raise time a payment date that falls in a locked GL/bank period or inside the bank's reconciled range.
+    const raiseDate = b.disbursementDate ? new Date(b.disbursementDate) : new Date();
+    if (Number.isNaN(raiseDate.getTime())) return bad(res, 400, "Enter a valid payment date.", "DATE_INVALID");
+    {
+      const { default: PeriodLockService } = await import("../services/PeriodLockService");
+      for (const mod of ["GL", "BANK"]) {
+        const st = await PeriodLockService.getDateStatus(mod, raiseDate);
+        if (!st.open) return bad(res, 409, `${st.message || `The ${mod} period for this date is locked.`} Choose a date in an open period.`, "PERIOD_LOCKED");
+      }
+      const { ShortTermInvestmentService } = await import("../services/ShortTermInvestmentService");
+      try {
+        await ShortTermInvestmentService.assertStartDateOpenForBank(String(b.bankId), raiseDate.toISOString().slice(0, 10));
+      } catch (e: any) {
+        return bad(res, 409, String(e?.message || "That date falls inside a period already reconciled for this bank account.").replace(/^Start date/, "Payment date"), "PERIOD_RECONCILED");
+      }
+    }
     const created: any = await InvestmentImplementationService.createFundDisbursement({
       investmentImplementationId: implementationId,
       amount,
-      disbursementDate: b.disbursementDate ? new Date(b.disbursementDate) : new Date(),
+      disbursementDate: raiseDate,
       disbursementType: String(b.disbursementType || "EQUITY"),
       notes: b.notes ? String(b.notes) : undefined,
       paymentCurrencyId: String(b.paymentCurrencyId),
