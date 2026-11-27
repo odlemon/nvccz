@@ -227,7 +227,9 @@ export default class CashbookController {
       if (selectionError) return ResponseHelper.badRequest(res, selectionError);
       if (await isAfterToday(parseDate(transactionDate))) return ResponseHelper.badRequest(res, 'A cashbook entry cannot be dated after today.');
 
+      const { canPostLedger: canPostReceipt } = await import('../services/CashbookApprovalService');
       const result = await CashbookService.createCustomerReceiptAndAllocate({
+        requestApproval: !canPostReceipt((req as any).user),
         bankId: resolvedBankId,
         customerId,
         invoiceId,
@@ -238,11 +240,12 @@ export default class CashbookController {
         createdById: userId,
       });
 
-      return ResponseHelper.success(res, 'Customer receipt recorded and allocated to the invoice.', result, 201);
+      return ResponseHelper.success(res, result?.pendingApproval ? result.message : 'Customer receipt recorded and allocated to the invoice.', result, 201);
     } catch (error: any) {
       console.error('Error in CashbookController.createAndAllocateCustomerReceipt:', error);
       const message = error?.message || 'Failed to record and allocate customer receipt.';
       const isValidationError = error?.code === 'CASHBOOK_RECEIPT_VALIDATION';
+      if (isValidationError && error?.statusCode === 403) return res.status(403).json({ success: false, message });
       return isValidationError
         ? ResponseHelper.badRequest(res, message)
         : ResponseHelper.error(res, 'Failed to record and allocate customer receipt.', message);

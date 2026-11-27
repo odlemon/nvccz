@@ -1,9 +1,13 @@
 // @ts-nocheck
+import { ProjectService } from './ProjectService';
 import { PrismaClient, Decimal } from '@prisma/client';
 import { prisma } from '../utils/database';
 import { createJournalEntryWithAuditSequence } from './AuditTrailSequenceService';
+import CashbookService from './CashbookService';
 import { remoteUploadService } from './RemoteUploadService';
 import { configuredChartOfAccountsNumber, COA_KEYS } from '../config/chartOfAccountsMapping';
+import { parseAndValidate, TEMPLATE_COLUMNS } from './CashbookBatchValidator';
+import AuditService from './AuditService';
 
 export interface CSVTransaction {
   bankName: string;
@@ -39,746 +43,97 @@ export class CashbookBatchImportService {
    * Import CSV file and create batch
    * POST /api/cashbook/batches/import
    */
-  static async importCSV(file: Buffer, fileName: string, userId: string): Promise<BatchImportResult> {
+  static async importCSV(file: Buffer, fileName: string, userId: string, opts: { dryRun?: boolean; defaultBank?: string; source?: string } = {}): Promise<BatchImportResult & { dryRun?: boolean }> {
+    // The whole file is parsed and validated before anything is written; one problem and nothing is created.
+    const rows = await parseAndValidate(file, fileName, userId, { defaultBank: opts.defaultBank });
+    const total = rows.reduce((sum, r) => sum + r.amount, 0);
+    if (opts.dryRun) {
+      // the checked rows (first 50) and the signed totals, so the maker can review exactly what an import would create
+      const preview = rows.slice(0, 50).map((r: any) => ({ row: r.row, date: r.transactionDate, type: r.transactionType || (r.amount < 0 ? 'PAYMENT' : 'RECEIPT'), account: r.glAccountNo || r.customerName || r.vendorName || '', reference: r.reference, description: r.description, amount: r.amount }));
+      return { batchId: '', totalTransactions: rows.length, validTransactions: rows.length, invalidTransactions: 0, errors: [], fileUrl: '', dryRun: true, preview, totalAmount: Number(total.toFixed(2)) } as any;
+    }
+
+    // Archive the file only after it is known to be valid.
+    let fileUrl: string | null = null;
     try {
-      console.log(`📁 Processing CSV import: ${fileName}`);
-      
-      // 1. Upload file to remote server (optional - continue even if it fails)
-      let fileUrl: string | null = null;
-      try {
-        const uploadResult = await remoteUploadService.uploadSingleFile(
-          {
-            buffer: file,
-            originalname: fileName,
-            mimetype: 'text/csv',
-          },
-          'cashbook-imports'
-        );
-        
-        fileUrl = uploadResult.downloadURL;
-        console.log(`✅ File uploaded to remote server: ${fileUrl}`);
-      } catch (uploadError: any) {
-        // Extract detailed error message from axios errors
-        let errorMsg = uploadError.message || 'Unknown upload error';
-        if (uploadError.response) {
-          errorMsg = `Upload service error: ${uploadError.response.status} - ${uploadError.response.statusText}`;
-          if (uploadError.response.data?.message) {
-            errorMsg += ` - ${uploadError.response.data.message}`;
-          }
-        } else if (uploadError.code) {
-          errorMsg = `Upload network error: ${uploadError.code} - ${errorMsg}`;
-        }
-        console.warn(`⚠️ File upload failed (continuing with import): ${errorMsg}`);
-        // Continue processing even if upload fails
-      }
-      
-      // 2. Parse CSV content
-      const csvContent = file.toString('utf-8');
-      if (!csvContent || csvContent.trim().length === 0) {
-        throw new Error('CSV file is empty');
-      }
-      
-      const transactions = this.parseCSV(csvContent);
-      
-      if (transactions.length === 0) {
-        throw new Error('No transactions found in CSV file. Please check the file format.');
-      }
-      
-      console.log(`📊 Parsed ${transactions.length} transactions from CSV`);
-      
-      // Debug: Log first transaction to verify parsing
-      if (transactions.length > 0) {
-        console.log(`📋 Sample parsed transaction:`, {
-          bankName: transactions[0].bankName,
-          counterpartyType: transactions[0].counterpartyType,
-          customerName: transactions[0].customerName || '(empty)',
-          vendorName: transactions[0].vendorName || '(empty)',
-          glAccountNo: transactions[0].glAccountNo || '(empty)'
+      // The archive copy is best effort: never hold the import for more than a few seconds waiting on file storage.
+      const uploadResult: any = await Promise.race([
+        remoteUploadService.uploadSingleFile({ buffer: file, originalname: fileName, mimetype: /\.xlsx?$/i.test(fileName) ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' : 'text/csv' }, 'cashbook-imports'),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('file archive timed out')), 8000))
+      ]);
+      fileUrl = uploadResult.downloadURL;
+    } catch (uploadError: any) {
+      console.warn(`Cashbook import file archive unavailable: ${uploadError?.message || 'upload failed'}`);
+    }
+
+    // Batch ID the maker can quote: BATCH-YYYYMMDD-NNN. NNN continues after the highest number already used that day,
+    // including batches since deleted (their name stays in the audit log), so an ID is never issued twice.
+    const dayStr = new Date().toISOString().split('T')[0].replace(/-/g, '');
+    const dayPrefix = `BATCH-${dayStr}-`;
+    const usedNames: string[] = (await prisma.cashbookBatch.findMany({ where: { name: { startsWith: dayPrefix } }, select: { name: true } })).map((b: any) => String(b.name));
+    const deletedLogs = await prisma.auditLog.findMany({ where: { entityType: 'CashbookBatch', action: 'DELETE', createdAt: { gte: new Date(`${new Date().toISOString().split('T')[0]}T00:00:00.000Z`) } }, select: { oldValues: true } });
+    for (const log of deletedLogs) { const n = (log.oldValues as any)?.name; if (typeof n === 'string' && n.startsWith(dayPrefix)) usedNames.push(n); }
+    const highest = usedNames.reduce((max, n) => Math.max(max, parseInt(n.slice(dayPrefix.length), 10) || 0), 0);
+    const batchNo = `${dayPrefix}${String(highest + 1).padStart(3, '0')}`;
+    const batch = await prisma.$transaction(async (tx) => {
+      const createdBatch = await tx.cashbookBatch.create({ data: {
+        name: batchNo,
+        // Rows typed into the cashbook grid reach this endpoint as a generated batch-cashbook-<timestamp>.csv; only a file the
+        // user actually uploaded is described as imported.
+        description: (opts.source === 'grid' || /^batch-cashbook-\d+\.csv$/i.test(fileName)) ? 'Entered in the cashbook grid' : `Imported from ${fileName}`,
+        status: 'DRAFT',
+        totalAmount: new Decimal(total.toFixed(2)),
+        createdById: userId,
+        importFileUrl: fileUrl
+      } });
+      // Bulk insert in chunks: one statement per chunk keeps a 10,000-row file well inside the transaction time limit.
+      const CHUNK = 500;
+      for (let i = 0; i < rows.length; i += CHUNK) {
+        await tx.cashbookEntry.createMany({
+          data: rows.slice(i, i + CHUNK).map((r: any) => ({
+            bankId: r.bankId!,
+            transactionDate: new Date(`${r.transactionDate}T12:00:00.000Z`),
+            type: r.type!,
+            amount: new Decimal(r.amount.toFixed(2)),
+            reference: r.reference,
+            description: r.description,
+            status: 'PENDING' as const,
+            counterpartyType: r.counterpartyType as any,
+            glAccountId: r.glAccountId,
+            customerId: r.customerId,
+            vendorId: r.vendorId,
+            projectCode: r.projectCode,
+            vatCode: r.counterpartyType === 'GL' ? (r.vatCode ? r.vatCode.toUpperCase() : 'EXEMPT') : 'EXEMPT',
+            entryTypeId: r.entryTypeId,
+            batchId: createdBatch.id,
+            createdById: userId
+          }))
         });
       }
-      
-      // Debug: Log first transaction to verify parsing
-      if (transactions.length > 0) {
-        console.log(`📋 Sample transaction:`, {
-          bankName: transactions[0].bankName,
-          counterpartyType: transactions[0].counterpartyType,
-          customerName: transactions[0].customerName,
-          vendorName: transactions[0].vendorName,
-          glAccountNo: transactions[0].glAccountNo
-        });
-      }
-      
-      // 3. Validate transactions
-      const validationResult = await this.validateTransactions(transactions);
-      
-      if (validationResult.validTransactions.length === 0) {
-        throw new Error(`No valid transactions found. Errors: ${validationResult.errors.join('; ')}`);
-      }
-      
-      // 4. Create batch
-      const batch = await prisma.cashbookBatch.create({
-        data: {
-          name: `CSV Import - ${new Date().toISOString().split('T')[0]}`,
-          description: `Imported from ${fileName}`,
-          status: 'PENDING',
-          totalAmount: new Decimal(0), // Will be calculated
-          createdById: userId,
-          importFileUrl: fileUrl
-        }
-      });
-      
-      // 5. Create cashbook entries for valid transactions
-      let validCount = 0;
-      for (const transaction of validationResult.validTransactions) {
-        try {
-          // Ensure bankId is resolved
-          if (!transaction.bankId) {
-            console.error(`❌ Transaction missing bankId: ${JSON.stringify(transaction)}`);
-            continue;
-          }
-          
-          await prisma.cashbookEntry.create({
-            data: {
-              bankId: transaction.bankId,
-              transactionDate: new Date(transaction.transactionDate),
-              type: transaction.counterpartyType === 'CUSTOMER' ? 'RECEIPT' : 'PAYMENT',
-              amount: new Decimal(transaction.amount),
-              reference: transaction.reference,
-              description: transaction.description,
-              status: 'PENDING',
-              counterpartyType: transaction.counterpartyType,
-              glAccountId: transaction.glAccountId,
-              customerId: transaction.customerId,
-              vendorId: transaction.vendorId,
-              batchId: batch.id,
-              createdById: userId
-            }
-          });
-          validCount++;
-        } catch (error) {
-          console.error(`❌ Error creating transaction: ${error.message}`);
-        }
-      }
-      
-      // 6. Update batch with final counts
-      await prisma.cashbookBatch.update({
-        where: { id: batch.id },
-        data: {
-          totalAmount: new Decimal(
-            validationResult.validTransactions.reduce((sum, t) => sum + t.amount, 0)
-          )
-        }
-      });
-      
-      console.log(`✅ Batch created: ${batch.id} with ${validCount} valid transactions`);
-      
-      return {
-        batchId: batch.id,
-        totalTransactions: transactions.length,
-        validTransactions: validCount,
-        invalidTransactions: validationResult.errors.length,
-        errors: validationResult.errors,
-        fileUrl: fileUrl || ''
-      };
-      
-    } catch (error: any) {
-      console.error('❌ Error importing CSV:', error);
-      console.error('Error message:', error.message);
-      console.error('Error code:', error.code);
-      console.error('Stack trace:', error.stack);
-      
-      // Extract detailed error message
-      let errorMessage = error.message || 'Unknown error occurred during CSV import';
-      
-      // Handle Prisma errors
-      if (error.code) {
-        if (error.code === 'P2002') {
-          errorMessage = `Duplicate entry: ${error.meta?.target?.join(', ') || 'unique constraint violation'}`;
-        } else if (error.code === 'P2025') {
-          errorMessage = `Record not found: ${error.meta?.cause || 'resource does not exist'}`;
-        } else if (error.code === 'P2003') {
-          errorMessage = `Foreign key constraint failed: ${error.meta?.field_name || 'invalid reference'}`;
-        } else {
-          errorMessage = `Database error (${error.code}): ${errorMessage}`;
-        }
-      }
-      
-      // Handle axios/network errors
-      if (error.response) {
-        errorMessage = `Remote service error: ${error.response.status} - ${error.response.statusText}`;
-        if (error.response.data?.message) {
-          errorMessage += ` - ${error.response.data.message}`;
-        }
-      } else if (error.code && (error.code === 'ECONNREFUSED' || error.code === 'ETIMEDOUT' || error.code === 'ENOTFOUND')) {
-        errorMessage = `Network error (${error.code}): ${errorMessage}`;
-      }
-      
-      throw new Error(errorMessage);
-    }
+      return createdBatch;
+    }, { maxWait: 10000, timeout: 120000 });
+
+    // the maker's act is on the record: who prepared which batch, from which file, with what total
+    await AuditService.log({ userId, action: 'CREATE', entityType: 'CashbookBatch', entityId: batch.id, newValues: { name: (batch as any).name, status: (batch as any).status || 'DRAFT', entries: rows.length, totalAmount: String((batch as any).totalAmount ?? ''), sourceFile: fileName } }).catch(() => undefined);
+    return { batchId: batch.id, batchName: batchNo, totalTransactions: rows.length, validTransactions: rows.length, invalidTransactions: 0, errors: [], fileUrl: fileUrl || '' } as any;
   }
-  
-  /**
-   * Parse a CSV line properly handling quoted fields
-   */
-  private static parseCSVLine(line: string): string[] {
-    const values: string[] = [];
-    let current = '';
-    let inQuotes = false;
-    
-    for (let i = 0; i < line.length; i++) {
-      const char = line[i];
-      const nextChar = line[i + 1];
-      
-      if (char === '"') {
-        if (inQuotes && nextChar === '"') {
-          // Escaped quote
-          current += '"';
-          i++; // Skip next quote
-        } else {
-          // Toggle quote state
-          inQuotes = !inQuotes;
-        }
-      } else if (char === ',' && !inQuotes) {
-        // End of field
-        values.push(current.trim());
-        current = '';
-      } else {
-        current += char;
-      }
-    }
-    
-    // Add last field
-    values.push(current.trim());
-    
-    return values;
-  }
-  
-  /**
-   * Parse CSV content into transaction objects
-   */
-  private static parseCSV(csvContent: string): CSVTransaction[] {
-    const lines = csvContent.split('\n').filter(line => line.trim());
-    
-    if (lines.length === 0) {
-      throw new Error('CSV file is empty or has no content');
-    }
-    
-    if (lines.length < 2) {
-      throw new Error('CSV file must have at least a header row and one data row');
-    }
-    
-    // Parse header row properly
-    const headers = this.parseCSVLine(lines[0]).map(h => h.trim().toLowerCase().replace(/^"|"$/g, ''));
-    
-    if (headers.length === 0) {
-      throw new Error('CSV file has no headers');
-    }
-    
-    // Validate required headers
-    const hasBankName = headers.some(h => h === 'bankname' || h === 'bank');
-    const hasDate = headers.some(h => h === 'transactiondate' || h === 'date');
-    const hasAmount = headers.some(h => h === 'amount');
-    
-    if (!hasBankName) {
-      throw new Error('CSV file must have a "bankName" or "bank" column');
-    }
-    if (!hasDate) {
-      throw new Error('CSV file must have a "transactionDate" or "date" column');
-    }
-    if (!hasAmount) {
-      throw new Error('CSV file must have an "amount" column');
-    }
-    
-    const transactions: CSVTransaction[] = [];
-    
-    // Find column indices
-    const getColumnIndex = (name: string): number => {
-      const index = headers.findIndex(h => h === name.toLowerCase());
-      return index >= 0 ? index : -1;
-    };
-    
-    const bankNameIdx = getColumnIndex('bankName') >= 0 ? getColumnIndex('bankName') : getColumnIndex('bank');
-    const dateIdx = getColumnIndex('transactionDate') >= 0 ? getColumnIndex('transactionDate') : getColumnIndex('date');
-    const descIdx = getColumnIndex('description');
-    const amountIdx = getColumnIndex('amount');
-    const refIdx = getColumnIndex('reference');
-    const counterpartyIdx = getColumnIndex('counterpartyType') >= 0 ? getColumnIndex('counterpartyType') : getColumnIndex('type');
-    const customerIdx = getColumnIndex('customerName') >= 0 ? getColumnIndex('customerName') : (getColumnIndex('customerId') >= 0 ? getColumnIndex('customerId') : getColumnIndex('customer'));
-    const vendorIdx = getColumnIndex('vendorName') >= 0 ? getColumnIndex('vendorName') : (getColumnIndex('vendorId') >= 0 ? getColumnIndex('vendorId') : (getColumnIndex('vendor') >= 0 ? getColumnIndex('vendor') : getColumnIndex('supplier')));
-    const glAccountIdx = getColumnIndex('glAccountNo') >= 0 ? getColumnIndex('glAccountNo') : (getColumnIndex('glAccountId') >= 0 ? getColumnIndex('glAccountId') : (getColumnIndex('contraAccount') >= 0 ? getColumnIndex('contraAccount') : getColumnIndex('glaccount')));
-    const vatIdx = getColumnIndex('vatCode') >= 0 ? getColumnIndex('vatCode') : getColumnIndex('vat');
-    const projectIdx = getColumnIndex('projectCode') >= 0 ? getColumnIndex('projectCode') : getColumnIndex('project');
-    const discountIdx = getColumnIndex('discount');
-    
-    for (let i = 1; i < lines.length; i++) {
-      const line = lines[i].trim();
-      if (!line) continue; // Skip empty lines
-      
-      // Parse line properly handling quoted fields
-      const values = this.parseCSVLine(line).map(v => v.replace(/^"|"$/g, '')); // Remove surrounding quotes
-      
-      // Skip if column count doesn't match (might be a malformed row)
-      if (values.length < headers.length) {
-        console.warn(`⚠️ Row ${i + 1}: Column count mismatch (expected ${headers.length}, got ${values.length}), skipping`);
-        continue;
-      }
-      
-      // Extract values, handling empty strings properly
-      const getValue = (idx: number): string | undefined => {
-        if (idx < 0 || idx >= values.length) return undefined;
-        const val = values[idx]?.trim();
-        return val && val.length > 0 ? val : undefined;
-      };
-      
-      const transaction: CSVTransaction = {
-        bankName: bankNameIdx >= 0 ? (values[bankNameIdx]?.trim() || '') : '',
-        transactionDate: dateIdx >= 0 ? (values[dateIdx]?.trim() || '') : '',
-        description: descIdx >= 0 ? (values[descIdx]?.trim() || '') : '',
-        amount: amountIdx >= 0 ? parseFloat(values[amountIdx] || '0') || 0 : 0,
-        reference: refIdx >= 0 ? (values[refIdx]?.trim() || '') : '',
-        counterpartyType: counterpartyIdx >= 0 ? (values[counterpartyIdx]?.trim().toUpperCase() || 'GL') : 'GL',
-        customerName: getValue(customerIdx),
-        vendorName: getValue(vendorIdx),
-        glAccountNo: getValue(glAccountIdx),
-        vatCode: vatIdx >= 0 ? (values[vatIdx]?.trim() || '15%') : '15%',
-        projectCode: getValue(projectIdx),
-        discount: discountIdx >= 0 ? parseFloat(values[discountIdx] || '0') || 0 : 0
-      };
-      
-      transactions.push(transaction);
-    }
-    
-    return transactions;
-  }
-  
-  /**
-   * Validate all transactions
-   */
-  private static async validateTransactions(transactions: CSVTransaction[]): Promise<{
-    validTransactions: CSVTransaction[];
-    errors: string[];
-  }> {
-    const validTransactions: CSVTransaction[] = [];
-    const errors: string[] = [];
-    
-    // Get all active banks for validation
-    const allBanks = await prisma.bank.findMany({
-      where: { isActive: true },
-      select: { id: true, name: true, accountNumber: true }
-    });
-    
-    // Get all active customers for validation
-    const allCustomers = await prisma.customer.findMany({
-      where: { isActive: true },
-      select: { id: true, name: true }
-    });
-    
-    // Get all active vendors for validation
-    const allVendors = await prisma.vendor.findMany({
-      where: { isActive: true },
-      select: { id: true, name: true }
-    });
-    
-    // Get all active GL accounts for validation
-    const allGLAccounts = await prisma.chartOfAccounts.findMany({
-      where: { isActive: true },
-      select: { id: true, accountNo: true, accountName: true }
-    });
-    
-    // Create maps for quick lookup (case-insensitive)
-    const bankMap = new Map<string, typeof allBanks[0]>();
-    for (const bank of allBanks) {
-      bankMap.set(bank.name.toLowerCase(), bank);
-      // Also allow lookup by account number
-      if (bank.accountNumber) {
-        bankMap.set(bank.accountNumber.toLowerCase(), bank);
-      }
-    }
-    
-    const customerMap = new Map<string, typeof allCustomers[0]>();
-    for (const customer of allCustomers) {
-      customerMap.set(customer.name.toLowerCase(), customer);
-    }
-    
-    const vendorMap = new Map<string, typeof allVendors[0]>();
-    for (const vendor of allVendors) {
-      vendorMap.set(vendor.name.toLowerCase(), vendor);
-    }
-    
-    const glAccountMap = new Map<string, typeof allGLAccounts[0]>();
-    for (const account of allGLAccounts) {
-      glAccountMap.set(account.accountNo.toLowerCase(), account);
-      // Also allow lookup by account name (case-insensitive)
-      glAccountMap.set(account.accountName.toLowerCase(), account);
-    }
-    
-    for (let i = 0; i < transactions.length; i++) {
-      const transaction = transactions[i];
-      const rowNumber = i + 2; // +2 because CSV is 1-indexed and we skip header
-      
-      try {
-        // Validate required fields
-        if (!transaction.bankName || transaction.bankName.trim() === '') {
-          errors.push(`Row ${rowNumber}: Bank name is required`);
-          continue;
-        }
-        
-        // Resolve bank by name
-        const bankKey = transaction.bankName.trim().toLowerCase();
-        const bank = bankMap.get(bankKey);
-        
-        if (!bank) {
-          // Try to find by partial match
-          const matchedBank = allBanks.find(b => 
-            b.name.toLowerCase().includes(bankKey) || 
-            bankKey.includes(b.name.toLowerCase())
-          );
-          
-          if (matchedBank) {
-            transaction.bankId = matchedBank.id;
-          } else {
-            errors.push(`Row ${rowNumber}: Bank account "${transaction.bankName}" not found. Available banks: ${allBanks.map(b => b.name).join(', ')}`);
-            continue;
-          }
-        } else {
-          transaction.bankId = bank.id;
-        }
-        
-        if (!transaction.transactionDate) {
-          errors.push(`Row ${rowNumber}: Transaction date is required`);
-          continue;
-        }
-        
-        // Validate date format
-        const transactionDate = new Date(transaction.transactionDate);
-        if (isNaN(transactionDate.getTime())) {
-          errors.push(`Row ${rowNumber}: Invalid date format. Use YYYY-MM-DD`);
-          continue;
-        }
-        
-        // Check if date is in the future
-        if (transactionDate > new Date()) {
-          errors.push(`Row ${rowNumber}: Transaction date cannot be in the future`);
-          continue;
-        }
-        
-        if (!transaction.description || transaction.description.trim() === '') {
-          errors.push(`Row ${rowNumber}: Description is required`);
-          continue;
-        }
-        
-        if (!transaction.amount || transaction.amount <= 0) {
-          errors.push(`Row ${rowNumber}: Valid amount (greater than 0) is required`);
-          continue;
-        }
-        
-        // Validate amount is a valid number
-        if (isNaN(transaction.amount)) {
-          errors.push(`Row ${rowNumber}: Amount must be a valid number`);
-          continue;
-        }
-        
-        // Validate and resolve counterparty
-        if (transaction.counterpartyType === 'CUSTOMER') {
-          if (!transaction.customerName || transaction.customerName.trim() === '') {
-            if (allCustomers.length === 0) {
-              errors.push(`Row ${rowNumber}: Customer name is required for CUSTOMER transactions. No customers exist in the system. Please create customers first.`);
-            } else {
-              errors.push(`Row ${rowNumber}: Customer name is required for CUSTOMER transactions. Available customers: ${allCustomers.slice(0, 10).map(c => c.name).join(', ')}${allCustomers.length > 10 ? ` (and ${allCustomers.length - 10} more)` : ''}`);
-            }
-          continue;
-        }
-        
-          const customerKey = transaction.customerName.trim().toLowerCase();
-          const customer = customerMap.get(customerKey);
-          
-          if (!customer) {
-            // Try partial match
-            const matchedCustomer = allCustomers.find(c => 
-              c.name.toLowerCase().includes(customerKey) || 
-              customerKey.includes(c.name.toLowerCase())
-            );
-            
-            if (matchedCustomer) {
-              transaction.customerId = matchedCustomer.id;
-            } else {
-              if (allCustomers.length === 0) {
-                errors.push(`Row ${rowNumber}: Customer "${transaction.customerName}" not found. No customers exist in the system. Please create customers first.`);
-              } else {
-                errors.push(`Row ${rowNumber}: Customer "${transaction.customerName}" not found. Available customers: ${allCustomers.slice(0, 10).map(c => c.name).join(', ')}${allCustomers.length > 10 ? ` (and ${allCustomers.length - 10} more)` : ''}`);
-              }
-            continue;
-          }
-          } else {
-            transaction.customerId = customer.id;
-          }
-        }
-        
-        if (transaction.counterpartyType === 'SUPPLIER') {
-          if (!transaction.vendorName || transaction.vendorName.trim() === '') {
-            if (allVendors.length === 0) {
-              errors.push(`Row ${rowNumber}: Vendor name is required for SUPPLIER transactions. No vendors exist in the system. Please create vendors first.`);
-            } else {
-              errors.push(`Row ${rowNumber}: Vendor name is required for SUPPLIER transactions. Available vendors: ${allVendors.slice(0, 10).map(v => v.name).join(', ')}${allVendors.length > 10 ? ` (and ${allVendors.length - 10} more)` : ''}`);
-            }
-            continue;
-          }
-          
-          const vendorKey = transaction.vendorName.trim().toLowerCase();
-          const vendor = vendorMap.get(vendorKey);
-          
-          if (!vendor) {
-            // Try partial match
-            const matchedVendor = allVendors.find(v => 
-              v.name.toLowerCase().includes(vendorKey) || 
-              vendorKey.includes(v.name.toLowerCase())
-            );
-            
-            if (matchedVendor) {
-              transaction.vendorId = matchedVendor.id;
-            } else {
-              if (allVendors.length === 0) {
-                errors.push(`Row ${rowNumber}: Vendor "${transaction.vendorName}" not found. No vendors exist in the system. Please create vendors first.`);
-              } else {
-                errors.push(`Row ${rowNumber}: Vendor "${transaction.vendorName}" not found. Available vendors: ${allVendors.slice(0, 10).map(v => v.name).join(', ')}${allVendors.length > 10 ? ` (and ${allVendors.length - 10} more)` : ''}`);
-              }
-            continue;
-          }
-          } else {
-            transaction.vendorId = vendor.id;
-          }
-        }
-        
-        if (transaction.counterpartyType === 'GL') {
-          if (!transaction.glAccountNo || transaction.glAccountNo.trim() === '') {
-            errors.push(`Row ${rowNumber}: GL account number is required for GL transactions`);
-            continue;
-          }
-          
-          const glKey = transaction.glAccountNo.trim().toLowerCase();
-          const glAccount = glAccountMap.get(glKey);
-          
-          if (!glAccount) {
-            // Try to find by account number or name
-            const matchedAccount = allGLAccounts.find(a => 
-              a.accountNo.toLowerCase() === glKey ||
-              a.accountName.toLowerCase().includes(glKey) ||
-              glKey.includes(a.accountName.toLowerCase())
-            );
-            
-            if (matchedAccount) {
-              transaction.glAccountId = matchedAccount.id;
-            } else {
-              errors.push(`Row ${rowNumber}: GL account "${transaction.glAccountNo}" not found. Available accounts: ${allGLAccounts.slice(0, 10).map(a => `${a.accountNo} - ${a.accountName}`).join(', ')}${allGLAccounts.length > 10 ? '...' : ''}`);
-            continue;
-          }
-          } else {
-            transaction.glAccountId = glAccount.id;
-          }
-        }
-        
-        // Final validation: ensure required IDs were resolved
-        if (!transaction.bankId) {
-          errors.push(`Row ${rowNumber}: Failed to resolve bank account "${transaction.bankName}"`);
-          continue;
-        }
-        
-        if (transaction.counterpartyType === 'CUSTOMER' && !transaction.customerId) {
-          errors.push(`Row ${rowNumber}: Failed to resolve customer "${transaction.customerName}"`);
-          continue;
-        }
-        
-        if (transaction.counterpartyType === 'SUPPLIER' && !transaction.vendorId) {
-          errors.push(`Row ${rowNumber}: Failed to resolve vendor "${transaction.vendorName}"`);
-          continue;
-        }
-        
-        if (transaction.counterpartyType === 'GL' && !transaction.glAccountId) {
-          errors.push(`Row ${rowNumber}: Failed to resolve GL account "${transaction.glAccountNo}"`);
-          continue;
-        }
-        
-        validTransactions.push(transaction);
-        
-      } catch (error: any) {
-        errors.push(`Row ${rowNumber}: ${error.message}`);
-      }
-    }
-    
-    return { validTransactions, errors };
-  }
-  
+
   /**
    * Generate CSV template with actual data from database
    */
   static async generateTemplate(): Promise<string> {
-    // Get ALL active banks (not just samples)
-    const banks = await prisma.bank.findMany({
-      where: { isActive: true },
-      select: { name: true },
-      orderBy: { name: 'asc' }
-    });
-    
-    // Get ALL active customers (not just samples)
-    const customers = await prisma.customer.findMany({
-      where: { isActive: true },
-      select: { name: true },
-      orderBy: { name: 'asc' }
-    });
-    
-    // Get ALL active vendors (not just samples)
-    const vendors = await prisma.vendor.findMany({
-      where: { isActive: true },
-      select: { name: true },
-      orderBy: { name: 'asc' }
-    });
-    
-    // Get ALL active GL accounts (not just samples)
-    const glAccounts = await prisma.chartOfAccounts.findMany({
-      where: { isActive: true },
-      select: { accountNo: true, accountName: true },
-      orderBy: { accountNo: 'asc' }
-    });
-    
-    // Use actual data for examples - must exist in system
-    const exampleBank = banks[0]?.name || '';
-    const exampleCustomer = customers[0]?.name || '';
-    const exampleVendor = vendors[0]?.name || '';
-    const exampleGLAccount = glAccounts[0]?.accountNo || '';
-    
-    if (!exampleBank) {
-      throw new Error('No active bank accounts found. Please create at least one bank account first.');
-    }
-    
-    const today = new Date().toISOString().split('T')[0];
-    
-    // Build template with actual examples
-    let template = `bankName,transactionDate,description,amount,reference,counterpartyType,customerName,vendorName,glAccountNo,vatCode,projectCode,discount`;
-    
-    // Add example rows only if we have the required data
-    if (exampleCustomer) {
-      template += `\n${exampleBank},${today},Customer Payment - Invoice #INV-001,1500.00,RCP-001,CUSTOMER,${exampleCustomer},,,15%,PROJ-001,0`;
-    }
-    
-    if (exampleGLAccount) {
-      template += `\n${exampleBank},${today},GL Receipt - Share Capital,5000.00,RCP-002,GL,,,${exampleGLAccount},15%,,0`;
-    }
-    
-    if (exampleVendor) {
-      template += `\n${exampleBank},${today},Supplier Payment - Office Supplies,250.00,PAY-001,SUPPLIER,,${exampleVendor},,15%,PROJ-002,0`;
-    }
-    
-    // Add comprehensive list of available options
-    template += `\n\n=== AVAILABLE OPTIONS (Use exact names/account numbers from below) ===`;
-    
-    template += `\n\nBanks (${banks.length} available):`;
-    banks.forEach((bank, idx) => {
-      template += `\n  ${idx + 1}. ${bank.name}`;
-    });
-    
-    if (customers.length > 0) {
-      template += `\n\nCustomers (${customers.length} available):`;
-      customers.forEach((customer, idx) => {
-        template += `\n  ${idx + 1}. ${customer.name}`;
-      });
-    } else {
-      template += `\n\nCustomers: NONE - Please create customers first if you need CUSTOMER transactions`;
-    }
-    
-    if (vendors.length > 0) {
-      template += `\n\nVendors (${vendors.length} available):`;
-      vendors.forEach((vendor, idx) => {
-        template += `\n  ${idx + 1}. ${vendor.name}`;
-      });
-    } else {
-      template += `\n\nVendors: NONE - Please create vendors first if you need SUPPLIER transactions`;
-    }
-    
-    if (glAccounts.length > 0) {
-      template += `\n\nGL Accounts (${glAccounts.length} available):`;
-      glAccounts.slice(0, 20).forEach((account) => {
-        template += `\n  ${account.accountNo} - ${account.accountName}`;
-      });
-      if (glAccounts.length > 20) {
-        template += `\n  ... and ${glAccounts.length - 20} more`;
-      }
-    } else {
-      template += `\n\nGL Accounts: NONE - Please create GL accounts first if you need GL transactions`;
-    }
-    
-    template += `\n\n=== IMPORTANT NOTES ===
-- Use EXACT names/account numbers as shown above (case-insensitive matching)
-- counterpartyType must be exactly: CUSTOMER, SUPPLIER, or GL
-- For CUSTOMER transactions: customerName is REQUIRED and must match a customer from the list above
-- For SUPPLIER transactions: vendorName is REQUIRED and must match a vendor from the list above
-- For GL transactions: glAccountNo is REQUIRED and must match an account number from the list above
-- vatCode must be: 15%, 15.5%, 0%, or EXEMPT (15% and 15.5% use standard 15.5% rate)
-- Date format: YYYY-MM-DD (e.g., ${today})
-- Amount must be a positive number
-- Leave fields empty if not applicable
-- Do NOT use customer/vendor/GL account names that are not in the lists above`;
-    
-    return template;
+    // A template must stay valid CSV. Reference lists and instructions belong in
+    // the UI/help text, never after the CSV rows where an importer will parse them.
+    return TEMPLATE_COLUMNS.join(',');
   }
   
   /**
    * Post batch to GL (SRD-compliant batch posting)
    */
   static async postBatch(batchId: string, userId: string): Promise<any> {
-    try {
-      console.log(`📤 Posting batch: ${batchId}`);
-      
-      // 1. Get batch with all transactions
-      const batch = await prisma.cashbookBatch.findUnique({
-        where: { id: batchId },
-        include: {
-          transactions: {
-            where: { status: 'PENDING' }
-          }
-        }
-      });
-      
-      if (!batch) {
-        throw new Error('Batch not found');
-      }
-      
-      if (batch.status === 'POSTED') {
-        throw new Error('Batch already posted');
-      }
-      
-      // 2. Create journal entries for all transactions
-      for (const transaction of batch.transactions) {
-        // Create journal entry (reuse existing logic)
-        const journalEntry = await this.createJournalEntry(transaction, userId);
-        
-        // Update transaction status
-        await prisma.cashbookEntry.update({
-          where: { id: transaction.id },
-          data: {
-            status: 'POSTED',
-            journalEntryId: journalEntry.id
-          }
-        });
-      }
-      
-      // 3. Update batch status
-      await prisma.cashbookBatch.update({
-        where: { id: batchId },
-        data: { status: 'POSTED' }
-      });
-      
-      console.log(`✅ Batch posted successfully: ${batchId}`);
-      
-      return {
-        batchId,
-        totalTransactions: batch.transactions.length,
-        status: 'POSTED'
-      };
-      
-    } catch (error: any) {
-      console.error('❌ Error posting batch:', error.message);
-      throw error;
-    }
+    const result = await CashbookService.postBatch(batchId, userId);
+    if (!result.success) throw Object.assign(new Error(result.message), result.code ? { statusCode: 409, code: result.code } : {});
+    return { batchId, totalTransactions: result.postedTransactions, status: 'POSTED' };
   }
   
   /**
@@ -909,12 +264,13 @@ export class CashbookBatchImportService {
       include: {
         transactions: {
           include: {
-            bank: true,
+            bank: { include: { currency: true, glAccount: true } },
             customer: true,
             vendor: true,
             glAccount: true
           }
-        }
+        },
+        createdBy: { select: { id: true, email: true, firstName: true, lastName: true } }
       }
     });
     
@@ -933,7 +289,8 @@ export class CashbookBatchImportService {
     limit: number = 10,
     status?: string,
     userId?: string,
-    currencyId?: string
+    currencyId?: string,
+    seeAll: boolean = false
   ): Promise<{
     batches: any[];
     totalCount: number;
@@ -947,7 +304,7 @@ export class CashbookBatchImportService {
       if (status) {
         whereClause.status = status;
       }
-      if (userId) {
+      if (userId && !seeAll) {
         whereClause.createdById = userId;
       }
       if (currencyId) {
@@ -1003,215 +360,282 @@ export class CashbookBatchImportService {
   }
   
   /**
-   * Update batch details
+   * Update a draft batch: name/description and, optionally, each line's amount, description, reference and GL account.
+   * Same rules as the import: positive amounts with at most two decimals, description and reference present
+   * (reference at most 80 characters, not repeated on the same bank, not used by a live entry), GL lines on an active
+   * non-bank account. Only the maker, or someone who can post the ledger, may edit; never once posted or sent for approval.
+   * Every change is written to the audit log with the old and new values.
    */
   static async updateBatch(
     batchId: string,
     updateData: {
       name?: string;
       description?: string;
-      status?: string;
+      lines?: Array<{ id: string; amount?: any; description?: string; reference?: string; glAccountId?: string }>;
+      addLines?: Array<{ amount?: any; description?: string; reference?: string; glAccountId?: string }>;
     },
-    userId: string
+    userId: string,
+    user?: any
   ): Promise<any> {
-    try {
-      // Check if batch exists and user has permission
-      const existingBatch = await prisma.cashbookBatch.findUnique({
-        where: { id: batchId }
-      });
-      
-      if (!existingBatch) {
-        throw new Error('Batch not found');
-      }
-      
-      if (existingBatch.createdById !== userId) {
-        throw new Error('You do not have permission to update this batch');
-      }
-      
-      if (existingBatch.status === 'POSTED') {
-        throw new Error('Cannot update a posted batch');
-      }
-      
-      const updatedBatch = await prisma.cashbookBatch.update({
-        where: { id: batchId },
-        data: {
-          ...updateData,
-          updatedAt: new Date()
-        },
-        include: {
-          transactions: {
-            include: {
-              bank: true,
-              customer: true,
-              vendor: true,
-              glAccount: true
-            }
-          }
-        }
-      });
-      
-      console.log(`✅ Batch updated: ${batchId}`);
-      return updatedBatch;
-      
-    } catch (error: any) {
-      console.error('❌ Error updating batch:', error.message);
-      throw new Error(`Failed to update batch: ${error.message}`);
+    const fail = (message: string, statusCode = 400, errors?: string[]): never => { throw Object.assign(new Error(message), { statusCode, errors }); };
+    const { canPostLedger, findDuplicateReference } = await import('./CashbookApprovalService');
+    const existingBatch: any = await prisma.cashbookBatch.findUnique({ where: { id: batchId }, include: { transactions: true } });
+    if (!existingBatch) fail('Batch not found.', 404);
+    if (existingBatch.createdById !== userId && !canPostLedger(user)) fail('Only the person who prepared this batch, or a finance manager, can edit it.', 403);
+    if (existingBatch.status !== 'DRAFT') fail(`Only a draft batch can be edited; this one is ${String(existingBatch.status).toLowerCase()}.`, 409);
+    if (existingBatch.approvalRequestedAt) fail('This batch has been sent for approval and is locked. Ask the approver to return it before editing.', 409);
+
+    const errors: string[] = [];
+    const data: any = {};
+    if (updateData.name !== undefined) {
+      const name = String(updateData.name).trim();
+      if (!name) errors.push('Batch name is required.');
+      else if (name.length > 191) errors.push('Batch name must be 191 characters or fewer.');
+      else data.name = name;
     }
+    if (updateData.description !== undefined) {
+      const description = String(updateData.description ?? '').trim();
+      if (description.length > 1000) errors.push('Batch description must be 1000 characters or fewer.');
+      else data.description = description;
+    }
+
+    const byId = new Map<string, any>(existingBatch.transactions.map((t: any) => [t.id, t]));
+    const lineChanges: Array<{ id: string; old: any; next: any; data: any }> = [];
+    const lines = Array.isArray(updateData.lines) ? updateData.lines : [];
+    const bankGl = new Set((await prisma.bank.findMany({ where: { glAccountId: { not: null } }, select: { glAccountId: true } })).map((b: any) => b.glAccountId));
+    for (const [i, l] of lines.entries()) {
+      const row = `Line ${i + 1}`;
+      const t = byId.get(String(l?.id));
+      if (!t) { errors.push(`${row}: this entry is not part of the batch.`); continue; }
+      if (t.status !== 'PENDING') { errors.push(`${row}: entry is ${String(t.status).toLowerCase()} and cannot be edited.`); continue; }
+      const patch: any = {};
+      if (l.amount !== undefined) {
+        const raw = String(l.amount).trim();
+        if (!/^\d+(\.\d+)?$/.test(raw)) errors.push(`${row}: amount "${raw}" is not a valid positive number. Use digits and a decimal point, for example 1250.50.`);
+        else if (Number(raw) <= 0) errors.push(`${row}: amount must be greater than zero.`);
+        else if (Math.abs(Number(raw) * 100 - Math.round(Number(raw) * 100)) > 1e-6) errors.push(`${row}: amount ${raw} has more than two decimal places.`);
+        else if (Number(raw) >= 1e15) errors.push(`${row}: amount is too large.`);
+        else patch.amount = new Decimal((Math.round(Number(raw) * 100) / 100).toFixed(2));
+      }
+      if (l.description !== undefined) {
+        const d = String(l.description).trim();
+        if (!d) errors.push(`${row}: description is required.`); else patch.description = d;
+      }
+      if (l.reference !== undefined) {
+        const r = String(l.reference).trim();
+        if (!r) errors.push(`${row}: reference is required.`);
+        else if (r.length > 80) errors.push(`${row}: reference is ${r.length} characters; the limit is 80.`);
+        else patch.reference = r;
+      }
+      if (l.glAccountId !== undefined && l.glAccountId !== t.glAccountId) {
+        if (t.counterpartyType !== 'GL') errors.push(`${row}: only lines posted straight to a GL account can change the GL account.`);
+        else {
+          const a: any = await prisma.chartOfAccounts.findUnique({ where: { id: String(l.glAccountId) }, select: { id: true, accountNo: true, accountName: true, isActive: true } });
+          if (!a) errors.push(`${row}: GL account does not exist.`);
+          else if (!a.isActive) errors.push(`${row}: GL account ${a.accountNo} ${a.accountName} is inactive.`);
+          else if (bankGl.has(a.id)) errors.push(`${row}: ${a.accountNo} ${a.accountName} is a bank account; move money between banks with a cashbook transfer.`);
+          else patch.glAccountId = a.id;
+        }
+      }
+      if (Object.keys(patch).length) lineChanges.push({ id: t.id, old: t, next: { ...t, ...patch }, data: patch });
+    }
+
+    // new rows: a further row for a saved draft takes the bank, type, date and entry type of the batch's first row
+    const newRows: any[] = [];
+    const addLines = Array.isArray(updateData.addLines) ? updateData.addLines : [];
+    if (addLines.length) {
+      const tpl: any = existingBatch.transactions[0];
+      if (!tpl) errors.push('This batch has no rows to copy the bank and date from; import a file instead.');
+      for (const [i, l] of addLines.entries()) {
+        if (!tpl) break;
+        const row = `New line ${i + 1}`;
+        const raw = String(l?.amount ?? '').trim();
+        let amount: Decimal | null = null;
+        if (!/^\d+(\.\d+)?$/.test(raw)) errors.push(`${row}: amount "${raw}" is not a valid positive number. Use digits and a decimal point, for example 1250.50.`);
+        else if (Number(raw) <= 0) errors.push(`${row}: amount must be greater than zero.`);
+        else if (Math.abs(Number(raw) * 100 - Math.round(Number(raw) * 100)) > 1e-6) errors.push(`${row}: amount ${raw} has more than two decimal places.`);
+        else if (Number(raw) >= 1e15) errors.push(`${row}: amount is too large.`);
+        else amount = new Decimal((Math.round(Number(raw) * 100) / 100).toFixed(2));
+        const description = String(l?.description ?? '').trim();
+        if (!description) errors.push(`${row}: description is required.`);
+        const reference = String(l?.reference ?? '').trim();
+        if (!reference) errors.push(`${row}: reference is required.`);
+        else if (reference.length > 80) errors.push(`${row}: reference is ${reference.length} characters; the limit is 80.`);
+        const a: any = l?.glAccountId ? await prisma.chartOfAccounts.findUnique({ where: { id: String(l.glAccountId) }, select: { id: true, accountNo: true, accountName: true, isActive: true } }) : null;
+        if (!a) errors.push(`${row}: choose an existing GL account.`);
+        else if (!a.isActive) errors.push(`${row}: GL account ${a.accountNo} ${a.accountName} is inactive.`);
+        else if (bankGl.has(a.id)) errors.push(`${row}: ${a.accountNo} ${a.accountName} is a bank account; move money between banks with a cashbook transfer.`);
+        if (amount && description && reference && a && a.isActive && !bankGl.has(a.id)) {
+          newRows.push({ bankId: tpl.bankId, transactionDate: tpl.transactionDate, type: tpl.type, amount, reference, description, status: 'PENDING', counterpartyType: 'GL', glAccountId: a.id, projectCode: tpl.projectCode ?? null, vatCode: 'EXEMPT', entryTypeId: tpl.entryTypeId ?? null, batchId, createdById: userId });
+        }
+      }
+      if (newRows.length) {
+        const finalRows = [...existingBatch.transactions.map((t: any) => lineChanges.find((c) => c.id === t.id)?.next || t), ...newRows];
+        const seenNew = new Map<string, number>();
+        for (const t of finalRows) {
+          const key = `${t.bankId}|${String(t.reference || '').trim().toLowerCase()}`;
+          seenNew.set(key, (seenNew.get(key) || 0) + 1);
+        }
+        for (const r of newRows) if ((seenNew.get(`${r.bankId}|${r.reference.toLowerCase()}`) || 0) > 1) errors.push(`Reference "${r.reference}" is repeated in this batch for the same bank account.`);
+        const batchIds = existingBatch.transactions.map((t: any) => t.id);
+        for (const r of newRows) {
+          const dup: any = await findDuplicateReference(r.reference, r.bankId, batchIds);
+          if (dup) errors.push(`Reference "${r.reference}" is already used by an entry on this bank account dated ${new Date(dup.transactionDate).toISOString().slice(0, 10)}.`);
+        }
+      }
+    }
+
+    // references: unique per bank inside the batch, and not already used by a live entry elsewhere
+    if (lineChanges.length) {
+      const finalRows = existingBatch.transactions.map((t: any) => lineChanges.find((c) => c.id === t.id)?.next || t);
+      const seen = new Map<string, string>();
+      for (const t of finalRows) {
+        const key = `${t.bankId}|${String(t.reference || '').trim().toLowerCase()}`;
+        if (t.reference && seen.has(key)) errors.push(`Reference "${t.reference}" is repeated in this batch for the same bank account.`);
+        else seen.set(key, t.id);
+      }
+      const batchIds = existingBatch.transactions.map((t: any) => t.id);
+      for (const c of lineChanges) {
+        if (c.data.reference === undefined || String(c.data.reference).toLowerCase() === String(c.old.reference || '').toLowerCase()) continue;
+        const dup: any = await findDuplicateReference(c.data.reference, c.old.bankId, batchIds);
+        if (dup) errors.push(`Reference "${c.data.reference}" is already used by an entry on this bank account dated ${new Date(dup.transactionDate).toISOString().slice(0, 10)}.`);
+      }
+    }
+    if (errors.length) fail(errors.length === 1 ? errors[0] : `${errors.length} problems: ${errors.join(' ')}`, 400, errors);
+
+    if (!lineChanges.length && !newRows.length && !Object.keys(data).length) return this.getBatchDetails(batchId);
+
+    const updatedBatch = await prisma.$transaction(async (tx) => {
+      const fresh: any = await tx.cashbookBatch.findUnique({ where: { id: batchId }, select: { status: true, approvalRequestedAt: true } });
+      if (!fresh || fresh.status !== 'DRAFT' || fresh.approvalRequestedAt) throw Object.assign(new Error('This batch changed while you were editing; reload it and try again.'), { statusCode: 409 });
+      for (const c of lineChanges) await tx.cashbookEntry.update({ where: { id: c.id }, data: c.data });
+      if (newRows.length) await tx.cashbookEntry.createMany({ data: newRows });
+      if (lineChanges.length || newRows.length) {
+        const all = await tx.cashbookEntry.findMany({ where: { batchId }, select: { amount: true } });
+        data.totalAmount = new Decimal(all.reduce((sum: number, e: any) => sum + Number(e.amount), 0).toFixed(2));
+      }
+      return tx.cashbookBatch.update({
+        where: { id: batchId },
+        data,
+        include: { transactions: { include: { bank: { include: { currency: true } }, customer: true, vendor: true, glAccount: true } }, createdBy: { select: { id: true, email: true, firstName: true, lastName: true } } }
+      });
+    }, { maxWait: 10000, timeout: 60000 });
+
+    const pick = (t: any) => ({ amount: t.amount === undefined ? undefined : Number(t.amount).toFixed(2), description: t.description, reference: t.reference, glAccountId: t.glAccountId });
+    const diff = (o: any, n: any) => { const oo: any = {}, nn: any = {}; for (const k of Object.keys(n)) if (n[k] !== undefined && String(o[k] ?? '') !== String(n[k] ?? '')) { oo[k] = o[k] ?? null; nn[k] = n[k]; } return { oo, nn }; };
+    const oldLines: any = {}, newLines: any = {};
+    for (const c of lineChanges) {
+      const { oo, nn } = diff(pick(c.old), pick({ ...c.old, ...c.data }));
+      if (!Object.keys(nn).length) continue;
+      oldLines[c.old.reference || c.id] = oo; newLines[c.old.reference || c.id] = nn;
+      await AuditService.log({ userId, action: 'UPDATE', entityType: 'CashbookEntry', entityId: c.id, oldValues: { ...oo, batchId }, newValues: { ...nn, batchId } }).catch(() => undefined);
+    }
+    for (const r of newRows) await AuditService.log({ userId, action: 'CREATE', entityType: 'CashbookEntry', entityId: batchId, newValues: { batchId, reference: r.reference, amount: Number(r.amount).toFixed(2), description: r.description, glAccountId: r.glAccountId, addedToDraftBatch: true } }).catch(() => undefined);
+    await AuditService.log({
+      userId, action: 'UPDATE', entityType: 'CashbookBatch', entityId: batchId,
+      oldValues: { name: existingBatch.name, description: existingBatch.description, status: existingBatch.status, totalAmount: Number(existingBatch.totalAmount).toFixed(2), lines: Object.keys(oldLines).length ? oldLines : undefined },
+      newValues: { name: updatedBatch.name, description: updatedBatch.description, status: updatedBatch.status, totalAmount: Number(updatedBatch.totalAmount).toFixed(2), lines: Object.keys(newLines).length ? newLines : undefined }
+    }).catch(() => undefined);
+    return updatedBatch;
   }
-  
+
   /**
    * Delete batch (only if not posted)
    */
-  static async deleteBatch(batchId: string, userId: string): Promise<any> {
-    try {
-      // Check if batch exists and user has permission
-      const existingBatch = await prisma.cashbookBatch.findUnique({
-        where: { id: batchId },
-        include: { transactions: true }
-      });
-      
-      if (!existingBatch) {
-        throw new Error('Batch not found');
-      }
-      
-      if (existingBatch.createdById !== userId) {
-        throw new Error('You do not have permission to delete this batch');
-      }
-      
-      if (existingBatch.status === 'POSTED') {
-        throw new Error('Cannot delete a posted batch');
-      }
-      
-      // Delete all transactions first
-      await prisma.cashbookEntry.deleteMany({
-        where: { batchId: batchId }
-      });
-      
-      // Delete the batch
-      await prisma.cashbookBatch.delete({
-        where: { id: batchId }
-      });
-      
-      console.log(`✅ Batch deleted: ${batchId}`);
-      return { success: true, message: 'Batch deleted successfully' };
-      
-    } catch (error: any) {
-      console.error('❌ Error deleting batch:', error.message);
-      throw new Error(`Failed to delete batch: ${error.message}`);
-    }
+  static async deleteBatch(batchId: string, userId: string, reason?: string, user?: any): Promise<any> {
+    const fail = (message: string, status = 400): never => { const e: any = new Error(message); e.status = status; throw e; };
+    const existingBatch = await prisma.cashbookBatch.findUnique({
+      where: { id: batchId },
+      include: { transactions: true }
+    });
+    if (!existingBatch) fail('Batch not found', 404);
+    const batch: any = existingBatch;
+    const { canPostLedger } = await import('./CashbookApprovalService');
+    if (batch.createdById !== userId && !(user && canPostLedger(user))) fail('Only the person who prepared this batch, or a finance manager, can delete it.', 403);
+    if (batch.status !== 'DRAFT') fail('Only an unposted draft batch can be deleted.', 409);
+    if (batch.transactions.some((t: any) => t.status !== 'PENDING' || t.journalEntryId)) fail('This batch has posted entries and cannot be deleted.', 409);
+    const why = (reason || '').trim();
+    if (!why) fail('Enter the reason for deleting this batch.', 422);
+    if (why.length > 500) fail('The reason must be 500 characters or fewer.', 422);
+    // the audit row is written first so the deletion stays traceable even though the draft rows are removed
+    await AuditService.log({
+      userId, action: 'DELETE', entityType: 'CashbookBatch', entityId: batchId,
+      oldValues: { name: batch.name, status: batch.status, totalAmount: String(batch.totalAmount ?? ''), entries: batch.transactions.map((t: any) => ({ reference: t.reference, amount: String(t.amount) })) },
+      newValues: { deleted: true, reason: why },
+    });
+    await prisma.$transaction([
+      prisma.cashbookEntry.deleteMany({ where: { batchId } }),
+      prisma.cashbookBatch.delete({ where: { id: batchId } }),
+    ]);
+    return { success: true, message: 'Batch deleted successfully' };
   }
 
   /**
    * Export batch to CSV format
    */
-  static async exportBatch(batchId: string, userId: string): Promise<{ success: boolean; data?: any; message: string }> {
+  static async exportBatch(batchId: string, userId: string, allowAny = false): Promise<{ success: boolean; data?: any; message: string }> {
     try {
-      
-      // Get batch with all transactions and related data
-      const batch = await prisma.cashbookBatch.findUnique({
+      const batch: any = await prisma.cashbookBatch.findUnique({
         where: { id: batchId },
         include: {
-          createdBy: true,
           transactions: {
-            include: {
-              bank: true,
-              customer: true,
-              vendor: true,
-              glAccount: true
-            }
+            include: { bank: { include: { currency: true } }, customer: true, vendor: true, glAccount: true },
+            orderBy: { createdAt: 'asc' }
           }
         }
       });
-
-      if (!batch) {
-        return { success: false, message: 'Batch not found' };
-      }
-
-      // Check if user has permission to view this batch
-      if (batch.createdById !== userId) {
+      if (!batch) return { success: false, message: 'Batch not found' };
+      if (!allowAny && batch.createdById !== userId) {
         return { success: false, message: 'You can only export batches you created' };
       }
 
-      // Convert transactions to CSV format
-      const csvData = batch.transactions.map(transaction => ({
-        bankId: transaction.bankId,
-        transactionDate: transaction.transactionDate.toISOString().split('T')[0],
-        description: transaction.description || '',
-        amount: transaction.amount.toString(),
-        reference: transaction.reference || '',
-        counterpartyType: transaction.counterpartyType,
-        customerId: transaction.customerId || '',
-        vendorId: transaction.vendorId || '',
-        glAccountId: transaction.glAccountId || '',
-        vatCode: transaction.vatCode || '',
-        projectCode: transaction.projectCode || '',
-        discount: transaction.discount?.toString() || '0',
-        status: transaction.status,
-        type: transaction.type
+      // Same readable layout the import accepts, so an export can be re-imported as a backup or transfer file.
+      const headers = ['bankName', 'transactionDate', 'description', 'amount', 'reference', 'counterpartyType', 'customerName', 'vendorName', 'glAccountNo', 'vatCode', 'projectCode', 'discount', 'transactionType', 'currency', 'entryType'];
+      const rows = batch.transactions.map((t: any) => ({
+        bankName: t.bank?.name || '',
+        transactionDate: t.transactionDate.toISOString().split('T')[0],
+        description: t.description || '',
+        amount: Number(t.amount).toFixed(2),
+        reference: t.reference || '',
+        counterpartyType: t.counterpartyType,
+        customerName: t.customer?.name || '',
+        vendorName: t.vendor?.name || '',
+        glAccountNo: t.glAccount?.accountNo || '',
+        vatCode: t.vatCode || '',
+        projectCode: t.projectCode || '',
+        discount: t.discount ? Number(t.discount).toFixed(2) : '',
+        transactionType: t.type,
+        currency: t.bank?.currency?.code || '',
+        entryType: ''
       }));
+      const cell = (v: any) => {
+        const x = String(v ?? '');
+        return /[",\n]/.test(x) ? `"${x.replace(/"/g, '""')}"` : x;
+      };
+      const csvContent = [headers.join(','), ...rows.map((r: any) => headers.map(h => cell(r[h])).join(','))].join('\n');
+      const fileName = `${batch.name}-export.csv`;
 
-      // Create CSV content
-      const headers = [
-        'bankId',
-        'transactionDate', 
-        'description',
-        'amount',
-        'reference',
-        'counterpartyType',
-        'customerId',
-        'vendorId',
-        'glAccountId',
-        'vatCode',
-        'projectCode',
-        'discount',
-        'status',
-        'type'
-      ];
+      await AuditService.log({
+        userId, action: 'EXPORT', entityType: 'CashbookBatch', entityId: batch.id,
+        newValues: { name: batch.name, status: batch.status, entries: rows.length, fileName }
+      }).catch(() => undefined);
 
-      const csvContent = [
-        headers.join(','),
-        ...csvData.map(row => 
-          headers.map(header => {
-            const value = row[header] || '';
-            // Escape commas and quotes in CSV
-            return typeof value === 'string' && (value.includes(',') || value.includes('"')) 
-              ? `"${value.replace(/"/g, '""')}"` 
-              : value;
-          }).join(',')
-        )
-      ].join('\n');
-
-      // Upload to remote server
-      const fileName = `batch-export-${batchId}-${Date.now()}.csv`;
-      const csvBuffer = Buffer.from(csvContent, 'utf-8');
-      
-      const uploadResult = await remoteUploadService.uploadSingleFile(
-        {
-          buffer: csvBuffer,
-          originalname: fileName,
-          mimetype: 'text/csv',
-        },
-        'cashbook-imports' // Use same type as imports
-      );
-      const downloadUrl = uploadResult.downloadURL;
-
-      console.log(`✅ Batch exported: ${batchId}`);
       return {
         success: true,
         data: {
           batchId: batch.id,
           batchName: batch.name,
-          totalTransactions: batch.transactions.length,
-          exportUrl: downloadUrl,
-          fileName: fileName,
+          totalTransactions: rows.length,
+          headers,
+          rows,
+          fileName,
           exportedAt: new Date().toISOString(),
-          csvContent: csvContent // Include for immediate download
+          csvContent
         },
         message: 'Batch exported successfully'
       };
-
     } catch (error: any) {
-      console.error('❌ Error exporting batch:', error.message);
+      console.error('Error exporting batch:', error.message);
       return { success: false, message: `Failed to export batch: ${error.message}` };
     }
   }

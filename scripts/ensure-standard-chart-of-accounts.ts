@@ -53,6 +53,7 @@ const STANDARD_CHART_OF_ACCOUNTS: StdRow[] = [
   { accountNo: '4010', accountName: 'Management Fee Revenue', accountType: 'Revenue', financialStatement: 'Income Statement', naturalBalance: 'CREDIT', notes: 'Portfolio / asset management recurring fees' },
   { accountNo: '4020', accountName: 'Performance Fee Revenue', accountType: 'Revenue', financialStatement: 'Income Statement', naturalBalance: 'CREDIT', notes: 'Performance / carry fees' },
   { accountNo: '4050', accountName: 'Unrealized Foreign Exchange Gain/Loss', accountType: 'Revenue', financialStatement: 'Income Statement', naturalBalance: 'CREDIT' },
+  { accountNo: '4060', accountName: 'Realised Foreign Exchange Gain/Loss', accountType: 'Revenue', financialStatement: 'Income Statement', naturalBalance: 'CREDIT' },
 
   // —— Expenses (incl. JournalEntryService category map + payroll) ——
   { accountNo: '5010', accountName: 'Payroll Expense (Gross Pay)', accountType: 'Expense', financialStatement: 'Income Statement', naturalBalance: 'DEBIT', notes: 'Gross payroll cost before deductions; primary DR for payroll JE per COA spec' },

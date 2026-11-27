@@ -4,7 +4,7 @@ import { Decimal } from '@prisma/client/runtime/library';
 import { EmailNotificationService } from './EmailNotificationService';
 
 import { prisma } from '../utils/database';
-import { createJournalEntryWithAuditSequence } from './AuditTrailSequenceService';
+import { createJournalEntryWithAuditSequence, assignNextAuditIdAndCreateJournal } from './AuditTrailSequenceService';
 import { resolveSalariesAndWagesExpenseAccount } from './payrollGlAccountResolver';
 import {
   resolveNetWagesPayableAccount,
@@ -2058,76 +2058,53 @@ export class PayrollService {
         throw new Error(`Net wages for ${payrollRun.name} were already paid (${alreadyPaid.reference}). Void that payment first if it must be redone.`);
       }
 
+      // Locked or closed periods refuse the payment date before anything is written (same modules as a cashbook payment).
+      const { default: PeriodLockService } = await import('./PeriodLockService');
+      const lockContext = { accountingDate: paymentDate, userId: createdById, source: 'API' as const };
+      await PeriodLockService.assertModuleDateOpen({ moduleCode: 'BANK', ...lockContext, actionType: 'PAYROLL_PAYMENT' } as any);
+      await PeriodLockService.assertModuleDateOpen({ moduleCode: 'GL', ...lockContext, actionType: 'PAYROLL_PAYMENT' } as any);
+
       const timestamp = Date.now().toString().slice(-6);
       const cashbookReference = 'PAYROLL-PAY-' + payrollRun.payPeriod.replace(/\s+/g, '-').toUpperCase() + '-' + timestamp;
-      
-      const cashbookEntry = await prisma.cashbookEntry.create({
-        data: {
-          bankId: bankId,
+
+      // Cashbook entry, journal, its two lines and the link are written in ONE transaction: a failure part-way used to
+      // leave a POSTED cashbook payment with no journal (or a journal with one line), unbalancing the bank.
+      const { cashbookEntry, journalEntry } = await prisma.$transaction(async (tx) => {
+        // re-check inside the transaction so two simultaneous calls cannot both pay the run
+        const paidNow = await tx.cashbookEntry.findFirst({ where: { type: 'PAYMENT', description: paymentDescription, reference: { startsWith: 'PAYROLL-PAY-' }, status: { in: ['PENDING', 'POSTED'] } }, select: { reference: true } });
+        if (paidNow) throw new Error(`Net wages for ${payrollRun.name} were already paid (${paidNow.reference}). Void that payment first if it must be redone.`);
+        const entry = await tx.cashbookEntry.create({
+          data: {
+            bankId: bankId,
+            transactionDate: paymentDate,
+            type: 'PAYMENT',
+            amount: payrollRun.totalNetPay,
+            reference: cashbookReference,
+            description: paymentDescription,
+            status: 'POSTED',
+            counterpartyType: 'GL',
+            glAccountId: netWagesPayableAccount.id,
+            createdById
+          }
+        });
+        const je = await assignNextAuditIdAndCreateJournal(tx, {
           transactionDate: paymentDate,
-          type: 'PAYMENT',
-          amount: payrollRun.totalNetPay,
-          reference: cashbookReference,
-          description: 'Payroll Payment - Net Wages: ' + payrollRun.name + ' (' + payrollRun.payPeriod + ')',
+          referenceNumber: cashbookReference,
+          description: 'Payroll Payment - Wages Clearing: ' + payrollRun.name + ' (' + payrollRun.payPeriod + ')',
+          totalAmount: payrollRun.totalNetPay,
+          currencyId: bank.currency.id,
           status: 'POSTED',
-          counterpartyType: 'GL',
-          glAccountId: netWagesPayableAccount.id,
-          createdById
-        }
-      });
-
-      console.log('[OK] Cashbook entry created: ' + cashbookEntry.reference);
-
-      // Step 5: Create journal entry
-      console.log('Step 5: Creating journal entry for wages clearing...');
-      console.log('   DR Net Wages Payable (' + netWagesPayableAccount.accountNo + '): $' + payrollRun.totalNetPay.toString());
-      console.log('   CR Bank Account (' + bank.glAccount?.accountNo + '): $' + payrollRun.totalNetPay.toString());
-
-      // Use same reference number as cashbook entry
-      const journalEntry = await createJournalEntryWithAuditSequence({
-        transactionDate: paymentDate,
-        referenceNumber: cashbookReference,
-        description: 'Payroll Payment - Wages Clearing: ' + payrollRun.name + ' (' + payrollRun.payPeriod + ')',
-        totalAmount: payrollRun.totalNetPay,
-        currencyId: bank.currency.id,
-        status: 'POSTED',
-        createdById,
-      });
-
-      // Step 6: Create journal entry lines
-      console.log('Step 6: Creating journal entry lines...');
-
-      // DR Net Wages Payable (2250) - Clear the liability
-      await prisma.journalEntryLine.create({
-        data: {
-          journalEntryId: journalEntry.id,
-          chartOfAccountId: netWagesPayableAccount.id,
-          debitAmount: payrollRun.totalNetPay,
-          creditAmount: new Decimal(0),
-          description: 'Payroll Payment - Clear Net Wages Payable: ' + payrollRun.payPeriod,
-          vatAmount: new Decimal(0)
-        }
-      });
-      console.log('   [OK] DR Net Wages Payable (' + netWagesPayableAccount.accountNo + '): $' + payrollRun.totalNetPay.toString());
-
-      // CR Bank Account (1100 or bank's GL account)
-      await prisma.journalEntryLine.create({
-        data: {
-          journalEntryId: journalEntry.id,
-          chartOfAccountId: bank.glAccountId,
-          debitAmount: new Decimal(0),
-          creditAmount: payrollRun.totalNetPay,
-          description: 'Bank Payment - Payroll: ' + payrollRun.payPeriod,
-          vatAmount: new Decimal(0)
-        }
-      });
-      console.log('   [OK] CR Bank Account (' + bank.glAccount?.accountNo + '): $' + payrollRun.totalNetPay.toString());
-
-      // Step 7: Link journal entry to cashbook entry
-      await prisma.cashbookEntry.update({
-        where: { id: cashbookEntry.id },
-        data: { journalEntryId: journalEntry.id }
-      });
+          createdById,
+        } as any, { source: 'API' } as any);
+        await tx.journalEntryLine.createMany({
+          data: [
+            { journalEntryId: je.id, chartOfAccountId: netWagesPayableAccount.id, debitAmount: payrollRun.totalNetPay, creditAmount: new Decimal(0), description: 'Payroll Payment - Clear Net Wages Payable: ' + payrollRun.payPeriod, vatAmount: new Decimal(0) },
+            { journalEntryId: je.id, chartOfAccountId: bank.glAccountId!, debitAmount: new Decimal(0), creditAmount: payrollRun.totalNetPay, description: 'Bank Payment - Payroll: ' + payrollRun.payPeriod, vatAmount: new Decimal(0) },
+          ]
+        });
+        const linked = await tx.cashbookEntry.update({ where: { id: entry.id }, data: { journalEntryId: je.id } });
+        return { cashbookEntry: linked, journalEntry: je };
+      }, { timeout: 30000 });
 
       // Step 8: Verify journal entry is balanced
       const balanceCheck = payrollRun.totalNetPay.sub(payrollRun.totalNetPay).abs();

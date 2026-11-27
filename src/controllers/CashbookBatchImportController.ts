@@ -19,13 +19,30 @@ const upload = multer({
     fileSize: 10 * 1024 * 1024, // 10MB limit
   },
   fileFilter: (req, file, cb) => {
-    if (file.mimetype === 'text/csv' || file.originalname.endsWith('.csv')) {
+    if (/\.(csv|xlsx|xls)$/i.test(file.originalname) || file.mimetype === 'text/csv') {
       cb(null, true);
     } else {
-      cb(new Error('Only CSV files are allowed'));
+      cb(new Error('Only CSV or Excel (.xlsx) files are allowed'));
     }
   }
 });
+
+/** What this user may do with a batch right now; the UI shows only these actions. */
+function batchAccess(batch: any, user: any, canPostLedger: (u: any) => boolean) {
+  const approver = canPostLedger(user);
+  const draft = batch.status === 'DRAFT';
+  const awaiting = !!batch.approvalRequestedAt;
+  const mine = batch.createdById === user?.id;
+  return {
+    canEdit: draft && !awaiting && (mine || approver),
+    canDelete: draft && (mine || approver),
+    canExport: mine || approver,
+    canPost: draft && approver,
+    canSubmit: draft && !awaiting && !approver && mine,
+    awaitingApproval: draft && awaiting,
+    isApprover: approver,
+  };
+}
 
 export default class CashbookBatchImportController {
   
@@ -42,28 +59,38 @@ export default class CashbookBatchImportController {
       }
       
       if (!req.file) {
-        return ResponseHelper.badRequest(res, 'CSV file is required');
+        return ResponseHelper.badRequest(res, 'Choose a CSV or Excel file to upload.');
       }
       
-      // Validate file size
+      // An empty file is reported like any other problem, with the same shape
       if (req.file.size === 0) {
-        return ResponseHelper.badRequest(res, 'CSV file is empty');
+        return res.status(400).json({ success: false, message: 'The file is empty. Nothing was imported.', errors: ['Row 1, (file): The file is empty.'], rowErrors: [{ row: 1, column: '(file)', message: 'The file is empty.' }], totalRows: 0 });
       }
       
-      // Validate file type
-      if (!req.file.mimetype.includes('csv') && !req.file.originalname.endsWith('.csv')) {
-        return ResponseHelper.badRequest(res, 'File must be a CSV file');
-      }
-      
+      const dryRun = String(req.query?.validateOnly || req.body?.validateOnly || '') === 'true';
       const result = await CashbookBatchImportService.importCSV(
         req.file.buffer,
         req.file.originalname,
-        userId
+        userId,
+        { dryRun, defaultBank: String(req.body?.bankId || req.body?.bankName || '').trim() || undefined, source: String(req.body?.source || '').trim() || undefined }
       );
       
-      return ResponseHelper.success(res, 'CSV imported successfully', result);
+      return ResponseHelper.success(res, dryRun ? 'The file is valid; nothing was imported.' : 'File imported successfully', result);
       
     } catch (error: any) {
+      if (error?.code === 'CASHBOOK_BATCH_VALIDATION') {
+        return res.status(400).json({
+          success: false,
+          message: error.message,
+          errors: Array.isArray(error.errors) ? error.errors : [],
+          rowErrors: Array.isArray(error.rowErrors) ? error.rowErrors : [],
+          totalRows: error.totalRows ?? 0,
+        });
+      }
+      // a business rule raised below the controller (for example a reconciled period) keeps its own status and wording
+      if (error?.statusCode >= 400 && error?.statusCode < 500) {
+        return res.status(error.statusCode).json({ success: false, message: error.message, errors: [error.message] });
+      }
       console.error('❌ Error in CashbookBatchImportController.importCSV:', error);
       console.error('Error details:', {
         message: error.message,
@@ -119,13 +146,32 @@ export default class CashbookBatchImportController {
         return ResponseHelper.unauthorized(res, 'User not authenticated.');
       }
       
+      const { canPostLedger, CashbookApprovalService } = await import('../services/CashbookApprovalService');
+      if (!canPostLedger((req as any).user)) {
+        // a preparer asks; an approver posts (journals are built at approval)
+        const batch = await CashbookApprovalService.requestBatchPost(batchId, (req as any).user);
+        return ResponseHelper.success(res, 'Batch sent for approval. Nothing is posted until an approver approves it.', { batchId, status: batch.status, pendingApproval: true });
+      }
       const result = await CashbookBatchImportService.postBatch(batchId, userId);
+      // an approver posting directly leaves the same record as the approval path: who, when, which batch
+      try { const { default: AuditService } = await import('../services/AuditService'); await AuditService.log({ userId, action: 'POST', entityType: 'CashbookBatch', entityId: batchId, newValues: { status: 'POSTED', postedBy: userId, entries: (result as any)?.totalTransactions } }); } catch { /* the post stands even if the log write fails */ }
       
       return ResponseHelper.success(res, 'Batch posted successfully', result);
       
     } catch (error: any) {
+      if (error?.statusCode >= 400 && error?.statusCode < 500) return res.status(error.statusCode).json({ success: false, message: error.message });
+      if (/already posted|empty batch|not pending|same currency|bank-to-bank|locked|closed|not found/i.test(String(error?.message))) return res.status(409).json({ success: false, message: error.message });
       console.error('Error in CashbookBatchImportController.postBatch:', error);
-      return ResponseHelper.error(res, 'Failed to post batch', error.message);
+      // the failure may have happened after the commit (lost acknowledgement): confirm the real state so the message is never false
+      try {
+        const { prisma: pdb } = await import('../utils/database');
+        const now = await pdb.cashbookBatch.findUnique({ where: { id: req.params.batchId }, select: { status: true } });
+        if (now?.status === 'POSTED') return res.status(202).json({ success: true, message: 'The batch WAS posted (all entries, once) but the confirmation did not reach you. Do not post it again; refresh the batch to see its status.', data: { batchId: req.params.batchId, status: 'POSTED', confirmationLost: true } });
+      } catch { /* fall through to the standard failure message */ }
+      // posting is all-or-nothing: tell the user the batch stayed unposted and why (internal database text is not shown)
+      const cause = String(error?.message || '').trim();
+      const showable = cause && !/prisma|invocation|\$queryRaw|ECONN|ETIMEDOUT/i.test(cause) ? cause.slice(0, 300) : '';
+      return ResponseHelper.error(res, showable ? `The batch was not posted and nothing was changed. Cause: ${showable}` : 'The batch was not posted and nothing was changed. Try again, and tell support if it keeps failing.', cause);
     }
   }
   
@@ -136,12 +182,18 @@ export default class CashbookBatchImportController {
   static async getBatch(req: Request, res: Response) {
     try {
       const { batchId } = req.params;
-      
-      const batch = await CashbookBatchImportService.getBatchDetails(batchId);
-      
-      return ResponseHelper.success(res, 'Batch retrieved successfully', batch);
-      
+      const user = (req as any).user;
+      const { canPostLedger } = await import('../services/CashbookApprovalService');
+
+      const batch: any = await CashbookBatchImportService.getBatchDetails(batchId);
+      if (batch.createdById !== user?.id && !canPostLedger(user)) {
+        return res.status(403).json({ success: false, message: 'You can only open batches you prepared.' });
+      }
+
+      return ResponseHelper.success(res, 'Batch retrieved successfully', { ...batch, access: batchAccess(batch, user, canPostLedger) });
+
     } catch (error: any) {
+      if (/not found/i.test(String(error?.message))) return res.status(404).json({ success: false, message: error.message });
       console.error('Error in CashbookBatchImportController.getBatch:', error);
       return ResponseHelper.error(res, 'Failed to get batch', error.message);
     }
@@ -160,13 +212,19 @@ export default class CashbookBatchImportController {
         return ResponseHelper.unauthorized(res, 'User not authenticated.');
       }
       
+      // a preparer sees the batches they made; an approver (manage_ledger) sees every batch so a maker's draft or
+      // submitted batch can be reviewed and posted
+      const { canPostLedger } = await import('../services/CashbookApprovalService');
       const result = await CashbookBatchImportService.listBatches(
         parseInt(page as string),
         parseInt(limit as string),
         status as string,
         userId,
-        currencyId as string | undefined
+        currencyId as string | undefined,
+        canPostLedger((req as any).user)
       );
+      const user = (req as any).user;
+      result.batches = result.batches.map((b: any) => ({ ...b, access: batchAccess(b, user, canPostLedger) }));
       
       return ResponseHelper.success(res, 'Batches retrieved successfully', result);
       
@@ -184,21 +242,24 @@ export default class CashbookBatchImportController {
     try {
       const userId = (req as AuthRequest).user?.id;
       const { batchId } = req.params;
-      const { name, description, status } = req.body;
-      
+      // status is never taken from the client: posting and approval have their own endpoints
+      const { name, description, lines, addLines } = req.body || {};
+
       if (!userId) {
         return ResponseHelper.unauthorized(res, 'User not authenticated.');
       }
-      
+
       const result = await CashbookBatchImportService.updateBatch(
         batchId,
-        { name, description, status },
-        userId
+        { name, description, lines, addLines },
+        userId,
+        (req as any).user
       );
-      
+
       return ResponseHelper.success(res, 'Batch updated successfully', result);
-      
+
     } catch (error: any) {
+      if (error?.statusCode >= 400 && error?.statusCode < 500) return res.status(error.statusCode).json({ success: false, message: error.message, errors: error.errors });
       console.error('Error in CashbookBatchImportController.updateBatch:', error);
       return ResponseHelper.error(res, 'Failed to update batch', error.message);
     }
@@ -217,12 +278,13 @@ export default class CashbookBatchImportController {
         return ResponseHelper.unauthorized(res, 'User not authenticated.');
       }
       
-      const result = await CashbookBatchImportService.deleteBatch(batchId, userId);
+      const result = await CashbookBatchImportService.deleteBatch(batchId, userId, (req.body && (req.body as any).reason) || (req.query as any)?.reason, (req as any).user);
       
       return ResponseHelper.success(res, 'Batch deleted successfully', result);
       
     } catch (error: any) {
       console.error('Error in CashbookBatchImportController.deleteBatch:', error);
+      if (error?.status) return res.status(error.status).json({ success: false, message: error.message });
       return ResponseHelper.error(res, 'Failed to delete batch', error.message);
     }
   }
@@ -240,7 +302,8 @@ export default class CashbookBatchImportController {
         return ResponseHelper.unauthorized(res, 'User not authenticated.');
       }
       
-      const result = await CashbookBatchImportService.exportBatch(batchId, userId);
+      const { canPostLedger } = await import('../services/CashbookApprovalService');
+      const result = await CashbookBatchImportService.exportBatch(batchId, userId, canPostLedger((req as AuthRequest).user));
       
       if (!result.success) {
         return ResponseHelper.badRequest(res, result.message);

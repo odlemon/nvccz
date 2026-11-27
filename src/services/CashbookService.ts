@@ -273,6 +273,8 @@ export class CashbookService {
      * (Dr discount account net, Dr Output VAT share / Cr Accounts Receivable), never as bank cash.
      */
     settlementDiscount?: { amount: number; vatAmount: number; accountId: string; vatAccountId?: string | null; termsLabel?: string | null; idempotencyKey?: string | null; source?: string };
+    /** A preparer without manage_ledger: the receipt is saved PENDING and allocated, with no journal, and queued for an approver. */
+    requestApproval?: boolean;
   }): Promise<any> {
     const invalid = (message: string): never => {
       const error: any = new Error(message);
@@ -299,6 +301,33 @@ export class CashbookService {
     const lockContext = { accountingDate: params.transactionDate, userId: params.createdById, source: 'API' as const };
     await PeriodLockService.assertModuleDateOpen({ moduleCode: 'BANK', ...lockContext, actionType: 'CREATE_CASH_RECEIPT' });
     await PeriodLockService.assertModuleDateOpen({ moduleCode: 'GL', ...lockContext, actionType: 'CREATE_CASH_RECEIPT' });
+
+    if (params.requestApproval) {
+      // Maker-checker, the same as every other cashbook receipt: a preparer's receipt is saved PENDING (no journal) and
+      // allocated to the invoice, and an approver posts it from the Approval Queue (Dr bank / Cr receivables).
+      const deny = (message: string): never => { const e: any = new Error(message); e.code = 'CASHBOOK_RECEIPT_VALIDATION'; e.statusCode = 403; throw e; };
+      if (params.settlementDiscount && Number(params.settlementDiscount.amount) > 0) deny('A receipt with a settlement discount is posted by a finance manager. Record the receipt without the discount, or ask a finance manager to record it.');
+      const inv = await prisma.invoice.findUnique({ where: { id: params.invoiceId }, select: { id: true, currencyId: true, invoiceNumber: true } });
+      if (!inv) invalid('The selected invoice is no longer available.');
+      if (inv!.currencyId !== bank.currencyId) deny('A receipt in another currency than the invoice is posted by a finance manager, because its realised exchange difference is measured when it is posted. Ask a finance manager to record it.');
+      const { findDuplicateReference } = await import('./CashbookApprovalService');
+      const dup = await findDuplicateReference(params.reference, bank.id);
+      if (dup) invalid(`Reference "${params.reference.trim()}" is already used by another entry on this bank account. Use a different reference.`);
+      const created: any = await CashbookService.createCashReceipt({ bankId: bank.id, transactionDate: params.transactionDate, description: params.description.trim(), amount: roundedAmount, reference: params.reference.trim(), counterpartyType: 'CUSTOMER', customerId: params.customerId, vatCode: 'EXEMPT', createdById: params.createdById, requestApproval: true });
+      if (!created?.success || !created.transaction?.id) invalid(created?.message || 'The receipt could not be saved.');
+      const { OpenItemMatchingService } = await import('./OpenItemMatchingService');
+      const match: any = await OpenItemMatchingService.matchPaymentToInvoices(created.transaction.id, [{ openItemId: params.invoiceId, allocatedAmount: roundedAmount, discountAmount: 0, description: params.reference.trim() } as any], params.createdById);
+      if (!match?.success) {
+        await prisma.cashbookEntry.delete({ where: { id: created.transaction.id } }).catch(() => undefined);
+        invalid(match?.message || 'The receipt could not be allocated to the invoice.');
+      }
+      try {
+        const { CashbookApprovalService } = await import('./CashbookApprovalService');
+        const maker = await prisma.user.findUnique({ where: { id: params.createdById }, select: { id: true, firstName: true, lastName: true, email: true } });
+        await CashbookApprovalService.announce('entry', created.transaction.id, params.reference.trim() || params.description, maker || { id: params.createdById });
+      } catch { /* notification is best effort */ }
+      return { transaction: created.transaction, journalEntry: null, allocation: match.data, pendingApproval: true, success: true, message: `Receipt saved, allocated to ${inv!.invoiceNumber} and sent for approval. No journal is written until an approver posts it.` };
+    }
 
     return prisma.$transaction(async (tx) => {
       // Locking read returns the latest committed balance (not the transaction's REPEATABLE READ snapshot), so a

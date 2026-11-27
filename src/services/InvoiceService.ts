@@ -6,7 +6,7 @@ import { prismaJournalEntryRateSelect } from "../config/accountingSnapshotRespon
 import VATService from "./VATService";
 import JournalEntryService, { CreateInvoiceJournalEntryParams } from "./JournalEntryService";
 import AuditService from "./AuditService";
-import { resolveUsdZwgAskForAccounting, readStoredAccountingAsk } from "./UsdZwgRateResolver";
+import { resolveUsdZwgAskForAccounting, readStoredAccountingAsk, readLatestUsdZwgOnOrBefore } from "./UsdZwgRateResolver";
 import { MultiCurrencyService } from "./MultiCurrencyService";
 import {
   buildInvoiceEquivalentAtCreation,
@@ -276,7 +276,8 @@ export class InvoiceService {
 
       // Omit exchangeRateAtCreation unless client supplied a finite number; otherwise middleware fills from Zimrate/DB snapshot.
       // Otherwise use the stored rate in force on the invoice date (not today's rate).
-      const datedRate = await readStoredAccountingAsk(prisma as any, transactionDate).catch(() => null);
+      // latest rate on or before the invoice date (UAT: a 27 Nov invoice took the 13 Nov ask row and skipped the 25/26 Nov feed rates)
+      const datedRate = await readLatestUsdZwgOnOrBefore(prisma as any, transactionDate).catch(() => null);
       const datedRateDec = datedRate != null && datedRate > 0 ? new Decimal(datedRate) : undefined;
       const manualExRate =
         params.exchangeRateAtCreation != null && Number.isFinite(Number(params.exchangeRateAtCreation))

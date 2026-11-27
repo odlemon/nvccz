@@ -1,7 +1,9 @@
 // @ts-nocheck
 import { PrismaClient, ChartOfAccounts, JournalEntryLine } from "@prisma/client";
 import { prisma } from "../utils/database";
+import { allocateToCents, sumCents } from "../utils/centsAllocation";
 import { Decimal } from "decimal.js";
+import { startOfUtcDay, endOfUtcDay } from "../utils/dateHelper";
 import { baseContext, isBaseReport, toBaseAmounts, journalsToBase, baseCurrencyRow } from "../utils/baseCurrencyAmounts";
 import { configuredChartOfAccountsNumber, COA_KEYS } from "../config/chartOfAccountsMapping";
 
@@ -12,6 +14,11 @@ export interface IncomeStatementParams {
   startDate: Date;
   endDate: Date;
   currencyId?: string;
+  /**
+   * Totals and account lines only: no per-transaction breakdown or source documents. Same journals, translation and
+   * cent rounding as the full statement (used by the accounting dashboard).
+   */
+  summaryOnly?: boolean;
 }
 
 export interface IncomeStatementAccount {
@@ -97,7 +104,7 @@ export class IncomeStatementService {
    */
   static async generateIncomeStatement(params: IncomeStatementParams): Promise<IncomeStatement> {
     try {
-      const { startDate, endDate, currencyId } = params;
+      const { startDate, endDate, currencyId, summaryOnly } = params;
 
       // Get currency information
       // no currency means the base currency (it picked whichever active currency came first)
@@ -116,8 +123,8 @@ export class IncomeStatementService {
       const journalEntries = await prisma.journalEntry.findMany({
         where: {
           transactionDate: {
-            gte: startDate,
-            lte: endDate
+            gte: startOfUtcDay(startDate),
+            lte: endOfUtcDay(endDate)
           },
           status: "POSTED",
           // the base currency covers every currency at base amounts (FX-01)
@@ -149,7 +156,7 @@ export class IncomeStatementService {
             }
           ]
         },
-        include: {
+        include: summaryOnly ? { journalEntryLines: { include: { chartOfAccount: true } } } : {
           journalEntryLines: {
             include: {
               chartOfAccount: true
@@ -236,17 +243,18 @@ export class IncomeStatementService {
       // Calculate account balances from journal entry lines with transaction breakdowns
       const accountBalances = await this.calculateAccountBalances(journalEntries);
 
-      const sections = this.buildIncomeStatementSections(accountBalances, journalEntries);
+      const sections = this.buildIncomeStatementSections(accountBalances, journalEntries, summaryOnly === true);
+      this.roundSectionsToCents(sections);
 
       // Calculate Net Income following standard accounting formula:
       // Net Income = Revenue - Operating Expenses - Income Tax + Below-the-Line Items
-      const netIncomeBeforeTaxes =
-        sections.revenue.total - sections.operatingExpenses.total;
+      // (from the cent-rounded section totals, so the statement foots exactly as presented)
+      const c = (n: number) => new Decimal(n);
+      const netIncomeBeforeTaxes = c(sections.revenue.total).minus(sections.operatingExpenses.total).toNumber();
       const incomeTaxExpense = sections.incomeTax.total;
-      const incomeFromContinuingOperations =
-        netIncomeBeforeTaxes - incomeTaxExpense;
+      const incomeFromContinuingOperations = c(netIncomeBeforeTaxes).minus(incomeTaxExpense).toNumber();
       const belowTheLineTotal = sections.belowTheLine.total;
-      const netIncome = incomeFromContinuingOperations + belowTheLineTotal;
+      const netIncome = c(incomeFromContinuingOperations).plus(belowTheLineTotal).toNumber();
 
       return {
         period: {
@@ -341,7 +349,26 @@ export class IncomeStatementService {
   /**
    * Build structured income statement sections aligned with standard presentation
    */
-  private static buildIncomeStatementSections(accounts: IncomeStatementAccount[], journalEntries: any[]) {
+  /**
+   * Round each presented line to cents (largest remainder) so a section's lines add up exactly to its total,
+   * which is rounded once from the exact values. Mutates the sections.
+   */
+  static roundSectionsToCents(sections: Record<string, { accounts: any[]; total: number }>) {
+    for (const section of Object.values(sections)) {
+      const exact = section.accounts.map((a, i) => ({ key: String(i), value: new Decimal(a.amount) }));
+      const out = allocateToCents(exact);
+      section.accounts.forEach((a, i) => {
+        const v = out.get(String(i))!.toNumber();
+        // an expense line's amount and netAmount are the same figure; a below-the-line expense has amount = -netAmount
+        const sign = a.netAmount !== 0 && a.amount === -a.netAmount ? -1 : 1;
+        a.amount = v;
+        a.netAmount = sign * v;
+      });
+      section.total = sumCents(section.accounts.map((a) => a.amount));
+    }
+  }
+
+  private static buildIncomeStatementSections(accounts: IncomeStatementAccount[], journalEntries: any[], summaryOnly = false) {
     const revenueSection: IncomeStatementSection = {
       label: "Revenue",
       accounts: [],
@@ -384,7 +411,7 @@ export class IncomeStatementService {
 
       // Get transactions for this account
       const accountTransactions: IncomeStatementTransaction[] = [];
-      for (const journalEntry of journalEntries) {
+      for (const journalEntry of summaryOnly ? [] : journalEntries) {
         for (const line of journalEntry.journalEntryLines) {
           if (line.chartOfAccount.id !== account.accountId) continue;
 
@@ -543,7 +570,9 @@ export class IncomeStatementService {
         // Other income and expense items from the Arcus chart of accounts.
         const line: IncomeStatementLine = {
           ...baseLine,
-          amount: account.accountType === "Expense" ? baseLine.amount : -baseLine.amount
+          // The section total is added to net income: other income adds, other expense (e.g. realised FX loss) subtracts.
+          // ("Other Expense", e.g. 6150 Unrealized Loss on Investments, is an expense too)
+          amount: account.accountType === "Expense" || /^other\s*expense$/i.test(String(account.accountType || "")) ? -baseLine.amount : baseLine.amount
         };
         belowTheLineSection.accounts.push(line);
         belowTheLineSection.total += line.amount;
@@ -661,8 +690,9 @@ export class IncomeStatementService {
 
     // Calculate net amounts based on account type
     for (const account of accountBalances.values()) {
-      if (account.accountType === "Revenue" || account.accountType === "Income") {
-        // Revenue and other income: credits increase, debits decrease ("Income" accounts were given no amount)
+      if (account.accountType === "Revenue" || account.accountType === "Income" || /^other\s*income$/i.test(String(account.accountType || ""))) {
+        // Revenue and other income: credits increase, debits decrease ("Income" accounts were given no amount; the
+        // portfolio valuation accounts 6100 "Other Income" were netted debit-minus-credit, so a gain reduced net income)
         account.netAmount = account.totalCredits - account.totalDebits;
       } else {
         // Expenses (and anything else on the income statement): debits increase
@@ -749,8 +779,8 @@ export class IncomeStatementService {
           chartOfAccountId: account.accountId,
           journalEntry: {
             transactionDate: {
-              gte: params.startDate,
-              lte: params.endDate
+              gte: startOfUtcDay(params.startDate),
+              lte: endOfUtcDay(params.endDate)
             },
             status: "POSTED",
             ...(baseModeD ? {} : { currencyId: currency.id })
@@ -1113,8 +1143,8 @@ export class IncomeStatementService {
       const allJournalEntries = await prisma.journalEntry.findMany({
         where: {
           transactionDate: {
-            gte: params.startDate,
-            lte: params.endDate
+            gte: startOfUtcDay(params.startDate),
+            lte: endOfUtcDay(params.endDate)
           },
           status: "POSTED",
           currencyId: currency.id,
@@ -1340,8 +1370,8 @@ export class IncomeStatementService {
       const journalEntries = await prisma.journalEntry.findMany({
         where: {
           transactionDate: {
-            gte: startDate,
-            lte: endDate
+            gte: startOfUtcDay(startDate),
+            lte: endOfUtcDay(endDate)
           },
           status: "POSTED",
           currencyId: currency.id,

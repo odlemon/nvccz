@@ -6,11 +6,11 @@ import { prismaInvoiceSnapshotSelect } from '../config/accountingSnapshotRespons
 import {
   extractZwgPerZar,
   fetchZimrateRates,
-  pickUsdZwg,
-  parseZimrateDateLabel,
   type ZimrateRatesPayload
 } from './ZimrateRateService';
 import { fetchZimrateRatesOrUatFallback, getLastStoredUsdZwgFromDb } from './UsdZwgRateResolver';
+import { fetchRbzUsdZwgAsk } from './RbzExchangeRateService';
+import { ACCOUNTING_ASK_SOURCES } from '../config/accountingRateBasis';
 import { randomUUID } from 'crypto';
 import { JournalEntryService } from './JournalEntryService';
 import AuditService from './AuditService';
@@ -138,6 +138,7 @@ export class MultiCurrencyService {
         data: {
           date: normalizedDate,
           rate: new Decimal(rate),
+          source: "MANUAL_ASK",
           fromCurrency: {
             connect: { id: fromCurrencyId }
           },
@@ -252,17 +253,35 @@ export class MultiCurrencyService {
     // then persist as a DATE; using local `setHours` can shift the day on non-UTC hosts.
     const normalizedDate = new Date(date);
     normalizedDate.setUTCHours(0, 0, 0, 0);
+
+    // Accounting conversions for USD/ZiG use ask-basis rows only (never RBZ_AVG / MANUAL_MID midpoints).
+    const currencies = await prisma.currency.findMany({
+      where: { id: { in: [fromCurrencyId, toCurrencyId] } },
+      select: { id: true, code: true }
+    });
+    const pairCodes = new Set(currencies.map((currency) => String(currency.code || '').toUpperCase()));
+    const usdZigPair = pairCodes.has('USD') && ['ZIG', 'ZWG', 'ZWL'].some((code) => pairCodes.has(code));
+    const rateBasisFilter = usdZigPair ? { source: { in: ACCOUNTING_ASK_SOURCES } } : {};
     
     // First try to get exact date match
-    let exchangeRate = await prisma.exchangeRate.findUnique({
-      where: {
-        date_fromCurrencyId_toCurrencyId: {
+    let exchangeRate = usdZigPair
+      ? await prisma.exchangeRate.findFirst({
+        where: {
           date: normalizedDate,
           fromCurrencyId,
-          toCurrencyId
+          toCurrencyId,
+          ...rateBasisFilter
         }
-      }
-    });
+      })
+      : await prisma.exchangeRate.findUnique({
+        where: {
+          date_fromCurrencyId_toCurrencyId: {
+            date: normalizedDate,
+            fromCurrencyId,
+            toCurrencyId
+          }
+        }
+      });
 
     if (exchangeRate) {
       return exchangeRate;
@@ -274,7 +293,8 @@ export class MultiCurrencyService {
         fromCurrencyId,
         toCurrencyId,
         date: { lte: normalizedDate },
-        isActive: true
+        isActive: true,
+        ...rateBasisFilter
       },
       orderBy: { date: 'desc' }
     });
@@ -289,7 +309,8 @@ export class MultiCurrencyService {
         fromCurrencyId: toCurrencyId,
         toCurrencyId: fromCurrencyId,
         date: { lte: normalizedDate },
-        isActive: true
+        isActive: true,
+        ...rateBasisFilter
       },
       orderBy: { date: 'desc' }
     });
@@ -304,6 +325,31 @@ export class MultiCurrencyService {
     }
 
     return null;
+  }
+
+  /**
+   * The account for realised exchange differences (a receipt or payment settled at a rate other than the invoice's);
+   * works inside a transaction client. Gain and loss post to the same account, Cr for a gain and Dr for a loss.
+   * Never the unrealised revaluation accounts (4050 Unrealized FX Gain/Loss, and 6050 which month-end bank revaluation
+   * uses for its losses) and never the short-term-investment FX accounts ("... on Investments").
+   * Lookup: an active account named Realised/Realized Foreign Exchange / FX; else it is created as
+   * REALISED_FX_ACCOUNT_NO (default 4060, beside 4050 in the income range) "Realised Foreign Exchange Gain/Loss",
+   * the same find-or-create pattern used for the multi-currency revaluation account.
+   */
+  static async resolveRealisedFxAccounts(client: any = prisma): Promise<{ gain: any; loss: any }> {
+    const candidates = await client.chartOfAccounts.findMany({
+      where: { isActive: true, OR: [{ accountName: { contains: 'Realised' } }, { accountName: { contains: 'Realized' } }] },
+      orderBy: { accountNo: 'asc' },
+    });
+    let account = candidates.find((a: any) => /(foreign exchange|fx|forex)/i.test(a.accountName) && !/unreali[sz]ed/i.test(a.accountName) && !/investment/i.test(a.accountName));
+    if (!account) {
+      const accountNo = process.env.REALISED_FX_ACCOUNT_NO?.trim() || '4060';
+      const existing = await client.chartOfAccounts.findFirst({ where: { accountNo } });
+      if (existing && existing.isActive && !/unreali[sz]ed/i.test(existing.accountName)) account = existing;
+      else if (existing) throw Object.assign(new Error(`Account ${accountNo} (${existing.accountName}) cannot take realised FX; set REALISED_FX_ACCOUNT_NO to a free account number.`), { statusCode: 409 });
+      else account = await client.chartOfAccounts.create({ data: { accountNo, accountName: 'Realised Foreign Exchange Gain/Loss', accountType: 'Revenue', financialStatement: 'Income Statement', naturalBalance: 'CREDIT', isActive: true } });
+    }
+    return { gain: account, loss: account };
   }
 
   /**
@@ -537,16 +583,7 @@ export class MultiCurrencyService {
     }
 
     const forexLossAccount =
-      (await prisma.chartOfAccounts.findFirst({
-        where: {
-          OR: [
-            { accountName: { contains: 'Foreign Exchange Loss' } },
-            { accountName: { contains: 'Forex Loss' } },
-            { accountNo: MULTI_CURRENCY_LOSS_NO }
-          ],
-          isActive: true
-        }
-      })) || forexAccount;
+      forexAccount; // realised: same account as gains
 
     const forexGainLoss = await prisma.forexGainLoss.create({
       data: {
@@ -678,29 +715,9 @@ export class MultiCurrencyService {
     };
   }
 
+  /** Realised exchange differences at settlement: the realised FX account, never 4050 Unrealized FX. */
   private static async ensureForexGainLossAccount() {
-    const existing = await prisma.chartOfAccounts.findFirst({
-      where: {
-        OR: [
-          { accountName: { contains: 'Foreign Exchange' } },
-          { accountName: { contains: 'Forex' } },
-          { accountName: { contains: 'FX' } }
-        ],
-        isActive: true
-      }
-    });
-    if (existing) {
-      return existing;
-    }
-    return prisma.chartOfAccounts.create({
-      data: {
-        accountNo: MULTI_CURRENCY_GAIN_NO,
-        accountName: 'Foreign Exchange Gain/Loss',
-        accountType: 'Revenue',
-        financialStatement: 'Income Statement',
-        isActive: true
-      }
-    });
+    return (await MultiCurrencyService.resolveRealisedFxAccounts()).gain;
   }
 
   /** GL account for sub-cent conversion remainders (e.g. 0.001 ZiG) so journals stay balanced. */
@@ -838,16 +855,7 @@ export class MultiCurrencyService {
       const { invoice, paymentZWLAmount, originalZWLValue, gainLossAmount, gainLossType, paymentCurrencyId, forexGainLossId, createdById } = params;
 
       // Get or create Foreign Exchange Gain/Loss account
-      let forexAccount = await prisma.chartOfAccounts.findFirst({
-        where: {
-          OR: [
-            { accountName: { contains: 'Foreign Exchange' } },
-            { accountName: { contains: 'Forex' } },
-            { accountName: { contains: 'FX' } }
-          ],
-          isActive: true
-        }
-      });
+      let forexAccount: any = (await MultiCurrencyService.resolveRealisedFxAccounts()).gain; // realised FX, never 4050 Unrealized
 
       if (!forexAccount) {
         // Create Foreign Exchange Gain/Loss account if it doesn't exist
@@ -956,16 +964,7 @@ export class MultiCurrencyService {
       } else {
         // For LOSS, we need to debit the forex account (expense)
         // Check if we need a separate Loss account or use expense account
-        const forexLossAccount = await prisma.chartOfAccounts.findFirst({
-          where: {
-            OR: [
-              { accountName: { contains: 'Foreign Exchange Loss' } },
-              { accountName: { contains: 'Forex Loss' } },
-              { accountNo: MULTI_CURRENCY_LOSS_NO } // Unrealized Loss account found earlier
-            ],
-            isActive: true
-          }
-        });
+        const forexLossAccount = forexAccount; // realised: same account as gains
 
         const lossAccount = forexLossAccount || forexAccount;
 
@@ -1006,12 +1005,7 @@ export class MultiCurrencyService {
       });
 
       // Get forex gain/loss account
-      const forexAccount = await prisma.chartOfAccounts.findFirst({
-        where: {
-          accountName: { contains: 'Foreign Exchange' },
-          isActive: true
-        }
-      });
+      const forexAccount: any = (await MultiCurrencyService.resolveRealisedFxAccounts()).gain; // realised FX, never 4050 Unrealized
 
       if (!forexAccount) {
         throw new Error('Foreign Exchange account not found');
@@ -1090,7 +1084,7 @@ export class MultiCurrencyService {
   }
 
   /**
-   * Live USD/ZWG from Zimrate shaped like legacy DB exchange-rate rows (frontend-compatible).
+   * RBZ-published USD/ZWG ASK RATE (with stored-ask fallback) shaped like exchange-rate rows for the legacy frontend.
    */
   static async getExchangeRates(filters: {
     fromCurrencyId?: string;
@@ -1107,6 +1101,8 @@ export class MultiCurrencyService {
       fromCurrencyId: string;
       toCurrencyId: string;
       rate: string;
+      rateBasis: "ASK";
+      source?: string;
       isActive: boolean;
       createdById: string;
       createdAt: string;
@@ -1131,25 +1127,14 @@ export class MultiCurrencyService {
       try {
         zimrateFull = await fetchZimrateRates();
       } catch (e) {
-        console.warn('[MultiCurrencyService] Zimrate fetch failed for exchange-rates list:', e);
+        console.warn('[MultiCurrencyService] Zimrate fetch failed for the non-USD/ZiG cross-rate list.');
       }
 
-      const usdRow = zimrateFull ? pickUsdZwg(zimrateFull) : null;
-      let usdZwg: number;
-      let effectiveDate: Date;
-      let createdAtIso: string;
-
-      if (usdRow && typeof usdRow.ask === 'number' && Number.isFinite(usdRow.ask) && usdRow.ask > 0) {
-        usdZwg = usdRow.ask;
-        const labelDate = parseZimrateDateLabel(usdRow.date_label);
-        effectiveDate =
-          labelDate ??
-          (zimrateFull?.meta?.last_updated ? new Date(zimrateFull.meta.last_updated) : new Date());
-        createdAtIso = zimrateFull?.meta?.timestamp
-          ? new Date(zimrateFull.meta.timestamp).toISOString()
-          : new Date().toISOString();
-      } else {
-        throw new Error('USD/ZWG ask rate unavailable. A single-point quote or unclassified historical rate cannot be presented as the ask rate.');
+      let rbzRate: Awaited<ReturnType<typeof fetchRbzUsdZwgAsk>> | null = null;
+      try {
+        rbzRate = await fetchRbzUsdZwgAsk();
+      } catch {
+        // Display the last stored ask-basis rate below if the official site is temporarily unavailable.
       }
 
       const currencies = await prisma.currency.findMany({
@@ -1157,15 +1142,33 @@ export class MultiCurrencyService {
       });
       const usdCur = currencies.find((c) => c.code.toUpperCase() === 'USD');
       const zwgCur =
-        currencies.find((c) => c.code.toUpperCase() === 'ZWL') ??
         currencies.find((c) => c.code.toUpperCase() === 'ZWG') ??
-        currencies.find((c) => c.code.toUpperCase() === 'ZIG');
+        currencies.find((c) => c.code.toUpperCase() === 'ZIG') ??
+        currencies.find((c) => c.code.toUpperCase() === 'ZWL');
       const zarCur = currencies.find((c) => c.code.toUpperCase() === 'ZAR');
       if (!usdCur || !zwgCur) {
         throw new Error(
-          'Currencies table must include USD and ZiG (ZIG, ZWG or ZWL) for live exchange rate display'
+          'Currencies table must include USD and ZiG (ZWG, ZIG or ZWL) for exchange-rate display'
         );
       }
+
+      const storedUsdZwg = await prisma.exchangeRate.findFirst({
+        where: {
+          fromCurrencyId: usdCur.id,
+          toCurrencyId: zwgCur.id,
+          isActive: true,
+          source: { in: ACCOUNTING_ASK_SOURCES },
+        },
+        orderBy: { date: 'desc' },
+      });
+      const useStored = Boolean(storedUsdZwg && (!rbzRate || storedUsdZwg.date.getTime() >= rbzRate.publicationDate.getTime()));
+      if (!rbzRate && !storedUsdZwg) {
+        throw new Error('RBZ USD/ZWG ASK RATE is unavailable and no stored ask-basis rate exists.');
+      }
+      const usdZwg = useStored ? Number(storedUsdZwg!.rate) : Number(rbzRate!.rate);
+      const effectiveDate = useStored ? storedUsdZwg!.date : rbzRate!.publicationDate;
+      const createdAtIso = useStored ? storedUsdZwg!.createdAt.toISOString() : rbzRate!.retrievedAt.toISOString();
+      const usdRateSource = useStored ? String(storedUsdZwg!.source || 'RBZ_ASK') : 'RBZ_ASK';
 
       let createdByUser = filters.userId
         ? await prisma.user.findUnique({
@@ -1194,6 +1197,7 @@ export class MultiCurrencyService {
         fromCurrencyId: string;
         toCurrencyId: string;
         rate: string;
+        source?: string;
         fromCurrency: { id: string; code: string; name: string; symbol: string };
         toCurrency: { id: string; code: string; name: string; symbol: string };
         rateDerivation?: string;
@@ -1201,6 +1205,8 @@ export class MultiCurrencyService {
         id: randomUUID(),
         date: effectiveDate.toISOString(),
         rate: partial.rate,
+        rateBasis: "ASK" as const,
+        source: partial.source || usdRateSource,
         isActive: true,
         createdById: createdByUser.id,
         createdAt: createdAtIso,
@@ -1219,6 +1225,7 @@ export class MultiCurrencyService {
           fromCurrencyId: usdCur.id,
           toCurrencyId: zwgCur.id,
           rate: String(usdZwg),
+          source: usdRateSource,
           fromCurrency: { id: usdCur.id, code: usdCur.code, name: usdCur.name, symbol: usdCur.symbol },
           toCurrency: { id: zwgCur.id, code: zwgCur.code, name: zwgCur.name, symbol: zwgCur.symbol }
         })
@@ -1233,6 +1240,7 @@ export class MultiCurrencyService {
             fromCurrencyId: zwgCur.id,
             toCurrencyId: zarCur.id,
             rate: String(zarPerZwg),
+            source: 'ZIMRATE_ASK',
             fromCurrency: {
               id: zwgCur.id,
               code: zwgCur.code,
@@ -1254,6 +1262,7 @@ export class MultiCurrencyService {
             fromCurrencyId: usdCur.id,
             toCurrencyId: zarCur.id,
             rate: String(zarPerUsd),
+            source: 'RBZ_ASK+ZIMRATE_ASK',
             fromCurrency: { id: usdCur.id, code: usdCur.code, name: usdCur.name, symbol: usdCur.symbol },
             toCurrency: {
               id: zarCur.id,
@@ -1261,7 +1270,7 @@ export class MultiCurrencyService {
               name: zarCur.name,
               symbol: zarCur.symbol
             },
-            rateDerivation: 'USD/ZAR = (USD/ZWG) / (ZWG per ZAR) using Zimrate ZAR/ZWG (or inverse ZWG/ZAR)'
+            rateDerivation: 'USD/ZAR = RBZ USD/ZWG ASK RATE divided by the Zimrate ZWG-per-ZAR ask quote'
           })
         );
       } else if (zwgPerZarInfo && !zarCur) {
@@ -1417,7 +1426,7 @@ export class MultiCurrencyService {
       const updatedExchangeRate = await prisma.exchangeRate.update({
         where: { id: exchangeRateId },
         data: {
-          ...(updates.rate && { rate: new Decimal(updates.rate) }),
+          ...(updates.rate && { rate: new Decimal(updates.rate), source: "MANUAL_ASK" }),
           ...(updates.isActive !== undefined && { isActive: updates.isActive })
         },
         include: {
@@ -1640,12 +1649,7 @@ export class MultiCurrencyService {
   ): Promise<ForexGainLoss> {
     try {
       // Get or create forex gain/loss account
-      let forexAccount = await prisma.chartOfAccounts.findFirst({
-        where: {
-          accountName: { contains: 'Foreign Exchange' },
-          isActive: true
-        }
-      });
+      let forexAccount: any = (await MultiCurrencyService.resolveRealisedFxAccounts()).gain; // realised FX, never 4050 Unrealized
 
       if (!forexAccount) {
         // Create forex account if it doesn't exist

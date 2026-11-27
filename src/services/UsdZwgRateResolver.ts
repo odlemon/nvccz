@@ -5,6 +5,8 @@ import {
   type ZimrateRatesPayload,
   type ZimrateUsdZwgRow
 } from './ZimrateRateService';
+import { fetchRbzUsdZwgAsk, type RbzUsdZwgAsk } from './RbzExchangeRateService';
+import { ACCOUNTING_ASK_SOURCES } from '../config/accountingRateBasis';
 
 /**
  * Live Zimrate first. When `UAT_ZIMRATE_FALLBACK=1`, on failure builds a minimal payload from the last
@@ -143,10 +145,30 @@ export async function resolveUsdZwgWithSource(client: PrismaClient): Promise<Usd
   return null;
 }
 
+export type UsdZwgAskResolved = {
+  source: 'rbz';
+  row: RbzUsdZwgAsk;
+  rate: number;
+  rateBasis: 'ASK';
+};
+
+/** Accounting-only USD/ZiG rate. Uses the exact ASK RATE published by RBZ, never a calculated midpoint or third-party fallback. */
+export async function resolveUsdZwgAskWithSource(): Promise<UsdZwgAskResolved | null> {
+  try {
+    const row = await fetchRbzUsdZwgAsk();
+    return { source: 'rbz', row, rate: row.rate, rateBasis: 'ASK' };
+  } catch (e) {
+    const error = e as any;
+    console.warn('[UsdZwgRateResolver] Official RBZ USD/ZWG ASK unavailable for Accounting:', error?.message || 'source unavailable');
+  }
+  return null;
+}
+
 // Short-lived cache so bulk operations (e.g. backfill) don't hammer Zimrate on every DB write
 let _cachedAvg: { value: number; expiresAt: number } | null = null;
 /** Separate cache for consolidated reports (live-first path) so middleware DB-first cache stays independent. */
 let _cachedConsolidatedUsdZwg: { value: number; expiresAt: number } | null = null;
+let _cachedAccountingAsk: { value: number; expiresAt: number } | null = null;
 const RATE_CACHE_TTL_MS = 60_000;
 
 /**
@@ -183,8 +205,93 @@ export async function resolveUsdZwgAvgForConsolidatedReport(client: PrismaClient
   return value;
 }
 
+export type StoredAccountingAskDetail = { rate: number; rateDate: Date; source: string | null; capturedAt: Date | null };
+
+/** Latest stored ask-basis USD/ZiG rate on or before a date, with the date and source of the row that supplied it. */
+export async function readStoredAccountingAskDetail(client: PrismaClient, asOf?: Date | string | null): Promise<StoredAccountingAskDetail | null> {
+  try {
+    const currencies = await client.currency.findMany({
+      where: { isActive: true, code: { in: ["USD", "ZWG", "ZIG", "ZWL"] } },
+      select: { id: true, code: true },
+    });
+    const usd = currencies.find((currency) => currency.code.toUpperCase() === "USD");
+    const local = ["ZWG", "ZIG", "ZWL"].map((code) => currencies.find((currency) => currency.code.toUpperCase() === code)).find(Boolean);
+    if (!usd || !local) return null;
+
+    const allowed = { source: { in: ACCOUNTING_ASK_SOURCES }, isActive: true, date: { lte: asOf && !Number.isNaN(new Date(asOf).getTime()) ? new Date(new Date(asOf).setUTCHours(23, 59, 59, 999)) : new Date() } };
+    const direct = await client.exchangeRate.findFirst({ where: { ...allowed, fromCurrencyId: usd.id, toCurrencyId: local.id }, orderBy: { date: "desc" } });
+    const directRate = Number(direct?.rate);
+    if (direct && Number.isFinite(directRate) && directRate > 0) {
+      return { rate: directRate, rateDate: direct.date, source: (direct as any).source ?? null, capturedAt: (direct as any).createdAt ?? null };
+    }
+
+    const inverse = await client.exchangeRate.findFirst({ where: { ...allowed, fromCurrencyId: local.id, toCurrencyId: usd.id }, orderBy: { date: "desc" } });
+    const inverseRate = Number(inverse?.rate);
+    if (inverse && Number.isFinite(inverseRate) && inverseRate > 0) {
+      return { rate: 1 / inverseRate, rateDate: inverse.date, source: (inverse as any).source ?? null, capturedAt: (inverse as any).createdAt ?? null };
+    }
+    return null;
+  } catch (e) {
+    console.warn("[UsdZwgRateResolver] Stored Accounting USD/ZWG ask-rate lookup failed; will try RBZ", (e as any)?.message || "database unavailable");
+    return null;
+  }
+}
+
+/** Read the latest stored ask-basis USD/ZiG rate for Accounting before consulting RBZ for an initial rate. */
+/**
+ * Default rate for a new invoice: the latest active stored USD/ZiG rate on or before the invoice date, whatever recorded it
+ * (the RBZ/Zimrate ask jobs, a manual ask entry, or the configured rate feed — source URL), so a newer feed rate is not
+ * skipped in favour of an older ask row. Only rows explicitly recorded on another basis (mid/average/bid) are left out.
+ * Falls back to the ask-only lookup when no such row exists.
+ */
+const NON_ASK_BASIS = /(_MID|_AVG|_BID|^RBZ_AVG$)/i;
+export async function readLatestUsdZwgOnOrBefore(client: PrismaClient, asOf?: Date | string | null): Promise<number | null> {
+  try {
+    const currencies = await client.currency.findMany({ where: { isActive: true, code: { in: ["USD", "ZWG", "ZIG", "ZWL"] } }, select: { id: true, code: true } });
+    const usd = currencies.find((c) => c.code.toUpperCase() === "USD");
+    const local = ["ZWG", "ZIG", "ZWL"].map((code) => currencies.find((c) => c.code.toUpperCase() === code)).find(Boolean);
+    if (!usd || !local) return null;
+    const at = asOf && !Number.isNaN(new Date(asOf).getTime()) ? new Date(new Date(asOf).setUTCHours(23, 59, 59, 999)) : new Date();
+    const rows = await client.exchangeRate.findMany({
+      where: { isActive: true, date: { lte: at }, OR: [{ fromCurrencyId: usd.id, toCurrencyId: local.id }, { fromCurrencyId: local.id, toCurrencyId: usd.id }] },
+      orderBy: [{ date: "desc" }, { createdAt: "desc" }],
+      take: 20,
+    });
+    const row = rows.find((r: any) => !NON_ASK_BASIS.test(String(r.source || "")) && Number(r.rate) > 0);
+    if (!row) return readStoredAccountingAsk(client, asOf);
+    const isDirect = row.fromCurrencyId === usd.id;
+    // a same-date direct and inverse pair: prefer the direct row
+    const sameDayDirect = !isDirect ? rows.find((r: any) => r.fromCurrencyId === usd.id && +new Date(r.date) === +new Date(row.date) && !NON_ASK_BASIS.test(String(r.source || "")) && Number(r.rate) > 0) : null;
+    if (sameDayDirect) return Number(sameDayDirect.rate);
+    return isDirect ? Number(row.rate) : 1 / Number(row.rate);
+  } catch (e) {
+    return readStoredAccountingAsk(client, asOf);
+  }
+}
+
+export async function readStoredAccountingAsk(client: PrismaClient, asOf?: Date | string | null): Promise<number | null> {
+  return (await readStoredAccountingAskDetail(client, asOf))?.rate ?? null;
+}
+
+/** RBZ-published ASK RATE for Accounting transaction snapshots and Accounting reports only. */
+export async function resolveUsdZwgAskForAccounting(client?: PrismaClient): Promise<number | null> {
+  if (client) {
+    const stored = await readStoredAccountingAsk(client);
+    if (stored != null) {
+      _cachedAccountingAsk = { value: stored, expiresAt: Date.now() + RATE_CACHE_TTL_MS };
+      return stored;
+    }
+  }
+  if (_cachedAccountingAsk && Date.now() < _cachedAccountingAsk.expiresAt) return _cachedAccountingAsk.value;
+  const resolved = await resolveUsdZwgAskWithSource();
+  if (!resolved || !Number.isFinite(resolved.rate) || resolved.rate <= 0) return null;
+  _cachedAccountingAsk = { value: resolved.rate, expiresAt: Date.now() + RATE_CACHE_TTL_MS };
+  return resolved.rate;
+}
+
 /** Force-invalidate the rate cache (call after manual rate updates). */
 export function invalidateUsdZwgRateCache(): void {
   _cachedAvg = null;
   _cachedConsolidatedUsdZwg = null;
+  _cachedAccountingAsk = null;
 }

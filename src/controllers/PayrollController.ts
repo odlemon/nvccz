@@ -3059,17 +3059,16 @@ export class PayrollController {
         });
       }
 
-      if (!paymentDate) {
-        return res.status(400).json({
-          success: false,
-          message: 'Payment date is required'
-        });
+      // the payment date defaults to today; a given date must be a real date (locked periods are refused by the service)
+      const when = paymentDate ? parseDate(paymentDate) : new Date();
+      if (Number.isNaN(when.getTime())) {
+        return res.status(400).json({ success: false, message: 'Payment date is not a valid date.' });
       }
 
       const result = await PayrollService.processPayrollPayment(
         payrollRunId,
         bankId,
-        parseDate(paymentDate),
+        when,
         createdById
       );
 
@@ -3088,7 +3087,7 @@ export class PayrollController {
       }
       // Business-rule refusals (bank reconciled up to the date, run not completed, bank without a GL account) were
       // returned as a 500 "Failed to process payroll payment", hiding the reason the user can act on.
-      if (error instanceof Error && /is reconciled up to|must be completed|not found|no linked GL|closed period|period is (closed|locked)/i.test(error.message)) {
+      if (error instanceof Error && ((error as any).statusCode === 400 || /is reconciled up to|must be completed|not found|no linked GL|closed period|period is (closed|locked)|locked|closed/i.test(error.message))) {
         return res.status(400).json({ success: false, message: error.message });
       }
       res.status(500).json({
