@@ -48,6 +48,16 @@ function parseSectionBlendMode(req: Request, mergeBody: boolean): "penalise" | "
   return "redistribute";
 }
 
+/**
+ * Opt-in "no contract" answer for dashboard preloads: with `?ifMissing=empty`, a GET whose only failure is a 404
+ * (no active contract / unknown department) returns 200 { data: null, message: <reason> } instead, so pages that
+ * preload many scorecards do not fill the console with 404s. Without the flag the 404 contract is unchanged.
+ */
+function missingAsEmpty(req: Request, res: Response, statusCode: number, message: string): Response | null {
+  if (statusCode !== 404 || req.method !== "GET" || String((req.query || {}).ifMissing || "") !== "empty") return null;
+  return ResponseHelper.success(res, message || "No active performance contract for this period.", null);
+}
+
 function statusForEmployeeScorecardError(message: string): number {
   const m = String(message || "").toLowerCase();
   if (m.includes("access denied")) return 403;
@@ -228,6 +238,25 @@ function statusForCEOScorecardError(message: string): number {
 }
 
 export class PerformanceScorecardController {
+  static async listEmployeesForScorecardSelector(req: Request, res: Response) {
+    try {
+      const employees = await PerformanceScorecardService.listEmployeesForScorecardSelector();
+      const actor = await perfActor(req.user);
+      if (!actor.org) {
+        const allowed = await Promise.all(employees.map((employee: any) => personInScope(actor, employee.id)));
+        return ResponseHelper.success(
+          res,
+          "Active employees available for scorecards",
+          employees.filter((employee: any, index: number) => allowed[index] && employee.id !== actor.id)
+        );
+      }
+      return ResponseHelper.success(res, "Active employees available for scorecards", employees);
+    } catch (error: any) {
+      console.error("Error listing scorecard employees:", error);
+      return ResponseHelper.error(res, error.message || "Failed to list employees", undefined, 500);
+    }
+  }
+
   /**
    * Employees with an EMPLOYEE performance contract for the period (excludes CEO).
    * Query: periodStart, periodEnd, periodLabel — same as other scorecard routes.
@@ -273,6 +302,8 @@ export class PerformanceScorecardController {
     } catch (error: any) {
       console.error("Error getting user scorecard:", error);
       const statusCode = statusForEmployeeScorecardError(error.message);
+      const empty = missingAsEmpty(req, res, statusCode, error.message);
+      if (empty) return empty;
       return ResponseHelper.error(res, error.message || "Failed to get user scorecard", undefined, statusCode);
     }
   }
@@ -329,6 +360,8 @@ export class PerformanceScorecardController {
     } catch (error: any) {
       console.error("Error getting department scorecard:", error);
       const statusCode = statusForDepartmentScorecardError(error.message);
+      const empty = missingAsEmpty(req, res, statusCode, error.message);
+      if (empty) return empty;
       return ResponseHelper.error(res, error.message || "Failed to get department scorecard", undefined, statusCode);
     }
   }
@@ -367,6 +400,8 @@ export class PerformanceScorecardController {
     } catch (error: any) {
       console.error("Error getting department scorecard by id:", error);
       const statusCode = statusForDepartmentScorecardError(error.message);
+      const empty = missingAsEmpty(req, res, statusCode, error.message);
+      if (empty) return empty;
       return ResponseHelper.error(res, error.message || "Failed to get department scorecard", undefined, statusCode);
     }
   }
@@ -542,10 +577,10 @@ export class PerformanceScorecardController {
       console.error("Error getting CEO scorecard:", error);
       const msg = error.message || "";
       if (msg === CEO_CONTRACT_NOT_FOUND_MESSAGE) {
-        return ResponseHelper.error(res, msg, "CEO_CONTRACT_NOT_FOUND", 404);
+        return missingAsEmpty(req, res, 404, msg) || ResponseHelper.error(res, msg, "CEO_CONTRACT_NOT_FOUND", 404);
       }
       const statusCode = statusForCEOScorecardError(msg);
-      return ResponseHelper.error(res, msg || "Failed to get CEO scorecard", undefined, statusCode);
+      return missingAsEmpty(req, res, statusCode, msg) || ResponseHelper.error(res, msg || "Failed to get CEO scorecard", undefined, statusCode);
     }
   }
 
@@ -590,6 +625,8 @@ export class PerformanceScorecardController {
         return ResponseHelper.error(res, "Access denied", undefined, 403, { code: "FORBIDDEN" });
       }
       if (msg === BOARD_CONTRACT_NOT_FOUND_MESSAGE) {
+        const empty = missingAsEmpty(req, res, 404, msg);
+        if (empty) return empty;
         return ResponseHelper.error(res, msg, "BOARD_CONTRACT_NOT_FOUND", 404, {
           code: "BOARD_CONTRACT_NOT_FOUND"
         });
