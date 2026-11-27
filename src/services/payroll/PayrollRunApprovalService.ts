@@ -64,8 +64,11 @@ export class PayrollRunApprovalService {
   static async reject(payrollRunId: string, checkerUserId: string, reason?: string) {
     const run = await prisma.payrollRun.findUnique({ where: { id: payrollRunId } });
     if (!run) throw new Error("Payroll run not found");
-    if (run.status !== "PENDING_APPROVAL") {
-      throw new Error("Payroll run is not pending approval");
+    // An approved run that has not posted can be sent back too (UAT PAY-BNK-015): when its
+    // inputs change after approval, the checker must be able to return it to the maker.
+    const approvedNotPosted = ["APPROVED", "FAILED"].includes(String(run.status)) && run.approvalStatus === "APPROVED" && !run.journalEntryId;
+    if (run.status !== "PENDING_APPROVAL" && !approvedNotPosted) {
+      throw new Error("Payroll run is not pending approval, and an approved run can only be sent back before it is processed");
     }
     if (run.submittedById === checkerUserId) {
       const bypass = await isPrivilegedCheckerUserId(checkerUserId);

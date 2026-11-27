@@ -103,7 +103,8 @@ export class PayslipDocumentService {
       grossPay: Number(payslip.grossPay || 0),
       totalDeductions: Number(payslip.totalDeductions || 0),
       netPay: Number(payslip.netPay || 0),
-      basicSalary: payslip.employee.basicSalary ? Number(payslip.employee.basicSalary) : null,
+      // The run's own basic (UAT PAY-SAL-002), not today's salary, so old payslips stay true.
+      basicSalary: employeePayroll?.basicSalary != null ? Number(employeePayroll.basicSalary) : payslip.employee.basicSalary ? Number(payslip.employee.basicSalary) : null,
       allowances,
       deductions,
       employerContributions,

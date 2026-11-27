@@ -181,7 +181,8 @@ export async function buildPayslipPdfBuffer(params: {
       .map((a) => ({ label: a.name, amount: `${ccy} ${fmtMoney(Number(a.amount || 0))}` }));
 
     const earningsRows: Array<{ label: string; amount: string }> = [];
-    if (!currencyLegs.length && params.basicSalary !== null && params.basicSalary !== undefined) {
+    // Basic is itemised alongside allowances so the earnings reconcile to gross (UAT PAY-SAL-002).
+    if (params.basicSalary !== null && params.basicSalary !== undefined && Number(params.basicSalary) !== 0) {
       earningsRows.push({ label: "Basic salary", amount: `${ccy} ${fmtMoney(Number(params.basicSalary))}` });
     }
     earningsRows.push(...allowanceRows);

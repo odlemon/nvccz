@@ -42,7 +42,7 @@ export class PayrollAuditService {
         `INSERT INTO payroll_audit_events
            (id, occurred_at, actor_user_id, actor_name, actor_role, action,
             event_class, entity_type, entity_id, entity_label, detail)
-         VALUES (?, NOW(3), ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, UTC_TIMESTAMP(3), ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         randomUUID(),
         input.actor?.id ?? null,
         actorName,

@@ -596,6 +596,8 @@ export class PayrollService {
     payrollRunId: string,
     createdById: string
   ): Promise<void> {
+    // Only the request that claimed the run may mark it FAILED (UAT PAY-RUN-014).
+    let claimedHere = false;
     try {
       const payrollRun = await prisma.payrollRun.findUnique({
         where: { id: payrollRunId },
@@ -664,7 +666,22 @@ export class PayrollService {
       );
       const missingSalary = periodEmployees.filter((employee) => new Decimal(employee.basicSalary?.toString() || '0').lte(0));
       if (missingSalary.length) {
-        throw new Error(`Cannot process ${payGroup.name}: ${missingSalary.map((employee) => employee.employeeNumber).join(', ')} have no configured basic salary.`);
+        throw new Error(`Cannot process ${payGroup.name}: ${missingSalary.map((employee) => employee.employeeNumber).join(', ')} ${missingSalary.length === 1 ? 'has' : 'have'} no basic salary above zero. Set the salary, or remove the employee from this pay group for the period.`);
+      }
+      // Bank details changed after approval would redirect pay the checker never saw (UAT PAY-BNK-015).
+      if (payrollRun.approvedAt && periodEmployees.length) {
+        const ids = periodEmployees.map((employee) => employee.id);
+        const changed: any[] = await prisma.$queryRawUnsafe(
+          `SELECT DISTINCT entity_label AS employeeNumber FROM payroll_audit_events
+            WHERE action = 'EMPLOYEE_PROFILE_UPDATED' AND entity_type = 'payroll_employee'
+              AND entity_id IN (${ids.map(() => '?').join(',')}) AND occurred_at > ?
+              AND (detail LIKE '%Account number %' OR detail LIKE '%Bank %→%' OR detail LIKE '%Branch code %')`,
+          ...ids,
+          payrollRun.approvedAt,
+        );
+        if (changed.length) {
+          throw new Error(`Cannot process ${payGroup.name}: bank details for ${changed.map((row) => row.employeeNumber).join(', ')} changed after this run was approved. Reject and re-submit the run so the checker approves the new account.`);
+        }
       }
       const enabledCurrencies = new Set(
         (payGroup.currencies?.length ? payGroup.currencies.map((currency) => String(currency.currencyCode).toUpperCase()) : [String(payGroup.currencyCode).toUpperCase()])
@@ -740,6 +757,7 @@ export class PayrollService {
         err.notClaimed = true;
         throw err;
       }
+      claimedHere = true;
 
       const employees = eligibleEmployees;
 
@@ -944,6 +962,13 @@ export class PayrollService {
     } catch (error) {
       // A request that lost the claim must not mark FAILED the run another request is finalising.
       if ((error as any)?.notClaimed) throw error;
+      if (!claimedHere) throw error;
+      if ((error as any)?.code === 'P2002' && String((error as any)?.meta?.target || '').includes('employee_payrolls')) {
+        // Another request is writing this run's results: never mark FAILED underneath it.
+        const err: any = new Error('This payroll run is already being finalised by another request. Refresh to see its status.');
+        err.notClaimed = true;
+        throw err;
+      }
       const run = await prisma.payrollRun.findUnique({ where: { id: payrollRunId } });
       if (run?.status === 'PROCESSING') {
         await prisma.payrollRun.update({
@@ -1263,9 +1288,21 @@ export class PayrollService {
         basicPayAccountId,
         (expenses.get(basicPayAccountId) || new Decimal(0))
           .add(totalGrossPay.sub(mappedEarnings))
-          .add(totalSDL)
-          .add(totalEmployerNSSA)
       );
+      // Employer costs get their own labelled lines so they are never mistaken for gross pay (UAT PAY-INT-003).
+      // An active "Employer Payroll Contributions" account (5020 in the standard chart) when the chart has it;
+      // otherwise the basic-pay expense account. Matched by name, not number: client charts reuse 5020
+      // (NVCCZ prod: 5020 = Board Sitting Fees), and employer costs must never land there.
+      const employerCostAccount = await prisma.chartOfAccounts.findFirst({
+        where: { accountName: 'Employer Payroll Contributions', isActive: true },
+        orderBy: { accountNo: 'asc' },
+        select: { id: true },
+      });
+      const employerCostAccountId = employerCostAccount?.id || basicPayAccountId;
+      const employerCosts: Array<{ amount: Decimal; description: string }> = [
+        { amount: totalEmployerNSSA, description: `Employer NSSA contribution: ${payrollRun.payPeriod}` },
+        { amount: totalSDL, description: `Employer SDL: ${payrollRun.payPeriod}` },
+      ];
 
       const configuredTypes = await prisma.deductionTypes.findMany({
         where: { isActive: true, glAccountId: { not: null }, effectiveDate: { lte: payrollRun.endDate }, OR: [{ endDate: null }, { endDate: { gte: payrollRun.endDate } }] },
@@ -1293,12 +1330,17 @@ export class PayrollService {
         liabilities.set(accountId, (liabilities.get(accountId) || new Decimal(0)).add(part.amount));
       }
       if (otherLines.sub(totalOther).abs().gt(0.05)) throw new Error('Payroll deduction detail does not reconcile to the currency legs. No journal was posted.');
-      const accountIds = [...new Set([...expenses.keys(), ...liabilities.keys(), ...loanReceivables.keys()])];
+      const accountIds = [...new Set([...expenses.keys(), basicPayAccountId, employerCostAccountId, ...liabilities.keys(), ...loanReceivables.keys()])];
       const accounts = await prisma.chartOfAccounts.findMany({ where: { id: { in: accountIds }, isActive: true }, select: { id: true, accountType: true } });
       const accountTypes = new Map(accounts.map((account) => [account.id, String(account.accountType).toLowerCase()]));
       for (const [accountId, amount] of expenses) {
         if (!accountTypes.get(accountId)?.includes('expense')) throw new Error('A mapped payroll expense account is missing, inactive or not an expense account.');
         if (amount.gt(0)) plannedLines.push({ chartOfAccountId: accountId, debitAmount: amount, creditAmount: new Decimal(0), description: `Payroll expense: ${payrollRun.payPeriod}` });
+      }
+      for (const cost of employerCosts) {
+        if (!cost.amount.gt(0)) continue;
+        if (!accountTypes.get(employerCostAccountId)?.includes('expense')) throw new Error('The employer payroll contributions account is missing, inactive or not an expense account.');
+        plannedLines.push({ chartOfAccountId: employerCostAccountId, debitAmount: cost.amount, creditAmount: new Decimal(0), description: cost.description });
       }
 
       const creditLine = (accountId: string, amount: Decimal, description: string) => {
@@ -1948,7 +1990,8 @@ export class PayrollService {
         grossPay: Number(payslip.grossPay || 0),
         totalDeductions: Number(payslip.totalDeductions || 0),
         netPay: Number(payslip.netPay || 0),
-        basicSalary: payslip.employee.basicSalary ? Number(payslip.employee.basicSalary) : null,
+        // The run's own basic (UAT PAY-SAL-002), not today's salary, so old payslips stay true.
+      basicSalary: employeePayroll?.basicSalary != null ? Number(employeePayroll.basicSalary) : payslip.employee.basicSalary ? Number(payslip.employee.basicSalary) : null,
         allowances,
         deductions,
         employerContributions,
