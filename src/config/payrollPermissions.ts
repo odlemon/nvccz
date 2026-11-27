@@ -66,6 +66,14 @@ export const PAYROLL_PERMISSIONS = {
 
   onboardingView: "payroll.onboarding.view",
   onboardingManage: "payroll.onboarding.manage",
+
+  // Payroll bank file (salary payment instruction file). Separate from runs.release on purpose:
+  // the file carries every employee's account number, so who may configure the layout, who may
+  // generate it and who may take the file away are each their own grant.
+  bankFileView: "payroll.bankfile.view",
+  bankFileManage: "payroll.bankfile.manage",
+  bankFileGenerate: "payroll.bankfile.generate",
+  bankFileDownload: "payroll.bankfile.download",
 } as const
 
 export type PayrollPermission =
@@ -88,8 +96,10 @@ export const PAYROLL_ROLE_GRANTS: Record<string, string[]> = {
   "System Administrator": ALL_PAYROLL_PERMISSIONS,
   "Super Admin": ALL_PAYROLL_PERMISSIONS,
   admin: ALL_PAYROLL_PERMISSIONS,
-  // Employee records, statutory controls, and payroll output distribution.
-  // Approval remains with a separate platform administrator for maker-checker.
+  // Employee records, payroll configuration (pay calendar, earnings and deduction
+  // components, bank file templates, inputs, leave), statutory controls, and payroll output
+  // distribution. The client UAT pack (PAY-SET/SAL/DED/FX) has this role own configuration.
+  // Approval remains with a separate approver for maker-checker: no runs.approve here.
   "Payroll Administrator": [
     P.dashboardView,
     P.employeesView,
@@ -97,21 +107,70 @@ export const PAYROLL_ROLE_GRANTS: Record<string, string[]> = {
     P.runsView,
     P.runsManage,
     P.runsRelease,
+    P.componentsView,
+    P.componentsManage,
+    P.calendarView,
+    P.calendarManage,
+    P.settingsView,
+    P.settingsManage,
+    P.inputsView,
+    P.inputsManage,
+    P.exceptionsView,
+    P.exceptionsManage,
+    P.leaveView,
+    P.leaveManage,
+    P.vaultView,
+    P.vaultManage,
+    P.onboardingView,
+    P.onboardingManage,
     P.taxView,
     P.taxManage,
     P.reportsView,
     P.reportsManage,
+    P.auditView,
+    P.bankFileView,
+    P.bankFileManage,
+    P.bankFileGenerate,
+    P.bankFileDownload,
   ],
 
-  // Defines salary structures and initiates payroll; cannot approve or release.
+  // Defines salary structures and is the independent run approver (UAT PAY-RUN-006).
+  // Cannot release. Approval of a run they prepared or submitted is refused by
+  // PayrollRunApprovalService, so maker-checker holds even with runs.manage.
   "Payroll Manager": [
     P.dashboardView,
     P.employeesView,
     P.runsView,
     P.runsManage,
+    P.runsApprove,
     P.componentsView,
     P.componentsManage,
     P.calendarView,
+    P.bankFileView,
+    P.bankFileManage,
+    P.bankFileGenerate,
+    P.bankFileDownload,
+  ],
+
+  // Standing maker access for Finance Assistants (replaces ad-hoc temporary roles).
+  // Prepares and edits runs and their inputs and can read the supporting data, but holds
+  // NEITHER runs.approve (checker) NOR runs.release, so a Finance Assistant can never
+  // approve or release a run they prepared. Can generate and download the bank file of an
+  // approved run (bank files are only issued from approved runs). No access, settings or
+  // employee-record management.
+  "Finance Assistant": [
+    P.dashboardView,
+    P.employeesView,
+    P.runsView,
+    P.runsManage,
+    P.componentsView,
+    P.calendarView,
+    P.inputsView,
+    P.inputsManage,
+    P.reportsView,
+    P.bankFileView,
+    P.bankFileGenerate,
+    P.bankFileDownload,
   ],
 
   // Generates the statutory outputs required by HR (P4 and NSSA schedules).

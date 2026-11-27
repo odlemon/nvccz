@@ -1,5 +1,6 @@
 // @ts-nocheck
 import { prisma } from "../../utils/database";
+import { PayrollAuditService } from "./PayrollAuditService";
 
 const db = () => prisma as any;
 
@@ -120,11 +121,34 @@ export class PayrollInputService {
     payrollRunId?: string | null;
     uploadedById?: string | null;
     rows: Array<Record<string, unknown>>;
+    lateReason?: string | null;
+    actor?: any;
   }) {
     const periodLabel = String(params.periodLabel ?? "").trim();
     if (!periodLabel) throw bad("periodLabel is required");
     const incoming = Array.isArray(params.rows) ? params.rows : [];
     if (!incoming.length) throw bad("At least one input row is required");
+
+    // Input cut-off (PAY-SET-003). Once the period's cut-off has passed, a submission is refused
+    // unless it carries a late-input reason; an accepted late submission is recorded in the
+    // payroll audit trail with its date, user and reason. A locked or paid period takes no
+    // input at all — it has to be reopened first (PAY-SET-006).
+    const periods = await db().payrollCalendarPeriod.findMany({
+      where: { periodLabel },
+      include: { payGroup: { select: { name: true } } },
+    });
+    const closed = periods.find((p: any) => ["LOCKED", "PAID"].includes(String(p.status).toUpperCase()));
+    if (closed) {
+      throw bad(`${periodLabel} is ${String(closed.status).toLowerCase()} for ${closed.payGroup?.name ?? "its pay group"}. Reopen the period before adding inputs.`, 409);
+    }
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const late = periods.find((p: any) => p.cutoffDate && new Date(p.cutoffDate) < today);
+    const lateReason = String(params.lateReason ?? "").trim();
+    if (late && !lateReason) {
+      const cut = new Date(late.cutoffDate).toISOString().slice(0, 10);
+      throw bad(`The input cut-off for ${periodLabel} was ${cut}. A late input needs a reason, which is recorded for review.`, 409);
+    }
 
     const numbers = incoming
       .map((r) => (r.employeeNumber == null ? "" : String(r.employeeNumber).trim()))
@@ -176,6 +200,17 @@ export class PayrollInputService {
         rows: { create: prepared },
       },
     });
+    if (late) {
+      await PayrollAuditService.record({
+        action: "Late input accepted after cut-off",
+        eventClass: "Sensitive",
+        entityType: "PayrollInputBatch",
+        entityId: batch.id,
+        entityLabel: `${batch.reference} · ${periodLabel}`,
+        detail: `Cut-off ${new Date(late.cutoffDate).toISOString().slice(0, 10)}; submitted ${new Date().toISOString().slice(0, 10)}; status ${errorRows ? "DRAFT" : "VALIDATED"}. Reason: ${lateReason}`,
+        actor: params.actor,
+      });
+    }
     return this.getBatch(batch.id);
   }
 
@@ -236,8 +271,21 @@ export class PayrollCalendarService {
   static async listGroups() {
     const groups = await db().payrollPayGroup.findMany({
       orderBy: { name: "asc" },
-      include: { periods: { orderBy: { periodStart: "desc" } }, currencies: { orderBy: { currencyCode: "asc" } } },
+      include: {
+        periods: { orderBy: { periodStart: "desc" } },
+        currencies: { orderBy: { currencyCode: "asc" } },
+      },
     });
+    const groupIds = groups.map((group: any) => group.id);
+    const countRows: Array<{ payGroupId: string; employeeCount: bigint | number }> = groupIds.length
+      ? await db().$queryRawUnsafe(
+          `SELECT pay_group_id AS payGroupId, COUNT(*) AS employeeCount
+             FROM employees WHERE pay_group_id IN (${groupIds.map(() => "?").join(",")})
+            GROUP BY pay_group_id`,
+          ...groupIds,
+        )
+      : [];
+    const employeeCounts = new Map(countRows.map((row) => [row.payGroupId, Number(row.employeeCount) || 0]));
     const items = groups.map((g: any) => ({
       id: g.id,
       name: g.name,
@@ -247,6 +295,7 @@ export class PayrollCalendarService {
       currencyCode: g.currencyCode,
       currencyCodes: g.currencies?.length ? g.currencies.map((c: any) => c.currencyCode) : [g.currencyCode],
       isActive: g.isActive,
+      employeeCount: employeeCounts.get(g.id) ?? 0,
       periodCount: g.periods.length,
       openPeriods: g.periods.filter((p: any) => p.status === "OPEN").length,
       nextPayDate:
@@ -319,19 +368,55 @@ export class PayrollCalendarService {
     const g = await db().payrollPayGroup.findUnique({ where: { id: String(id) } });
     if (!g) throw bad("Pay group not found", 404);
     const data: Record<string, unknown> = {};
-    if (params.name != null) data.name = String(params.name).trim();
-    if (params.frequency != null) data.frequency = String(params.frequency).toUpperCase();
-    if (params.payDayOfMonth !== undefined) {
-      data.payDayOfMonth = params.payDayOfMonth == null ? null : Number(params.payDayOfMonth);
+    if (params.name != null) {
+      const name = String(params.name).trim();
+      if (!name) throw bad("name is required");
+      data.name = name;
     }
-    if (params.currencyCode != null) data.currencyCode = String(params.currencyCode).toUpperCase();
-    if (params.isActive != null) data.isActive = !!params.isActive;
+    if (params.frequency != null) {
+      const frequency = String(params.frequency).trim().toUpperCase();
+      if (!["MONTHLY", "FORTNIGHTLY", "WEEKLY"].includes(frequency)) {
+        throw bad("frequency must be MONTHLY, FORTNIGHTLY or WEEKLY");
+      }
+      data.frequency = frequency;
+    }
+    if (params.payDayOfMonth !== undefined) {
+      if (params.payDayOfMonth == null || params.payDayOfMonth === "") {
+        data.payDayOfMonth = null;
+      } else {
+        const payDay = Number(params.payDayOfMonth);
+        if (!Number.isInteger(payDay) || payDay < 1 || payDay > 31) {
+          throw bad("payDayOfMonth must be a whole day from 1 to 31");
+        }
+        data.payDayOfMonth = payDay;
+      }
+    }
+    const requestedCurrencies = Array.isArray(params.currencyCodes)
+      ? [...new Set(params.currencyCodes.map((value) => String(value).trim().toUpperCase()).filter(Boolean))]
+      : params.currencyCode != null
+        ? [String(params.currencyCode).trim().toUpperCase()]
+        : undefined;
+    if (requestedCurrencies !== undefined) {
+      if (!requestedCurrencies.length) throw bad("Choose at least one salary currency");
+      if (requestedCurrencies.some((currency) => !["USD", "ZIG"].includes(currency))) {
+        throw bad("Payroll currently supports USD and ZiG salary currencies");
+      }
+      data.currencyCode = requestedCurrencies[0];
+      data.currencies = {
+        deleteMany: {},
+        create: requestedCurrencies.map((currencyCode) => ({ currencyCode })),
+      };
+    }
+    if (params.isActive != null) {
+      if (typeof params.isActive !== "boolean") throw bad("isActive must be true or false");
+      data.isActive = params.isActive;
+    }
     if (!Object.keys(data).length) throw bad("Nothing to update");
     await db().payrollPayGroup.update({ where: { id: g.id }, data });
     return this.listGroups();
   }
 
-  static async upsertPeriod(payGroupId: string, params: Record<string, unknown>) {
+  static async upsertPeriod(payGroupId: string, params: Record<string, unknown>, actor?: any) {
     const g = await db().payrollPayGroup.findUnique({ where: { id: String(payGroupId) } });
     if (!g) throw bad("Pay group not found", 404);
     const periodLabel = String(params.periodLabel ?? "").trim();
@@ -346,17 +431,76 @@ export class PayrollCalendarService {
       throw bad(`status must be one of: ${[...PERIOD_STATUSES].join(", ")}`);
     }
 
-    const data = {
-      periodStart,
-      periodEnd,
-      cutoffDate: params.cutoffDate ? new Date(String(params.cutoffDate)) : null,
-      payDate: params.payDate ? new Date(String(params.payDate)) : null,
-      status,
-    };
+    const cutoffDate = params.cutoffDate ? new Date(String(params.cutoffDate)) : null;
+    const payDate = params.payDate ? new Date(String(params.payDate)) : null;
+    if (cutoffDate && Number.isNaN(cutoffDate.getTime())) throw bad("cutoffDate is not a valid date");
+    if (payDate && Number.isNaN(payDate.getTime())) throw bad("payDate is not a valid date");
+    if (cutoffDate && cutoffDate < periodStart) throw bad("Input cut-off cannot be before the period starts");
+    if (cutoffDate && payDate && cutoffDate > payDate) throw bad("Input cut-off cannot be after the pay date");
+    if (payDate && payDate < periodStart) throw bad("Pay date cannot be before the period starts");
+
+    const existing = await db().payrollCalendarPeriod.findUnique({
+      where: { payGroupId_periodLabel: { payGroupId: g.id, periodLabel } },
+    });
+
+    // The same dates under a second label is a duplicate period (PAY-SET-002), so any overlap
+    // with another period of this pay group is refused, naming the period it collides with.
+    const overlap = await db().payrollCalendarPeriod.findFirst({
+      where: {
+        payGroupId: g.id,
+        ...(existing ? { id: { not: existing.id } } : {}),
+        periodStart: { lte: periodEnd },
+        periodEnd: { gte: periodStart },
+      },
+    });
+    if (overlap) {
+      throw bad(`These dates overlap the existing period "${overlap.periodLabel}" in this pay group`, 409);
+    }
+
+    // Closed-period control (PAY-SET-006): a LOCKED or PAID period cannot be changed or reopened
+    // without a stated reason, and the reopen is written to the payroll audit trail.
+    const CLOSED = new Set(["LOCKED", "PAID"]);
+    const reopenReason = String(params.reopenReason ?? "").trim();
+    if (existing && CLOSED.has(String(existing.status).toUpperCase())) {
+      const changed =
+        status !== String(existing.status).toUpperCase() ||
+        +new Date(existing.periodStart) !== +periodStart ||
+        +new Date(existing.periodEnd) !== +periodEnd ||
+        +(existing.cutoffDate ? new Date(existing.cutoffDate) : 0) !== +(cutoffDate ?? 0) ||
+        +(existing.payDate ? new Date(existing.payDate) : 0) !== +(payDate ?? 0);
+      if (changed && !reopenReason) {
+        throw bad(
+          `${periodLabel} is ${String(existing.status).toLowerCase()}. Give a reason to reopen or change a closed period.`,
+          409,
+        );
+      }
+    }
+
+    const data = { periodStart, periodEnd, cutoffDate, payDate, status };
     await db().payrollCalendarPeriod.upsert({
       where: { payGroupId_periodLabel: { payGroupId: g.id, periodLabel } },
       create: { payGroupId: g.id, periodLabel, ...data },
       update: data,
+    });
+
+    const from = existing ? String(existing.status).toUpperCase() : null;
+    await PayrollAuditService.record({
+      action: !existing
+        ? "Pay period created"
+        : from && CLOSED.has(from) && !CLOSED.has(status)
+          ? "Closed pay period reopened"
+          : "Pay period changed",
+      eventClass: from && CLOSED.has(from) ? "Sensitive" : "Change",
+      entityType: "PayPeriod",
+      entityId: g.id,
+      entityLabel: `${g.name} · ${periodLabel}`,
+      detail: [
+        from ? `Status ${from} → ${status}` : `Status ${status}`,
+        reopenReason ? `Reason: ${reopenReason}` : null,
+      ]
+        .filter(Boolean)
+        .join(". "),
+      actor,
     });
     return this.listGroups();
   }

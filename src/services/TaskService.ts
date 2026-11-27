@@ -556,6 +556,92 @@ export interface HistoricalTaskEntryRequest {
   source?: string;
 }
 
+
+/**
+ * Due-diligence tasks belong to the deal team. Another analyst must not change them (UAT CFG-005 / DD-004).
+ * Allowed: the task team, its creator, admin/CEO/CIO roles, and Portfolio managers (deals approve/manage).
+ * Throws a 403-style error BEFORE any write.
+ */
+export async function assertDueDiligenceTaskWriteAccess(task: any, actorId?: string) {
+  if (!actorId || !task || !task.fromDueDiligence || !task.applicationId) return;
+  if (task.createdBy === actorId) return;
+  const team = Array.isArray(task.team) ? task.team.map(String) : (() => { try { return JSON.parse(String(task.team || "[]")).map(String); } catch { return []; } })();
+  if (team.includes(actorId)) return;
+  const actor: any = await prisma.user.findUnique({ where: { id: actorId }, include: { role: true } });
+  const roleName = String(actor?.role?.name || actor?.roleCode || "").trim().toLowerCase();
+  if (["admin", "super admin", "superadmin", "ceo", "cio"].includes(roleName)) return;
+  try {
+    const { RbacService } = await import("./RbacService");
+    const access: any = await RbacService.effectivePortfolio(actor);
+    if (access?.source === "protected-admin") return;
+    const p = access?.permissions || {};
+    if (p["portfolio.deals.approve"] === true || p["portfolio.deals.manage"] === true) return;
+  } catch {
+    /* fall through to deny */
+  }
+  try {
+    await prisma.auditLog.create({
+      data: {
+        userId: actorId,
+        action: "PORTFOLIO_DENIED",
+        entityType: "Application",
+        entityId: String(task.applicationId),
+        newValues: { label: "Action denied (due diligence task assigned to another analyst)", taskId: String(task.id), status: 403 },
+      },
+    });
+  } catch {
+    /* audit must never mask the denial */
+  }
+  const err: any = new Error("Access denied: this due diligence task is assigned to another analyst.");
+  err.statusCode = 403;
+  throw err;
+}
+
+/**
+ * Records who changed a due diligence task's owner or due date, with the old and new values, in the deal's activity trail.
+ * Never blocks the task update.
+ */
+async function recordDdTaskChange(before: any, after: any, actorId?: string) {
+  try {
+    if (!before?.fromDueDiligence || !before.applicationId) return;
+    const toIds = (t: any): string[] => (Array.isArray(t) ? t.map(String) : (() => { try { return JSON.parse(String(t || "[]")).map(String); } catch { return []; } })());
+    const fromTeam = toIds(before.team);
+    const toTeam = toIds(after?.team);
+    const fromDue = before.date ? new Date(before.date).toISOString().slice(0, 10) : null;
+    const toDue = after?.date ? new Date(after.date).toISOString().slice(0, 10) : null;
+    const teamChanged = fromTeam.slice().sort().join(",") !== toTeam.slice().sort().join(",");
+    const dueChanged = fromDue !== toDue;
+    // Stage E3: closing or reopening a due diligence task from the Performance module (My Work) must reach the deal trail too.
+    const fromStage = normaliseTaskStage(before.stage);
+    const toStage = normaliseTaskStage(after?.stage ?? before.stage);
+    const stageChanged = fromStage !== toStage;
+    if (!teamChanged && !dueChanged && !stageChanged) return;
+    const ids = Array.from(new Set([...fromTeam, ...toTeam]));
+    const users: any[] = ids.length ? await prisma.user.findMany({ where: { id: { in: ids } }, select: { id: true, firstName: true, lastName: true } }) : [];
+    const nameOf = (id: string) => {
+      const u = users.find((x) => x.id === id);
+      return u ? `${u.firstName || ""} ${u.lastName || ""}`.trim() : "Unknown user";
+    };
+    const owners = (arr: string[]) => (arr.length ? arr.map(nameOf).join(", ") : "Unassigned");
+    const parts: string[] = [];
+    if (teamChanged) parts.push(`Owner ${owners(fromTeam)} to ${owners(toTeam)}`);
+    if (dueChanged) parts.push(`Due ${fromDue || "none"} to ${toDue || "none"}`);
+    if (stageChanged) parts.push(`Status ${fromStage} to ${toStage}`);
+    const onlyStage = stageChanged && !teamChanged && !dueChanged;
+    await prisma.auditLog.create({
+      data: {
+        userId: actorId || null,
+        action: "PORTFOLIO_ACTIVITY",
+        entityType: "Application",
+        entityId: String(before.applicationId),
+        newValues: { label: onlyStage ? `Due diligence task ${toStage === "completed" ? "completed" : "status changed"}: ${before.title}` : `Due diligence task updated: ${before.title}`, taskId: String(before.id), trigger: parts.join("; "), method: "PUT", status: 200 },
+      },
+    });
+  } catch {
+    /* the activity trail must never block the update */
+  }
+}
+
 export class TaskService {
   // Create a new task
   static async createTask(request: CreateTaskRequest, createdBy: string) {
@@ -610,6 +696,12 @@ export class TaskService {
       }
       const hasLinkedGoal = Boolean(normalizedGoalId);
       // Linked project tasks should roll up to the goal by default (B.17 / Project Velocity); opt out with isPerformanceTask: false.
+      // UAT PM-02-004: a performance task must contribute to a goal; refuse an orphan instead of silently downgrading it.
+      if (request.isPerformanceTask === true && !hasLinkedGoal && !request.fromDueDiligence && !request.applicationId) {
+        const e: any = new Error("A performance task must be linked to a goal. Pick the goal this work contributes to.");
+        e.statusCode = 400;
+        throw e;
+      }
       const normalizedIsPerformanceTask = hasLinkedGoal ? request.isPerformanceTask !== false : false;
 
       const breakdownLogTag = "[performance-breakdown:individuals]";
@@ -798,6 +890,8 @@ export class TaskService {
         throw new Error("Task not found");
       }
 
+      await assertDueDiligenceTaskWriteAccess(existingTask, updatedByUserId);
+
       const beforeRedZone = isRedZoneTask(existingTask);
 
       // Validate KPI if provided
@@ -974,6 +1068,8 @@ export class TaskService {
         }
       });
 
+      await recordDdTaskChange(existingTask, updatedTask, updatedByUserId);
+
       // Any task linked to a performance goal rolls up on change (project milestones → department KPIs).
       if (updatedTask.goalId) {
         await this.updateLinkedGoalProgress(updatedTask.id);
@@ -1033,6 +1129,8 @@ export class TaskService {
         throw new Error("Task not found");
       }
 
+      await assertDueDiligenceTaskWriteAccess(task, updatedByUserId);
+
       const normalizedStage = normaliseTaskStage(stage);
       await FpaPlanningPmTaskBridge.guardPerformanceChange(id, { nextStage: normalizedStage });
 
@@ -1046,6 +1144,32 @@ export class TaskService {
         }
       }
 
+      // Stage C2: a pack task cannot be completed while a checklist item is still open (DD-003).
+      if (normaliseTaskStage(stage) === "completed" && task.fromDueDiligence && task.applicationId) {
+        const { isPackTask, readChecklist } = await import("./portfolio/ddChecklist");
+        if (isPackTask(task)) {
+          const open = readChecklist(task).filter((i: any) => !i.done);
+          if (open.length) {
+            const err: any = new Error(`Complete the checklist first: ${open.length} item${open.length === 1 ? "" : "s"} still open.`);
+            err.statusCode = 400;
+            throw err;
+          }
+        }
+      }
+
+      // UAT PM-07-007: reopening completed goal-linked work is a controlled change — the assigning manager
+      // (task creator) or HR/admin only, with a recorded reason, so goal progress history stays explainable.
+      let reopenActivity: any = null;
+      if (task.goalId && normaliseTaskStage(task.stage) === "completed" && normalizedStage !== "completed") {
+        const reason = String(achievements?.reopenReason ?? "").trim();
+        const actor = updatedByUserId ? await prisma.user.findUnique({ where: { id: updatedByUserId }, include: { role: true } }) : null;
+        const roleName = String(actor?.role?.name || "");
+        const approver = Boolean(actor) && (actor.id === task.createdBy || /^(admin|super admin|hr manager|ceo|system administrator)$/i.test(roleName) || /^(HEAD|HOD|DEPUTY)$/i.test(String(actor.departmentRole || "")));
+        if (!approver) { const e: any = new Error("Only the manager who assigned this task, or HR, can reopen completed goal-linked work."); e.statusCode = 403; throw e; }
+        if (reason.length < 10) { const e: any = new Error("Reopening a completed goal-linked task needs a reason of at least 10 characters."); e.statusCode = 400; throw e; }
+        reopenActivity = { type: "reopened", activity: `Task reopened from completed to ${normalizedStage}`, note: reason, userId: actor.id, timestamp: new Date().toISOString() };
+      }
+
       if (isTaskInOverdueState(task)) {
         throw new Error("The task is already overdue.");
       }
@@ -1057,7 +1181,8 @@ export class TaskService {
       
       let updateData: any = {
         stage: normalizedStage,
-        status: normalizedStage
+        status: normalizedStage,
+        ...(reopenActivity ? { activities: [...(Array.isArray(task.activities) ? task.activities : []), reopenActivity] } : {})
       };
 
       // Completed work should not stay flagged overdue / red-zone in API responses
@@ -1124,6 +1249,26 @@ export class TaskService {
 
       const actorId = updatedByUserId || task.createdBy;
       if (normaliseTaskStage(task.stage) !== normalizedStage) {
+        // Stage C12: a due diligence task completion or reopening appears in the deal's activity trail.
+        if (task.fromDueDiligence && task.applicationId) {
+          await prisma.auditLog
+            .create({
+              data: {
+                userId: actorId || null,
+                action: "PORTFOLIO_ACTIVITY",
+                entityType: "Application",
+                entityId: String(task.applicationId),
+                newValues: {
+                  label: `Due diligence task ${normalizedStage === "completed" ? "completed" : "status changed"}: ${task.title}`,
+                  taskId: String(task.id),
+                  trigger: `Status ${normaliseTaskStage(task.stage)} to ${normalizedStage}`,
+                  method: "PUT",
+                  status: 200,
+                },
+              },
+            })
+            .catch(() => null);
+        }
         await TaskCollaborationService.createTaskStatusChangedSystemMessage({
           taskId: updatedTask.id,
           actorId,
@@ -1793,6 +1938,13 @@ export class TaskService {
         : fastPath?.taskStage === "completed"
           ? 100
           : 0;
+    // UAT handbook session 06: a goal measured by its linked tasks (no numeric target, no monetary tasks)
+    // takes the task-completion average as its progress — e.g. 2 of 4 tasks complete = 50%.
+    const goalTargetNum = goal.targetValue != null ? Number(goal.targetValue) : 0;
+    const monetaryTasks = linkedTasks.some((t: any) => Number(t.monetaryValue ?? 0) > 0);
+    if (!(goalTargetNum > 0) && !monetaryTasks && linkedTasks.length > 0) {
+      progressState.progressPercentage = Math.round(averageProgress * 100) / 100;
+    }
     const isCompleted = progressState.isTargetMet || averageProgress >= 100;
 
     const updatedGoal = await prisma.performanceGoal.update({

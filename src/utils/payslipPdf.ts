@@ -29,7 +29,9 @@ function drawKeyValueRow(
   doc.font("Helvetica-Bold").fillColor("#333333").text(key, startX, startY, { width: keyW });
   doc.font("Helvetica").fillColor("#000000").text(val, startX + keyW, startY, {
     width: valW,
-    ellipsis: Boolean(opts?.ellipsis),
+    // PDFKit only truncates when a height is given; without it a long value (an email
+    // address) wrapped onto the next row and overprinted it.
+    ...(opts?.ellipsis ? { height: 12, ellipsis: true, lineBreak: false } : {}),
   });
   doc.y = Math.max(doc.y, startY + 14);
   doc.x = 50;
@@ -74,7 +76,7 @@ function drawTable(
   }
 ) {
   doc.moveDown(0.35);
-  doc.font("Helvetica-Bold").fontSize(11).fillColor("#111111").text(params.title);
+  doc.font("Helvetica-Bold").fontSize(11).fillColor("#111111").text(params.title, 50, doc.y, { width: doc.page.width - 100, align: "left" });
   doc.moveDown(0.35);
 
   const margin = 50;
@@ -131,6 +133,7 @@ export async function buildPayslipPdfBuffer(params: {
   basicSalary: number | null;
   allowances?: Array<{ name: string; amount: number }>;
   deductions?: Array<{ name: string; amount: number; currencyCode?: string }>;
+  employerContributions?: Array<{ name: string; amount: number; currencyCode?: string }>;
   currencyLegs?: Array<{ currencyCode: string; grossPay: number; totalDeductions: number; netPay: number }>;
   letterhead?: CapitalCallAccountingLetterhead | null;
 }): Promise<Buffer> {
@@ -213,6 +216,16 @@ export async function buildPayslipPdfBuffer(params: {
       : `${ccy} ${fmtMoney(params.totalDeductions)}`;
     drawTable(doc, { title: "Deductions", rows: deductionRows, totalLabel: currencyLegs.length ? "Totals by currency" : "Total deductions", totalAmount: deductionTotal });
 
+    const employerContributionRows = (params.employerContributions || [])
+      .filter((item) => Number(item.amount || 0) !== 0)
+      .map((item) => ({
+        label: item.name,
+        amount: `${String(item.currencyCode || ccy).toUpperCase()} ${fmtMoney(Number(item.amount || 0))}`,
+      }));
+    if (employerContributionRows.length) {
+      drawTable(doc, { title: "Employer contributions (not deducted from pay)", rows: employerContributionRows });
+    }
+
     // Net pay band
     doc.save();
     const bandY = doc.y + 6;
@@ -226,7 +239,7 @@ export async function buildPayslipPdfBuffer(params: {
     doc.text(netPayLabel, margin + 10, bandY + 8, { width: contentW - 20, align: "right" });
     doc.moveDown(2.2);
 
-    doc.font("Helvetica-Bold").fontSize(11).fillColor("#111111").text("Bank details");
+    doc.font("Helvetica-Bold").fontSize(11).fillColor("#111111").text("Bank details", margin, doc.y);
     doc.moveDown(0.35);
     drawTwoColumnDetails(doc, {
       left: [
@@ -250,6 +263,9 @@ export async function buildPayslipPdfBuffer(params: {
     const pageRange = doc.bufferedPageRange();
     for (let pageIndex = pageRange.start; pageIndex < pageRange.start + pageRange.count; pageIndex += 1) {
       doc.switchToPage(pageIndex);
+      // The footer sits inside the bottom margin; without lifting the margin PDFKit
+      // treats each footer line as overflow and appends a blank page for it.
+      doc.page.margins.bottom = 0;
       const pageWidth = doc.page.width;
       const pageHeight = doc.page.height;
       const footerY = pageHeight - 46;

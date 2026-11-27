@@ -18,7 +18,7 @@ import { shouldSendPayrollPayslipEmail } from './payroll/payrollUatEmailGuard';
 import { loadCapitalCallAccountingLetterhead } from "../utils/capitalCallAccountingLetterhead";
 import { buildPayslipPdfBuffer, safePayslipPdfFileBaseName } from "../utils/payslipPdf";
 import { PayrollRunApprovalService } from './payroll/PayrollRunApprovalService';
-import { PayslipDocumentService } from './payroll/PayslipDocumentService';
+import { PayslipDocumentService, payslipPaymentDateLabel } from './payroll/PayslipDocumentService';
 import { EmployeeChangeRequestService } from './payroll/EmployeeChangeRequestService';
 import {
   calculateEmployeePayrollWithLegs,
@@ -567,9 +567,10 @@ export class PayrollService {
    * Calculate AIDS Levy
    */
   private static calculateAIDSLevy(payeOrGross: Decimal, taxRule: any): Decimal {
-    const rateFraction = taxRule?.rate
-      ? new Decimal(taxRule.rate.toString()).div(100)
-      : new Decimal(0.03);
+    if (!taxRule?.rate) {
+      throw new Error('No AIDS Levy rate is configured. Set it under Tax & Statutory Rules before processing payroll.');
+    }
+    const rateFraction = new Decimal(taxRule.rate.toString()).div(100);
     return payeOrGross.mul(rateFraction);
   }
 
@@ -677,7 +678,11 @@ export class PayrollService {
         throw new Error(`Cannot process ${payGroup.name}: enable the salary currencies required by ${unsupportedCurrencyEmployees.map((employee) => employee.employeeNumber).join(', ')} in the pay-group setup.`);
       }
       if (!periodEmployees.length) {
-        throw new Error(`No employees assigned to ${payGroup.name} are eligible for ${payrollRun.payPeriod}.`);
+        const excluded = rosterCandidates.map((employee) => {
+          const check = isEmployeeEligibleForPayrollPeriod(employee, periodBounds, lifecycleByEmployee.get(employee.id) ?? [], asOfDate);
+          return `${employee.employeeNumber}: ${check.reason ?? 'not eligible'}`;
+        });
+        throw new Error(`No employees assigned to ${payGroup.name} are eligible for ${payrollRun.payPeriod}. ${excluded.slice(0, 10).join('; ')}`);
       }
       const eligibleEmployees = periodEmployees.map((employee) => ({
         ...employee,
@@ -722,11 +727,19 @@ export class PayrollService {
         });
       }
 
-      // Update status to processing
-      await prisma.payrollRun.update({
-        where: { id: payrollRunId },
+      // Claim the run atomically (PAY-RUN-014). A read-then-update let two simultaneous
+      // finalise calls both pass the status check and post the payroll twice; the conditional
+      // update means only the first caller moves it out of its approved status.
+      const claimed = await prisma.payrollRun.updateMany({
+        where: { id: payrollRunId, status: payrollRun.status },
         data: { status: 'PROCESSING', processError: null }
       });
+      if (claimed.count !== 1) {
+        const err: any = new Error('This payroll run is already being finalised by another request. Refresh to see its status.');
+        err.status = 409;
+        err.notClaimed = true;
+        throw err;
+      }
 
       const employees = eligibleEmployees;
 
@@ -929,6 +942,8 @@ export class PayrollService {
       }
 
     } catch (error) {
+      // A request that lost the claim must not mark FAILED the run another request is finalising.
+      if ((error as any)?.notClaimed) throw error;
       const run = await prisma.payrollRun.findUnique({ where: { id: payrollRunId } });
       if (run?.status === 'PROCESSING') {
         await prisma.payrollRun.update({
@@ -1002,7 +1017,7 @@ export class PayrollService {
       let totalSDL = new Decimal(0);
       let totalEmployerNSSA = new Decimal(0);
       let totalOther = new Decimal(0);
-      const liabilityParts: Array<{ code: string; accountId?: string | null; amount: Decimal }> = [];
+      const liabilityParts: Array<{ code: string; accountId?: string | null; amount: Decimal; label?: string }> = [];
 
       // Legs are stored per currency. A ZiG leg's amounts are ZiG, and adding
       // them to USD amounts produced a PAYE credit of 60,890 against a gross of
@@ -1051,6 +1066,7 @@ export class PayrollService {
               code: isEmployeeLoanRepaymentCode(code) ? 'LOAN_REPAYMENT' : 'OTHER',
               accountId: dt.glAccountId,
               amount: toRunCurrency(deduction.amount, String(deduction.currency?.code || payrollRun.currency?.code || 'USD')),
+              label: `${dt.name} (${code})`,
             });
           }
           // The deduction rows mirror the legs for a split-currency employee, so
@@ -1273,7 +1289,7 @@ export class PayrollService {
         }
         if (part.code === 'OTHER') otherLines = otherLines.add(part.amount);
         const accountId = part.accountId || mappedByCode.get(part.code) || defaults[part.code];
-        if (!accountId) throw new Error('A payroll deduction has no liability account mapping. Configure the deduction before posting.');
+        if (!accountId) throw new Error(`${part.label ? `Deduction ${part.label}` : 'A payroll deduction'} has no liability account mapping. Set its GL account under Earnings & Deductions, then process the run again. No journal was posted.`);
         liabilities.set(accountId, (liabilities.get(accountId) || new Decimal(0)).add(part.amount));
       }
       if (otherLines.sub(totalOther).abs().gt(0.05)) throw new Error('Payroll deduction detail does not reconcile to the currency legs. No journal was posted.');
@@ -1889,7 +1905,7 @@ export class PayrollService {
       const ccy = employeePayroll?.legs?.length
         ? "USD"
         : String(payslip.currency?.code || payslip.currency?.symbol || "USD").toUpperCase();
-      const paymentDateLabel = new Date(payslip.payrollRun.endDate).toISOString().slice(0, 10);
+      const paymentDateLabel = await payslipPaymentDateLabel(payslip.payrollRun);
       const allowances =
         employeePayroll?.allowances?.map((a: any) => ({
           name: a.allowanceType?.name || "Allowance",
@@ -1967,7 +1983,10 @@ export class PayrollService {
     if (fromCurrencyId === toCurrencyId) {
       return amount;
     }
-    const exchangeRate = PayrollService.payrollFxRate || new Decimal(40);
+    const exchangeRate = PayrollService.payrollFxRate;
+    if (!exchangeRate || exchangeRate.lte(0)) {
+      throw new Error('No USD/ZiG exchange rate is set for this payroll run. Record the period rate before processing.');
+    }
     return amount.div(exchangeRate);
   }
 

@@ -7,6 +7,7 @@ import { PayrollAccessController } from '../controllers/PayrollAccessController'
 import { PayrollEmployeeProvisionController } from '../controllers/PayrollEmployeeProvisionController';
 import { PayrollDocumentController } from '../controllers/PayrollDocumentController';
 import { PayrollReportController } from '../controllers/PayrollReportController';
+import { PayrollBankFileController, bankFileSessionFallback, bankFileDownloadRefusalAudit } from '../controllers/PayrollBankFileController';
 import { PayrollAccessRosterService } from '../services/payroll/PayrollAccessRosterService';
 import { authenticate } from '../middleware/authenticate';
 import { payrollAuditRequest } from '../middleware/payrollAudit';
@@ -54,6 +55,12 @@ const canManageTax = requireAnyPermission([P.taxManage]);
 const canViewLeave = requireAnyPermission([P.leaveView, P.leaveManage]);
 const canManageLeave = requireAnyPermission([P.leaveManage]);
 const canViewSettings = requireAnyPermission([P.settingsView, P.settingsManage]);
+const canViewBankFile = requireAnyPermission([P.bankFileView, P.bankFileManage, P.bankFileGenerate, P.bankFileDownload]);
+const canManageBankFile = requireAnyPermission([P.bankFileManage]);
+const canGenerateBankFile = requireAnyPermission([P.bankFileGenerate]);
+const canDownloadBankFile = requireAnyPermission([P.bankFileDownload]);
+const canViewBankTemplates = requireAnyPermission([P.settingsView, P.settingsManage, P.bankFileView, P.bankFileManage]);
+const canManageBankTemplates = requireAnyPermission([P.settingsManage, P.bankFileManage]);
 const canViewVendors = requireAnyPermission([P.vendorsView]);
 const canManageVendors = requireAnyPermission([P.vendorsManage]);
 const canViewInputs = requireAnyPermission([P.inputsView, P.inputsManage]);
@@ -113,6 +120,7 @@ router.post('/audit/export', authenticate, requireAnyPermission([P.auditView]), 
 
 // ===== EMPLOYEE MANAGEMENT ROUTES =====
 /* Swagger: multipart create/update in src/config/payroll-endpoints.ts (Payroll tag) */
+router.get('/employees/onboarding-options', authenticate, canManageEmployees, PayrollEmployeeProvisionController.getOnboardingOptions);
 router.post(
   '/employees',
   authenticate,
@@ -126,6 +134,7 @@ router.post(
 // both rows in one transaction.
 router.post('/employees/with-user', authenticate, canManageEmployees, employeeMultipart, PayrollEmployeeProvisionController.createWithUser);
 router.get('/employees', authenticate, canViewEmployees, PayrollController.getEmployees);
+router.get('/employees/:id/profile', authenticate, canViewEmployees, PayrollController.getEmployeeProfile);
 router.get('/employees/:id/reimbursement-vendor', authenticate, canViewEmployees, PayrollController.getEmployeeReimbursementVendor);
 router.post('/employees/:id/reimbursement-vendor', authenticate, canManageEmployees, PayrollController.ensureEmployeeReimbursementVendor);
 router.put(
@@ -172,7 +181,19 @@ router.post('/payroll-runs/:payrollRunId/payment', authenticate, canReleaseRuns,
 router.get('/payroll-runs/:payrollRunId', authenticate, canViewRuns, PayrollController.getPayrollRunSummary);
 
 // ===== BANK FILE GENERATION =====
-router.post('/payroll-runs/:payrollRunId/bank-file', authenticate, canReleaseRuns, PayrollController.generateBankFile);
+router.post('/payroll-runs/:payrollRunId/bank-file', authenticate, canGenerateBankFile, PayrollBankFileController.legacyGenerate);
+
+// Payroll > Bank File: run readiness, profiles with validation rules, preview, generation and the secured file register.
+router.get('/bank-file/overview', authenticate, canViewBankFile, PayrollBankFileController.overview);
+router.get('/bank-file/profiles', authenticate, canViewBankFile, PayrollBankFileController.listProfiles);
+router.post('/bank-file/profiles', authenticate, canManageBankFile, PayrollBankFileController.createProfile);
+router.put('/bank-file/profiles/:id', authenticate, canManageBankFile, PayrollBankFileController.updateProfile);
+router.delete('/bank-file/profiles/:id', authenticate, canManageBankFile, PayrollBankFileController.deleteProfile);
+router.post('/bank-file/preview', authenticate, canViewBankFile, PayrollBankFileController.preview);
+router.post('/bank-file/generate', authenticate, canGenerateBankFile, PayrollBankFileController.generate);
+router.get('/bank-files', authenticate, canViewBankFile, PayrollBankFileController.listFiles);
+// A normal authenticated GET, so it can be opened directly. Refusals (no session, or no permission) are audited.
+router.get('/bank-files/:id/download', bankFileDownloadRefusalAudit, bankFileSessionFallback, authenticate, canDownloadBankFile, PayrollBankFileController.download);
 
 // ===== PAYSLIP ROUTES (administrative access to any employee's payslip) =====
 router.get('/payslips/:employeeId/:payrollRunId', authenticate, canViewRuns, PayrollController.getEmployeePayslip);
@@ -227,7 +248,7 @@ router.put('/deduction-types/:id/employees', authenticate, canManageComponents, 
 router.delete('/deduction-types/:id/employees', authenticate, canManageComponents, PayrollController.removeEmployeesFromDeduction);
 
 // ===== BANK FILE TEMPLATES MANAGEMENT =====
-router.post('/bank-templates', authenticate, canManageSettings, PayrollController.createBankFileTemplate);
+router.post('/bank-templates', authenticate, canManageBankTemplates, PayrollController.createBankFileTemplate);
 // Vendors & Quotations read its suppliers from a hardcoded fixture — invented companies with
 // invented ratings and contract values, shown to staff as real records. `payroll.vendors.view`
 // already existed as a permission and was already granted; only the endpoint was missing.
@@ -253,7 +274,7 @@ const handle = (fn: (req: any) => Promise<unknown>) => async (req: any, res: any
 // Inputs & Validation
 router.get('/inputs/batches', authenticate, canViewInputs, handle((req) => PayrollInputService.listBatches(req.query)));
 router.get('/inputs/batches/:id', authenticate, canViewInputs, handle((req) => PayrollInputService.getBatch(req.params.id)));
-router.post('/inputs/batches', authenticate, canManageInputs, handle((req) => PayrollInputService.createBatch({ ...req.body, uploadedById: req.user?.id })));
+router.post('/inputs/batches', authenticate, canManageInputs, handle((req) => PayrollInputService.createBatch({ ...req.body, uploadedById: req.user?.id, actor: req.user })));
 router.post('/inputs/batches/:id/commit', authenticate, canManageInputs, handle((req) => PayrollInputService.commitBatch(req.params.id)));
 router.patch('/inputs/rows/:rowId/resolve', authenticate, canManageInputs, handle((req) => PayrollInputService.resolveRow(req.params.rowId, { ...req.body, resolvedById: req.user?.id })));
 
@@ -261,7 +282,7 @@ router.patch('/inputs/rows/:rowId/resolve', authenticate, canManageInputs, handl
 router.get('/pay-groups', authenticate, canViewCalendar, handle(() => PayrollCalendarService.listGroups()));
 router.post('/pay-groups', authenticate, canManageCalendar, handle((req) => PayrollCalendarService.createGroup(req.body)));
 router.patch('/pay-groups/:id', authenticate, canManageCalendar, handle((req) => PayrollCalendarService.updateGroup(req.params.id, req.body)));
-router.put('/pay-groups/:id/periods', authenticate, canManageCalendar, handle((req) => PayrollCalendarService.upsertPeriod(req.params.id, req.body)));
+router.put('/pay-groups/:id/periods', authenticate, canManageCalendar, handle(async (req) => { const r = await PayrollCalendarService.upsertPeriod(req.params.id, req.body, req.user); req.__payrollAuditRecorded = true; return r; }));
 
 // Onboarding
 router.get('/onboarding/candidates', authenticate, canViewOnboarding, handle((req) => PayrollOnboardingService.list(req.query)));
@@ -274,9 +295,9 @@ router.post('/rfqs', authenticate, canManageVendors, handle((req) => PayrollRfqS
 router.post('/rfqs/:id/bids', authenticate, canManageVendors, handle((req) => PayrollRfqService.recordBid(req.params.id, req.body)));
 router.post('/rfqs/:id/award/:bidId', authenticate, canManageVendors, handle((req) => PayrollRfqService.award(req.params.id, req.params.bidId)));
 
-router.get('/bank-templates', authenticate, canViewSettings, PayrollController.getBankFileTemplates);
-router.put('/bank-templates/:id', authenticate, canManageSettings, PayrollController.updateBankFileTemplate);
-router.delete('/bank-templates/:id', authenticate, canManageSettings, PayrollController.deleteBankFileTemplate);
+router.get('/bank-templates', authenticate, canViewBankTemplates, PayrollController.getBankFileTemplates);
+router.put('/bank-templates/:id', authenticate, canManageBankTemplates, PayrollController.updateBankFileTemplate);
+router.delete('/bank-templates/:id', authenticate, canManageBankTemplates, PayrollController.deleteBankFileTemplate);
 
 // ===== ACCESS REGISTER & DOCUMENT VAULT =====
 // FINDING-017: both screens rendered the vendored runtime's demo roster and document

@@ -12,7 +12,6 @@ import { PerformancePayrollBscHookService } from '../services/PerformancePayroll
 import { EmployeeTerminationService } from '../services/EmployeeTerminationService';
 import { userHasEffectivePermission } from '../config/cfoModulePermissions';
 import { parseDate } from '../utils/dateHelper';
-import { resolveUsdZwgAvgForSnapshot } from '../services/UsdZwgRateResolver';
 import { isEmployeeLoanRepaymentCode } from '../services/payroll/loanRepaymentClassification';
 import {
   formatEmployeeForApi,
@@ -52,6 +51,24 @@ function payrollRoleMatchesDepartment(role: any, department: any): boolean {
   const roleDepartment = String(role?.department ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
   if (!roleDepartment || ['general', 'all', 'all departments', 'company wide'].includes(roleDepartment)) return true;
   return roleDepartment === String(department?.name ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+/**
+ * Pay component codes are one catalogue across earnings and deductions (PAY-SET-005): a code is
+ * trimmed and upper-cased, and must not already belong to another earning OR deduction. Returns
+ * an error message, or null when the code is free. `selfId` skips the record being updated.
+ */
+async function componentCodeConflict(rawCode: unknown, rawName: unknown, selfId?: string, requireBoth = true): Promise<string | null> {
+  const code = String(rawCode ?? '').trim().toUpperCase();
+  const name = String(rawName ?? '').trim();
+  if (requireBoth && (!code || !name)) return 'Enter both a code and a name for the component.';
+  if (!code) return null;
+  const [earning, deduction] = await Promise.all([
+    prisma.allowanceTypes.findFirst({ where: { code, ...(selfId ? { id: { not: selfId } } : {}) }, select: { name: true } }),
+    prisma.deductionTypes.findFirst({ where: { code, ...(selfId ? { id: { not: selfId } } : {}) }, select: { name: true } }),
+  ]);
+  const clash = earning ? `earning "${earning.name}"` : deduction ? `deduction "${deduction.name}"` : null;
+  return clash ? `Component code ${code} is already used by the ${clash}. Choose a different code.` : null;
 }
 
 export class PayrollController {
@@ -737,8 +754,11 @@ export class PayrollController {
     } catch (error) {
       console.error('Error processing payroll run:', error);
       const message = error instanceof Error ? error.message : 'Unknown error';
+      if ((error as any)?.notClaimed) {
+        return res.status(409).json({ success: false, message });
+      }
       const isClientError =
-        /must be approved|not found|Cannot process|pending employee change|Only DRAFT|No employees assigned|No active employees|ask rate/i.test(message);
+        /must be approved|not found|Cannot process|pending employee change|Only DRAFT|No employees assigned|No active employees|ask rate|already been processed|already being processed|exceed gross pay|liability account mapping|receivable mapping|is configured for|PAYE bands|PAYE bracket|FX rate|exchange rate is set|USD\/ZiG rate|unsupported payroll currency/i.test(message);
       res.status(isClientError ? 400 : 500).json({
         success: false,
         message: isClientError ? message : 'Failed to process payroll run',
@@ -941,12 +961,14 @@ export class PayrollController {
         isTaxable
       } = req.body;
 
+      const codeError = await componentCodeConflict(code, name);
+      if (codeError) return res.status(409).json({ success: false, message: codeError });
       const createdById = (req as any).user.id;
 
       const allowanceType = await prisma.allowanceTypes.create({
         data: {
-          name,
-          code,
+          name: String(name).trim(),
+          code: String(code).trim().toUpperCase(),
           description,
           glAccountId: req.body.glAccountId || null,
           calculationMethod: method,
@@ -1030,6 +1052,14 @@ export class PayrollController {
         currencyId
       } = req.body;
 
+      const codeError = await componentCodeConflict(code, name);
+      if (codeError) return res.status(409).json({ success: false, message: codeError });
+      if (!effectiveDate || Number.isNaN(new Date(effectiveDate).getTime())) {
+        return res.status(400).json({ success: false, message: 'Enter the date this deduction takes effect.' });
+      }
+      if (endDate && new Date(endDate) < new Date(effectiveDate)) {
+        return res.status(400).json({ success: false, message: 'The end date cannot be before the effective date.' });
+      }
       const createdById = (req as any).user.id;
 
       // Validate that statutory deductions don't require employee assignment
@@ -1040,8 +1070,8 @@ export class PayrollController {
 
       const deductionType = await prisma.deductionTypes.create({
         data: {
-          name,
-          code,
+          name: String(name).trim(),
+          code: String(code).trim().toUpperCase(),
           description,
           glAccountId: req.body.glAccountId || null,
           rate: new Decimal(rate || 0),
@@ -1715,6 +1745,24 @@ export class PayrollController {
         endDate
       } = req.body;
 
+      const start = new Date(effectiveDate);
+      const end = endDate ? new Date(endDate) : null;
+      const amountNum = parseFloat(amount);
+      if (!employeeId || !allowanceTypeId || Number.isNaN(start.getTime()) || (end && (Number.isNaN(end.getTime()) || end < start))) {
+        return res.status(400).json({ success: false, message: 'Choose an employee, an earning and valid effective dates.' });
+      }
+      if (!Number.isFinite(amountNum) || amountNum < 0) {
+        return res.status(400).json({ success: false, message: 'Enter an amount of zero or more.' });
+      }
+      // The same earning twice over overlapping dates would pay it twice (PAY-SAL-010).
+      const duplicate = await prisma.salaryStructure.findFirst({
+        where: { employeeId, allowanceTypeId, isActive: true, ...(end ? { effectiveDate: { lte: end } } : {}), OR: [{ endDate: null }, { endDate: { gte: start } }] },
+        select: { id: true },
+      });
+      if (duplicate) {
+        return res.status(409).json({ success: false, message: 'This employee already has this earning for an overlapping period. End or edit the existing line instead.' });
+      }
+
       const salaryStructure = await prisma.salaryStructure.create({
         data: {
           employeeId,
@@ -2130,6 +2178,9 @@ export class PayrollController {
         isActive
       } = req.body;
 
+      const codeError = await componentCodeConflict(code, name, id, false);
+      if (codeError) return res.status(409).json({ success: false, message: codeError });
+
       const allowanceType = await prisma.allowanceTypes.update({
         where: { id },
         data: {
@@ -2220,9 +2271,12 @@ export class PayrollController {
         currencyId
       } = req.body;
 
+      const codeError = await componentCodeConflict(code, name, id, false);
+      if (codeError) return res.status(409).json({ success: false, message: codeError });
+
       const updateData: any = {
         name,
-        code,
+        code: code === undefined ? undefined : String(code).trim().toUpperCase(),
         description,
         glAccountId: req.body.glAccountId === undefined ? undefined : req.body.glAccountId || null,
         isStatutory: isStatutory === undefined ? undefined : isStatutory === 'true' || isStatutory === true,
@@ -2613,6 +2667,13 @@ export class PayrollController {
       if (branchCode !== undefined) data.branchCode = branchCode;
       if (accountNumber !== undefined) data.accountNumber = accountNumber;
       if (currencyId !== undefined) data.currencyId = currencyId;
+      // National ID and NSSA number identify one person (PAY-EMP-002).
+      for (const [field, value, label] of [['idNumber', idNumber, 'National ID'], ['nssaNumber', nssaNumber, 'NSSA number']] as const) {
+        const v = value === undefined || value === null ? '' : String(value).trim();
+        if (!v) continue;
+        const clash = await prisma.employee.findFirst({ where: { [field]: v, id: { not: existing.id } } as any, select: { employeeNumber: true } });
+        if (clash) return res.status(409).json({ success: false, message: `${label} ${v} is already recorded for employee ${clash.employeeNumber}.` });
+      }
       if (idNumber !== undefined) data.idNumber = idNumber;
       if (nextOfKin !== undefined) data.nextOfKin = nextOfKin;
       if (nextOfKinContact !== undefined) data.nextOfKinContact = nextOfKinContact;
@@ -2636,11 +2697,17 @@ export class PayrollController {
         if (!Number.isFinite(basicSalaryNum)) {
           return res.status(400).json({ success: false, message: 'basicSalary must be a number' });
         }
+        if (basicSalaryNum <= 0) {
+          return res.status(400).json({ success: false, message: 'Basic salary must be greater than zero.' });
+        }
         data.basicSalary = basicSalaryNum;
       } else if (req.body?.basicSalary !== undefined && req.body.basicSalary !== '') {
         const n = parseFloat(String(req.body.basicSalary));
         if (!Number.isFinite(n)) {
           return res.status(400).json({ success: false, message: 'basicSalary must be a number' });
+        }
+        if (n <= 0) {
+          return res.status(400).json({ success: false, message: 'Basic salary must be greater than zero.' });
         }
         data.basicSalary = n;
       }
@@ -2652,7 +2719,10 @@ export class PayrollController {
           return res.status(400).json({ success: false, message: 'USD and ZiG salary allocations must be between 0 and 100 percent and total exactly 100 percent.' });
         }
         if (zigShare > 0) {
-          const currentRate = await resolveUsdZwgAvgForSnapshot(prisma).catch(() => null);
+          // Same rate source payroll processing uses (stored ask rate, then live ask quote),
+          // so an allocation accepted here can be processed and vice versa.
+          const { resolvePayrollUsdZigRate } = await import('../services/payroll/PayrollFxService');
+          const currentRate = await resolvePayrollUsdZigRate().then((r) => Number(r.toString())).catch(() => null);
           if (!Number.isFinite(Number(currentRate)) || Number(currentRate) <= 0) {
             return res.status(409).json({ success: false, message: 'A current USD/ZiG ask rate is unavailable. Keep the allocation USD-only or try again after the daily rate has loaded.' });
           }

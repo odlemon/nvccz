@@ -256,7 +256,7 @@ export class TaskController {
         task
       });
     } catch (error: any) {
-      res.status(400).json({
+      res.status(error?.statusCode === 403 ? 403 : 400).json({
         success: false,
         message: error.message
       });
@@ -267,7 +267,7 @@ export class TaskController {
   static async updateTaskStage(req: Request, res: Response) {
     try {
       const { id } = req.params;
-      const { stage, monetaryValueAchieved, percentValueAchieved } = req.body;
+      const { stage, monetaryValueAchieved, percentValueAchieved, reopenReason } = req.body;
 
       if (!stage) {
         return res.status(400).json({
@@ -281,7 +281,8 @@ export class TaskController {
         stage,
         {
           monetaryValueAchieved,
-          percentValueAchieved
+          percentValueAchieved,
+          reopenReason
         },
         req.user.id
       );
@@ -292,7 +293,7 @@ export class TaskController {
         task
       });
     } catch (error: any) {
-      res.status(400).json({
+      res.status(error?.statusCode === 403 ? 403 : 400).json({
         success: false,
         message: error.message
       });

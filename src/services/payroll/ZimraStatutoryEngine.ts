@@ -40,11 +40,22 @@ export async function loadLevyConfig(
     },
     orderBy: { effectiveFrom: "asc" },
   });
+  // No hard-coded statutory defaults (PAY-TAX-015): every rate must come from the effective-dated
+  // configuration. A silent fallback applied USD figures (e.g. a 700 NSSA ceiling) to ZiG legs and
+  // hid a missing configuration behind plausible-looking numbers.
   const byCode = new Map(rows.map((r) => [r.levyCode, r]));
-  const nssaRate = new Decimal(byCode.get("NSSA_RATE")?.rate?.toString() || "0.045");
-  const nssaCeiling = new Decimal(byCode.get("NSSA_CEILING")?.ceiling?.toString() || "700");
-  const aidsRate = new Decimal(byCode.get("AIDS_RATE")?.rate?.toString() || "0.03");
-  const sdlRate = new Decimal(byCode.get("SDL_RATE")?.rate?.toString() || "0.005");
+  const day = effectiveDate.toISOString().slice(0, 10);
+  const need = (code: string, field: "rate" | "ceiling", label: string): Decimal => {
+    const v = (byCode.get(code) as any)?.[field];
+    if (v === null || v === undefined) {
+      throw new Error(`No ${label} is configured for ${currencyCode} on ${day}. Set it under Tax & Statutory Rules before processing payroll.`);
+    }
+    return new Decimal(v.toString());
+  };
+  const nssaRate = need("NSSA_RATE", "rate", "NSSA rate");
+  const nssaCeiling = need("NSSA_CEILING", "ceiling", "NSSA ceiling");
+  const aidsRate = need("AIDS_RATE", "rate", "AIDS Levy rate");
+  const sdlRate = need("SDL_RATE", "rate", "SDL rate");
   return { nssaRate, nssaCeiling, aidsRate, sdlRate };
 }
 
@@ -68,7 +79,9 @@ export async function calculateProgressivePaye(
     if (!latestByLowerBound.has(key)) latestByLowerBound.set(key, row);
   }
   const brackets = [...latestByLowerBound.values()];
-  if (!brackets.length) return new Decimal(0);
+  if (!brackets.length) {
+    throw new Error(`No PAYE bands are configured for ${currencyCode} on ${effectiveDate.toISOString().slice(0, 10)}. Set them under Tax & Statutory Rules before processing payroll.`);
+  }
   for (let i = 0; i < brackets.length; i++) {
     const current = brackets[i];
     const lower = new Decimal(current.lowerBound.toString());
@@ -101,18 +114,19 @@ export async function calculateStatutoryLeg(
   currencyCode: CurrencyLegCode,
   effectiveDate: Date,
   otherDeductions: Decimal = new Decimal(0),
-  taxableGross: Decimal = grossPay
+  taxableGross: Decimal = grossPay,
+  payeAmountOverride?: Decimal,
+  nssaAmountOverride?: Decimal
 ): Promise<StatutoryLegResult> {
   const levy = await loadLevyConfig(currencyCode, effectiveDate);
-  const payeAmount = await calculateProgressivePaye(taxableGross, currencyCode, effectiveDate);
+  const payeAmount = payeAmountOverride ?? await calculateProgressivePaye(taxableGross, currencyCode, effectiveDate);
   const aidsLevyAmount = roundMoney(payeAmount.mul(levy.aidsRate), currencyCode);
   const pensionable = Decimal.min(grossPay, levy.nssaCeiling);
-  const nssaAmount = roundMoney(pensionable.mul(levy.nssaRate), currencyCode);
+  const nssaAmount = nssaAmountOverride ?? roundMoney(pensionable.mul(levy.nssaRate), currencyCode);
   const sdlAmount = roundMoney(grossPay.mul(levy.sdlRate), currencyCode);
   const totalDeductions = payeAmount
     .add(aidsLevyAmount)
     .add(nssaAmount)
-    .add(sdlAmount)
     .add(otherDeductions);
   const netPay = roundMoney(grossPay.sub(totalDeductions), currencyCode);
 

@@ -44,9 +44,10 @@ export class PayrollRunApprovalService {
     if (run.status !== "PENDING_APPROVAL" || run.approvalStatus !== "PENDING") {
       throw new Error("Payroll run is not pending approval");
     }
-    if (run.submittedById === checkerUserId) {
-      const bypass = await isPrivilegedCheckerUserId(checkerUserId);
-      if (!bypass) throw new Error("Checker must be different from submitter");
+    // Segregation of duties is absolute for approval (UAT PAY-RUN-006): the person who
+    // prepared or submitted the run can never approve it, whatever their role.
+    if (run.submittedById === checkerUserId || run.createdById === checkerUserId) {
+      throw new Error("You prepared or submitted this payroll run, so it needs an independent approver.");
     }
 
     return prisma.payrollRun.update({
@@ -83,8 +84,18 @@ export class PayrollRunApprovalService {
     });
   }
 
-  static assertCanProcess(run: { status: string; approvalStatus: string }) {
-    if (run.status !== "APPROVED" || run.approvalStatus !== "APPROVED") {
+  static assertCanProcess(run: { status: string; approvalStatus: string; journalEntryId?: string | null }) {
+    if (["COMPLETED", "PAID", "PROCESSING"].includes(run.status)) {
+      throw new Error(
+        run.status === "PROCESSING"
+          ? "This payroll run is already being processed."
+          : "This payroll run has already been processed and finalised, so it cannot be processed again."
+      );
+    }
+    // A FAILED run posted nothing (processing stops before the journal) and keeps its
+    // approval, so once the cause is fixed it can be processed again instead of being stuck.
+    const retryableFailure = run.status === "FAILED" && run.approvalStatus === "APPROVED" && !run.journalEntryId;
+    if (!retryableFailure && (run.status !== "APPROVED" || run.approvalStatus !== "APPROVED")) {
       throw new Error(
         "Payroll run must be approved before processing. Submit for approval and have a checker approve first."
       );

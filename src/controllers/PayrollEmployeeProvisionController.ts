@@ -21,20 +21,108 @@ import { prisma } from "../utils/database"
 import { PayrollAuditService } from "../services/payroll/PayrollAuditService"
 import { resolveEmployeePictureUrl } from "../services/payrollEmployeePictureUpload"
 import { UserService } from "../services/UserService"
+import { resolveUsdZwgAvgForSnapshot } from "../services/UsdZwgRateResolver"
+import { userHasEffectivePermission } from "../config/cfoModulePermissions"
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
+function isPrivilegedRole(role: any): boolean {
+  const name = String(role?.name ?? "").trim().toLowerCase().replace(/[_-]+/g, " ")
+  if (["admin", "administrator", "super admin", "super administrator", "system administrator", "platform admin"].includes(name)) return true
+  const permissions = role?.permissions
+  const tokens = Array.isArray(permissions)
+    ? permissions.map((permission: any) => String(permission).toLowerCase())
+    : permissions && typeof permissions === "object"
+      ? Object.entries(permissions).filter(([, enabled]) => enabled === true).map(([permission]) => permission.toLowerCase())
+      : [String(permissions ?? "").toLowerCase()]
+  return tokens.some((permission) => {
+    const normalized = permission.replace(/[^a-z]/g, "")
+    return normalized.includes("manageusers") || normalized.includes("usersmanage") ||
+      normalized.includes("manageroles") || normalized.includes("rolesmanage") || normalized.includes("rbacmanage")
+  })
+}
+
+function normaliseDepartmentName(value: unknown): string {
+  return String(value ?? "").trim().toLowerCase().replace(/\s+/g, " ")
+}
+
+function roleBelongsToDepartment(role: any, department: any): boolean {
+  const roleDepartment = normaliseDepartmentName(role?.department)
+  if (!roleDepartment || ["general", "all", "all departments", "company wide"].includes(roleDepartment)) return true
+  return roleDepartment === normaliseDepartmentName(department?.name)
+}
+
+function credentialEmailFailure(error?: unknown): string {
+  const errorText = error instanceof Error ? error.message : String(error ?? '')
+  const knownConfigurationKeys = [
+    'MAIL_PROVIDER',
+    'ZEPTO_SMTP_KEY',
+    'BREVO_SMTP_USER',
+    'BREVO_SMTP_KEY',
+    'EMAIL_FROM_ADDRESS',
+    'BREVO_SMTP_PORT',
+  ]
+  const missing = knownConfigurationKeys.filter((name) => errorText.includes(name))
+  if (missing.length) {
+    return `Credential email was not sent. Backend email configuration needs attention: ${missing.join(', ')}.`
+  }
+  if (String(process.env.MAIL_REDIRECT_ENFORCE || '').toLowerCase() === 'true') {
+    return 'Credential email was held or redirected by outbound-mail safety controls and was not delivered to the employee.'
+  }
+  return 'Credential email was not accepted for the employee. Check the backend email provider configuration and retry the invitation.'
+}
+
+async function nextEmployeeNumber(tx: any): Promise<string> {
+  const employees = await tx.employee.findMany({ select: { employeeNumber: true } })
+  const max = employees.reduce((value: number, employee: any) => {
+    const match = /^EMP(\d+)$/i.exec(String(employee.employeeNumber ?? "").trim())
+    return match ? Math.max(value, Number(match[1])) : value
+  }, 0)
+  return `EMP${String(max + 1).padStart(3, "0")}`
+}
+
 export class PayrollEmployeeProvisionController {
+  static async getOnboardingOptions(_req: Request, res: Response) {
+    try {
+      const [departments, roles, usdZigRate] = await Promise.all([
+        prisma.department.findMany({
+          where: { isActive: true },
+          select: { id: true, name: true, branch: true },
+          orderBy: { name: "asc" },
+        }),
+        prisma.role.findMany({
+          select: { id: true, name: true, code: true, department: true, permissions: true },
+          orderBy: { name: "asc" },
+        }),
+        resolveUsdZwgAvgForSnapshot(prisma).catch(() => null),
+      ])
+      return res.json({
+        success: true,
+        data: {
+          departments,
+          // The UI only needs labels and identifiers; do not expose the role permission matrix here.
+          roles: roles
+            .filter((role) => !isPrivilegedRole(role))
+            .map(({ id, name, code, department }) => ({ id, name, code, department })),
+          // Preview only. Payroll stores the USD-equivalent base and split fractions;
+          // the actual ZiG amount is calculated from the payroll run's rate snapshot.
+          usdZigRate: Number.isFinite(Number(usdZigRate)) && Number(usdZigRate) > 0 ? Number(usdZigRate) : null,
+        },
+      })
+    } catch (error) {
+      console.error("Error loading payroll employee onboarding options:", error)
+      return res.status(500).json({ success: false, message: "Could not load departments and roles" })
+    }
+  }
+
   static async createWithUser(req: Request, res: Response) {
     try {
       const {
         firstName,
         lastName,
         email,
-        employeeNumber,
         roleId,
-        roleName,
-        departmentCode,
+        departmentId,
         basicSalary,
         currencyId,
         bankName,
@@ -42,9 +130,9 @@ export class PayrollEmployeeProvisionController {
         accountNumber,
         idNumber,
         zimraBpNumber,
-        position,
         salarySplitUsdPct,
         salarySplitZigPct,
+        payGroupId,
         contractEffectiveDate,
       } = req.body ?? {}
 
@@ -53,11 +141,15 @@ export class PayrollEmployeeProvisionController {
       if (!firstName || !String(firstName).trim()) problems.push("First name is required")
       if (!lastName || !String(lastName).trim()) problems.push("Last name is required")
       if (!email || !EMAIL_RE.test(String(email))) problems.push("A valid email address is required")
-      if (!employeeNumber || !String(employeeNumber).trim()) {
-        problems.push("Employee number is required")
-      }
+      if (!departmentId) problems.push("Department is required")
+      if (!roleId) problems.push("Role is required")
       const basic = Number(basicSalary)
       if (!Number.isFinite(basic) || basic < 0) problems.push("Basic salary must be a number")
+      const usdShare = salarySplitUsdPct === undefined || salarySplitUsdPct === null || salarySplitUsdPct === "" ? 1 : Number(salarySplitUsdPct)
+      const zigShare = salarySplitZigPct === undefined || salarySplitZigPct === null || salarySplitZigPct === "" ? 0 : Number(salarySplitZigPct)
+      if (!Number.isFinite(usdShare) || !Number.isFinite(zigShare) || usdShare < 0 || zigShare < 0 || usdShare > 1 || zigShare > 1 || Math.abs(usdShare + zigShare - 1) > 0.000001) {
+        problems.push("USD and ZiG salary allocations must be between 0 and 100 percent and total exactly 100 percent")
+      }
       if (problems.length) {
         return res.status(400).json({
           success: false,
@@ -68,13 +160,11 @@ export class PayrollEmployeeProvisionController {
 
       const normalisedEmail = String(email).trim().toLowerCase()
 
-      const [existingUser, existingEmployee] = await Promise.all([
-        prisma.user.findUnique({ where: { email: normalisedEmail }, select: { id: true } }),
-        prisma.employee.findUnique({
-          where: { employeeNumber: String(employeeNumber).trim() },
-          select: { id: true },
-        }),
-      ])
+      if (idNumber && String(idNumber).trim()) {
+        const clash = await prisma.employee.findFirst({ where: { idNumber: String(idNumber).trim() }, select: { employeeNumber: true } })
+        if (clash) return res.status(409).json({ success: false, message: `National ID ${String(idNumber).trim()} is already recorded for employee ${clash.employeeNumber}.` })
+      }
+      const existingUser = await prisma.user.findUnique({ where: { email: normalisedEmail }, select: { id: true } })
       if (existingUser) {
         return res.status(409).json({
           success: false,
@@ -82,41 +172,45 @@ export class PayrollEmployeeProvisionController {
           error: "Use the existing account rather than creating a second one.",
         })
       }
-      if (existingEmployee) {
-        return res.status(409).json({
-          success: false,
-          message: `Employee number ${employeeNumber} is already in use`,
-        })
-      }
-
       // --- resolve the role --------------------------------------------------
-      let role = null
-      if (roleId) {
-        role = await prisma.role.findUnique({ where: { id: String(roleId) } })
-      } else if (roleName) {
-        const all = await prisma.role.findMany({ select: { id: true, name: true } })
-        role =
-          all.find((r) => r.name.toLowerCase() === String(roleName).toLowerCase()) ?? null
-      }
-      if (!role) {
-        // Default to the least-privileged internal role rather than guessing
-        // something with authority.
-        const all = await prisma.role.findMany({ select: { id: true, name: true } })
-        role =
-          all.find((r) => r.name === "Operations Member") ??
-          all.find((r) => /member$/i.test(r.name)) ??
-          null
+      const [role, department] = await Promise.all([
+        prisma.role.findUnique({ where: { id: String(roleId) } }),
+        prisma.department.findFirst({ where: { id: String(departmentId), isActive: true } }),
+      ])
+      const payGroup = payGroupId
+        ? await prisma.payrollPayGroup.findFirst({ where: { id: String(payGroupId), isActive: true }, select: { id: true } })
+        : null
+      if (payGroupId && !payGroup) {
+        return res.status(400).json({ success: false, message: "Choose an active payroll pay group." })
       }
       if (!role) {
         return res.status(400).json({
           success: false,
-          message: "No role could be resolved for the new employee",
-          error: "Pass roleId or roleName.",
+          message: "Choose a valid role for the new employee",
         })
       }
+      if (isPrivilegedRole(role)) {
+        return res.status(400).json({ success: false, message: "A platform administrator role cannot be assigned through employee onboarding" })
+      }
+      if (!department) return res.status(400).json({ success: false, message: "Choose an active department" })
+      if (!roleBelongsToDepartment(role, department)) {
+        return res.status(400).json({
+          success: false,
+          message: "Choose a role configured for the selected department",
+        })
+      }
+      const hasBankOrStatutoryData = [bankName, branchCode, accountNumber, idNumber, zimraBpNumber].some((value) => value !== undefined && value !== null && String(value).trim() !== "")
+      if (hasBankOrStatutoryData && !userHasEffectivePermission((req as any).user, "payroll.tax.manage")) {
+        return res.status(403).json({ success: false, message: "Your Payroll role cannot add bank or statutory employee details." })
+      }
+      if (zigShare > 0) {
+        const currentRate = await resolveUsdZwgAvgForSnapshot(prisma).catch(() => null)
+        if (!Number.isFinite(Number(currentRate)) || Number(currentRate) <= 0) {
+          return res.status(409).json({ success: false, message: "A current USD/ZiG ask rate is unavailable. Save this employee as USD-only or try again after the daily rate has loaded." })
+        }
+      }
 
-      // The account is unusable until the person resets it; no caller-supplied
-      // password is accepted and none is returned.
+      // The generated credential is emailed to the new user; no password is accepted or returned.
       const provisionalPassword = randomBytes(24).toString("base64url")
       const hashed = await bcrypt.hash(provisionalPassword, 10)
 
@@ -139,10 +233,11 @@ export class PayrollEmployeeProvisionController {
             lastName: String(lastName).trim(),
             email: normalisedEmail,
             password: hashed,
-            mustChangePassword: true,
+            mustChangePassword: false,
             roleId: role.id,
-            roleCode: (role as any).roleCode ?? null,
-            jobTitle: position ? String(position).trim() : null,
+            roleCode: role.code ?? null,
+            departmentId: department.id,
+            jobTitle: role.name,
           },
           select: { id: true, firstName: true, lastName: true, email: true },
         })
@@ -151,7 +246,7 @@ export class PayrollEmployeeProvisionController {
           data: {
             pictureUrl,
             userId: user.id,
-            employeeNumber: String(employeeNumber).trim(),
+            employeeNumber: await nextEmployeeNumber(tx),
             basicSalary: basic,
             currencyId: currencyId || null,
             bankName: bankName || null,
@@ -159,15 +254,11 @@ export class PayrollEmployeeProvisionController {
             accountNumber: accountNumber || null,
             idNumber: idNumber || null,
             zimraBpNumber: zimraBpNumber || null,
-            departmentCode: departmentCode || null,
+            departmentCode: department.name,
             salarySplitUsdPct:
-              salarySplitUsdPct === undefined || salarySplitUsdPct === null
-                ? 1
-                : Number(salarySplitUsdPct),
+              usdShare,
             salarySplitZigPct:
-              salarySplitZigPct === undefined || salarySplitZigPct === null
-                ? 0
-                : Number(salarySplitZigPct),
+              zigShare,
             contractEffectiveDate: contractEffectiveDate
               ? new Date(contractEffectiveDate)
               : new Date(),
@@ -176,6 +267,10 @@ export class PayrollEmployeeProvisionController {
           },
           include: { user: { select: { firstName: true, lastName: true, email: true } } },
         })
+
+        if (payGroup?.id) {
+          await tx.$executeRawUnsafe('UPDATE employees SET pay_group_id = ? WHERE id = ?', payGroup.id, employee.id)
+        }
 
         return { user, employee }
       })
@@ -195,17 +290,20 @@ export class PayrollEmployeeProvisionController {
       // committed. Email outages are reported separately so an import does not
       // falsely tell the operator that a created account failed to persist.
       let credentialEmailSent = false
+      let credentialEmailIssue: string | null = null
       try {
         credentialEmailSent = await UserService.sendCredentialsEmail(
           normalisedEmail,
           String(firstName).trim(),
           String(lastName).trim(),
           provisionalPassword,
-          String(departmentCode || "General"),
+          department.name,
           role.name,
+          false,
         )
-        credentialEmailSent = true
+        if (!credentialEmailSent) credentialEmailIssue = credentialEmailFailure()
       } catch (mailError) {
+        credentialEmailIssue = credentialEmailFailure(mailError)
         console.error("Payroll employee was created but credential email failed:", mailError)
       }
 
@@ -223,9 +321,14 @@ export class PayrollEmployeeProvisionController {
       return res.status(201).json({
         success: true,
         message: credentialEmailSent
-          ? "Employee and user account created; credentials sent"
-          : "Employee and user account created; credential email needs retry",
-        data: { ...created.employee, credentialEmailSent },
+          ? "Employee and user account created; credentials accepted by the email service"
+          : `Employee and user account created; ${credentialEmailIssue || 'credential email needs retry'}`,
+        data: {
+          ...created.employee,
+          employeeNumber: created.employee.employeeNumber,
+          credentialEmailSent,
+          credentialEmailIssue,
+        },
       })
     } catch (error) {
       console.error("Error provisioning payroll employee:", error)
