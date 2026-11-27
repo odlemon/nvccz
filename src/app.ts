@@ -193,6 +193,7 @@ import performanceProjectRoutes from "./routes/performanceProjectRoutes"
 import performanceAccessRoutes from "./routes/performanceAccessRoutes"
 import performanceReportRoutes from "./routes/performanceReportRoutes"
 import performanceStrategyHubRoutes from "./routes/performanceStrategyHubRoutes"
+import performanceImportRoutes from "./routes/performanceImportRoutes"
 import performanceCommandCentreRoutes from "./routes/performanceCommandCentreRoutes"
 import { startPerformanceReportScheduler } from "./services/PerformanceReportService"
 import { startPerformanceAlertScheduler, startPerformanceGlRetryScheduler } from "./services/PerformanceAlertRuleService"
@@ -843,6 +844,7 @@ app.use("/api/performance/projects", performanceProjectRoutes)
 app.use("/api/performance/access", performanceAccessRoutes)
 app.use("/api/performance/reports", performanceReportRoutes)
 app.use("/api/performance/strategy-hub", performanceStrategyHubRoutes)
+app.use("/api/performance/imports", performanceImportRoutes)
 app.use("/api/performance/command-centre", performanceCommandCentreRoutes)
 
 // CEO Dashboard routes
