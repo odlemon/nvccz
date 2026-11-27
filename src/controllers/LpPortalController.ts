@@ -16,6 +16,7 @@ import { LpPortalDealingService } from "../services/lpPortal/LpPortalDealingServ
 import { LpPortalPerformanceService } from "../services/lpPortal/LpPortalPerformanceService";
 import { LpPortalDocumentsService } from "../services/lpPortal/LpPortalDocumentsService";
 import { LpPortalServiceDeskService } from "../services/lpPortal/LpPortalServiceDeskService";
+import { LpPortalStaffInboxService } from "../services/lpPortal/LpPortalStaffInboxService";
 import { LpPortalNotificationsService } from "../services/lpPortal/LpPortalNotificationsService";
 import { LpPortalAttachmentService } from "../services/lpPortal/LpPortalAttachmentService";
 
@@ -967,6 +968,47 @@ export class LpPortalController {
 
   // --- Investor service desk, staff side (SRD sections 21 and 5) ---------------------------
   // These are NOT investor-scoped and are mounted behind requireGpAdmin only.
+
+  // ---- Staff LP messaging inbox ----
+  static async listAdminThreads(req: LpPortalRequest, res: Response, next: NextFunction) {
+    try {
+      res.json(successBody(await LpPortalStaffInboxService.list(req.query as any)));
+    } catch (e) {
+      next(e);
+    }
+  }
+
+  static async getAdminThread(req: LpPortalRequest, res: Response, next: NextFunction) {
+    try {
+      res.json(successBody(await LpPortalStaffInboxService.get(req.params.id)));
+    } catch (e) {
+      next(e);
+    }
+  }
+
+  static async replyAdminThread(req: LpPortalRequest, res: Response, next: NextFunction) {
+    try {
+      res.status(201).json(successBody(await LpPortalStaffInboxService.reply(req.params.id, req.body?.body, req.user!.id)));
+    } catch (e) {
+      next(e);
+    }
+  }
+
+  static async markAdminThreadRead(req: LpPortalRequest, res: Response, next: NextFunction) {
+    try {
+      res.json(successBody(await LpPortalStaffInboxService.markRead(req.params.id)));
+    } catch (e) {
+      next(e);
+    }
+  }
+
+  static async createAdminThread(req: LpPortalRequest, res: Response, next: NextFunction) {
+    try {
+      res.status(201).json(successBody(await LpPortalStaffInboxService.create(req.body || {}, req.user!.id)));
+    } catch (e) {
+      next(e);
+    }
+  }
 
   static async listAdminRequests(req: LpPortalRequest, res: Response, next: NextFunction) {
     try {

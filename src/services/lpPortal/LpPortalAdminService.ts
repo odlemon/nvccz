@@ -164,6 +164,8 @@ export class LpPortalAdminService {
       fileUrl: staged.downloadURL,
       storagePath: staged.filePath,
       sha256,
+      mimeType: params.mimeType,
+      fileSizeBytes: params.fileBuffer.length,
       publishedById: params.publishedById,
       sourceType: "GP_UPLOAD",
     });
@@ -173,7 +175,7 @@ export class LpPortalAdminService {
     let policy = await prisma.lpPortalMfaPolicy.findUnique({ where: { id: "default" } });
     if (!policy) {
       policy = await prisma.lpPortalMfaPolicy.create({
-        data: { id: "default", requireMfaForLp: false, issuerName: "Arcus LP Portal" },
+        data: { id: "default", requireMfaForLp: false, issuerName: `${process.env.ORGANIZATION_NAME || "Investor"} LP Portal` },
       });
     }
     return policy;
@@ -185,7 +187,7 @@ export class LpPortalAdminService {
       create: {
         id: "default",
         requireMfaForLp: params.requireMfaForLp ?? false,
-        issuerName: params.issuerName ?? "Arcus LP Portal",
+        issuerName: params.issuerName ?? `${process.env.ORGANIZATION_NAME || "Investor"} LP Portal`,
       },
       update: {
         ...(params.requireMfaForLp !== undefined ? { requireMfaForLp: params.requireMfaForLp } : {}),

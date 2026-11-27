@@ -16,6 +16,7 @@ import {
   requireLpIdempotencyKey,
 } from "../middleware/lpPortalFoundation";
 import { LpPortalController } from "../controllers/LpPortalController";
+import { markMessageDelivered } from "../controllers/PortfolioLpManagementController";
 
 const router = Router();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 * 1024 * 1024 } });
@@ -325,6 +326,12 @@ router.post(
   requireLpPermission("lp.messages.view"),
   LpPortalController.markThreadRead
 );
+router.post(
+  "/messages/:messageId/delivered",
+  ...read,
+  requireLpPermission("lp.messages.view"),
+  markMessageDelivered
+);
 
 router.get(
   "/notifications",
@@ -421,6 +428,14 @@ router.get("/admin/requests", requireGpAdmin, LpPortalController.listAdminReques
 router.get("/admin/requests/:reference", requireGpAdmin, LpPortalController.getAdminRequest);
 router.patch("/admin/requests/:reference", requireGpAdmin, LpPortalController.updateAdminRequest);
 router.post("/admin/requests/:reference/messages", requireGpAdmin, LpPortalController.replyAdminRequest);
+
+// Investor messaging, staff side: cross-client inbox so investor-relations staff can read and answer
+// LP message threads (replies are authorType OPS, which the LP portal shows as the fund team).
+router.get("/admin/messages", requireGpAdmin, LpPortalController.listAdminThreads);
+router.post("/admin/messages", requireGpAdmin, LpPortalController.createAdminThread);
+router.get("/admin/messages/:id", requireGpAdmin, LpPortalController.getAdminThread);
+router.post("/admin/messages/:id/replies", requireGpAdmin, LpPortalController.replyAdminThread);
+router.post("/admin/messages/:id/read", requireGpAdmin, LpPortalController.markAdminThreadRead);
 
 // Investor notices, staff side. LpNotice already modelled ALL/FUND/ORG/USER targeting and a
 // receipt per recipient, but nothing could issue one — notices could be read and acknowledged and

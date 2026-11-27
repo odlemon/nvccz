@@ -10,6 +10,7 @@ import { LpPortalMfaService } from "./LpPortalMfaService";
 import { LpPortalColleagueService } from "./LpPortalColleagueService";
 import { LpPortalAttachmentService } from "./LpPortalAttachmentService";
 import { LpPortalRealtimeService } from "./LpPortalRealtimeService";
+import { LpPortalStaffInboxService } from "./LpPortalStaffInboxService";
 
 const db = () => prisma as any;
 
@@ -432,6 +433,7 @@ export class LpPortalServiceDeskService {
       { subject: thread.subject },
       userId || ctx.userId
     );
+    void LpPortalStaffInboxService.notifyStaffOfInvestorMessage(ctx.clientId, threadId, mappedMsg, thread.subject);
     return mappedMsg;
   }
 

@@ -110,6 +110,22 @@ export function initSocketServer(httpServer: any) {
       socket.leave(`lp_thread:${threadId}`);
     });
 
+    // Staff LP-messaging inbox. Only non-investor accounts (no active LP relation) may join, so an
+    // investor socket can never receive other organisations' messages.
+    socket.on("join_lp_staff", async () => {
+      const uid = socket.data?.userId;
+      if (!uid || socket.data?.lpClientId) return;
+      try {
+        const user = await prisma.user.findUnique({ where: { id: uid }, include: { role: true } });
+        const code = String(user?.roleCode || user?.role?.name || "").trim();
+        if (["admin", "fund_manager", "cfo", "FUND_MGR", "CFO"].includes(code) || code.toLowerCase() === "admin") {
+          socket.join("lp_staff");
+        }
+      } catch {
+        /* non-fatal */
+      }
+    });
+
     socket.on("join_lp_request", (payload: { reference?: string }) => {
       const reference = String(payload?.reference || "").trim();
       if (!reference) return;
@@ -157,8 +173,19 @@ export function emitToLpThread(threadId: string, event: string, payload: any) {
   io.to(`lp_thread:${threadId}`).emit(event, payload);
 }
 
+export function emitToRoom(room: string, event: string, payload: any) {
+  if (!io || !room) return;
+  io.to(room).emit(event, payload);
+}
+
 export function emitToLpRequest(reference: string, event: string, payload: any) {
   if (!io || !reference) return;
   io.to(`lp_request:${reference}`).emit(event, payload);
 }
 
+
+/** Broadcast to every connected client (tenant-wide refresh hints, e.g. performance goals re-synced). */
+export function emitToAll(event: string, payload: any) {
+  if (!io) return;
+  io.emit(event, payload);
+}
