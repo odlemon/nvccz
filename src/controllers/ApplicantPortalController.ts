@@ -363,6 +363,10 @@ export class ApplicantPortalController {
       
       return ResponseHelper.success(res, "Company retrieved successfully", company);
     } catch (error) {
+      // An applicant whose company is not onboarded yet is a normal state: 200 with no company, not a 404.
+      if (String((error as any)?.message || "") === "No portfolio company found for this user") {
+        return ResponseHelper.success(res, "No portfolio company is linked to this account yet.", null);
+      }
       handleApplicantError(error, res, next);
     }
   }
@@ -401,7 +405,11 @@ export class ApplicantPortalController {
       }
       const userId = user.id || user.userId;
       if (!userId) return ResponseHelper.error(res, "User ID not provided", undefined, 401);
-      const company = await ApplicantPortalService.getApplicantCompany(userId);
+      const company = await prisma.portfolioCompany.findUnique({ where: { userId }, select: { id: true } });
+      if (!company) {
+        // Not onboarded yet: an empty company vault, not a 404 the portal would show as an error.
+        return ResponseHelper.success(res, "No portfolio company is linked to this account yet.", { companyLinked: false, documents: [], requests: [], folders: [] });
+      }
       const data = await PortfolioCompanyDocumentService.list(
         company.id,
         String(req.query.folder || "").trim() || undefined,
@@ -1491,7 +1499,18 @@ export class ApplicantPortalController {
         select: { id: true },
       });
       if (!pc) {
-        return ResponseHelper.error(res, "No portfolio company found for this user", undefined, 404);
+        // Not onboarded yet: no drawdown ledger, reported as an empty summary rather than a 404.
+        return ResponseHelper.success(res, "No portfolio company is linked to this account yet.", {
+          companyLinked: false,
+          implementationAvailable: false,
+          totalInvestmentAward: "0",
+          committed: "0",
+          reserved: "0",
+          available: "0",
+          totalApprovedDrawdownAmount: "0",
+          ledgerApprovedPrs: [],
+          requisitions: [],
+        });
       }
       const implementation = await prisma.investmentImplementation.findFirst({
         where: { portfolioCompanyId: pc.id },
@@ -1587,6 +1606,10 @@ export class ApplicantPortalController {
       return ResponseHelper.success(res, "Purchase requisition created successfully", created, 201);
     } catch (error: any) {
       if (ApplicantPortalController.isLineItemValidationError(error)) return ResponseHelper.error(res, error.message, undefined, 400);
+      // Business precondition, not a server fault: the drawdown ledger only exists once the investment is implemented.
+      if (/No investment implementation found/i.test(String(error?.message || ""))) {
+        return ResponseHelper.error(res, "Capital and procurement requests open once your investment has been implemented by NVCCZ.", undefined, 409);
+      }
       next(error);
     }
   }

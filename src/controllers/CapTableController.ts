@@ -39,6 +39,12 @@ export class CapTableController {
       const data = await CapTableRegistryService.getByPortfolioCompanyId(req.params.portfolioCompanyId);
       res.json({ success: true, data });
     } catch (e) {
+      // `?optional=1` (investee portal): a company without a configured register is a normal state,
+      // answered as 200 with no registry instead of a 404 that shows up as console/network noise.
+      if (String(req.query?.optional || "") === "1" && (e as any)?.statusCode === 404) {
+        res.json({ success: true, data: null });
+        return;
+      }
       next(e);
     }
   }
