@@ -366,7 +366,7 @@ router.get("/:id/check-ins", authenticate, guard, goalScope("view"), async (req:
     res.status(500).json({ success: false, message: e?.message || "Error" });
   }
 });
-router.post("/:id/attachments/base64", authenticate, guard, goalScope("write"), PerformanceGoalController.uploadGoalAttachmentBase64);
+router.post("/:id/attachments/base64", authenticate, readGuard, goalScope("checkin"), PerformanceGoalController.uploadGoalAttachmentBase64);
 router.post("/:id/attachments", authenticate, guard, goalScope("write"), upload.array("attachments", 10), PerformanceGoalController.uploadGoalAttachments);
 
 /**

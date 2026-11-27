@@ -320,6 +320,17 @@ export class PerformanceContractLifecycleService {
     }
     await PerformanceContractLifecycleService.event(id, "signed", `${mine.map((m) => m.role).join(", ")} signed v${c.versionNo}`, actor.id);
     await AuditService.log({ userId: actor.id, action: "SIGN", entityType: "PerformanceContract", entityId: id, newValues: { roles: mine.map((m) => m.role), version: c.versionNo } });
+    // Once every required signatory has signed the current version the contract becomes ACTIVE
+    // and the signed version is recorded on the contract.
+    const sigsNow = await prisma.performanceContractSignature.findMany({ where: { contractId: id, versionNo: c.versionNo } });
+    const need = requiredSigners(c);
+    const allSigned = need.length > 0 && need.every((n) => sigsNow.some((s) => s.role === n.role && s.userId === n.userId));
+    if (allSigned && c.status !== "ACTIVE") {
+      const meta: any = (c.metadata && typeof c.metadata === "object" && !Array.isArray(c.metadata)) ? c.metadata : {};
+      await prisma.performanceContract.update({ where: { id }, data: { status: "ACTIVE", metadata: { ...meta, signedVersionNo: c.versionNo, fullySignedAt: new Date().toISOString(), fullySignedById: actor.id } } });
+      await PerformanceContractLifecycleService.event(id, "fully_signed", `All ${need.length} signatories signed v${c.versionNo}; contract is active`, actor.id);
+      await AuditService.log({ userId: actor.id, action: "STATUS", entityType: "PerformanceContract", entityId: id, oldValues: { status: c.status }, newValues: { status: "ACTIVE", signedVersionNo: c.versionNo } });
+    }
     return PerformanceContractLifecycleService.detail(id);
   }
 

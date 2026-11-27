@@ -7,6 +7,7 @@ import { requireAnyPermission } from "../middleware/permissionAuth"
 import { PerformanceReviewService } from "../services/PerformanceReviewService"
 import { PerformanceReviewDisputeService } from "../services/PerformanceReviewDisputeService"
 import { prisma } from "../utils/database";
+import AuditService from "../services/AuditService";
 import { scoped, orgOnly, personInScope, departmentInScope } from "../services/PerformanceScope";
 
 const router = express.Router();
@@ -1145,7 +1146,10 @@ router.post("/:id/submit-self-assessment", authenticate, selfGuard, selfRun(asyn
   const r = await prisma.performanceReview.findUnique({ where: { id: req.params.id }, select: { revieweeId: true } });
   if (!r) throw new Error("Performance review not found");
   if (r.revieweeId !== req.user.id) throw new Error("Only the person being reviewed submits the self-assessment.");
-  return PerformanceReviewService.completeCurrentPerformanceReviewStage(req.params.id, req.user);
+  const out: any = await PerformanceReviewService.completeCurrentPerformanceReviewStage(req.params.id, req.user);
+  // PM-14-008: the self-assessment submission is audited alongside rating changes and finalization.
+  await AuditService.log({ userId: req.user.id, action: "SELF_ASSESSMENT_SUBMIT", entityType: "PerformanceReview", entityId: req.params.id, newValues: { stage: out?.stage ?? null, status: out?.status ?? null } }).catch((e: any) => console.warn("[performance-reviews] self-assessment audit failed", e?.message));
+  return out;
 }));
 router.post("/:id/peer-nominations", authenticate, selfGuard, selfRun((req) => PerformanceReviewService.nominateReviewPeers(req.params.id, req.body?.nomineeUserIds || [], req.user)));
 router.post("/peer-nominations/:nominationId/decision", authenticate, guard, selfRun((req) => PerformanceReviewService.decideReviewPeerNomination(req.params.nominationId, req.body?.decision, req.user)));

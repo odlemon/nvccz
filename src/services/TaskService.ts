@@ -1072,7 +1072,7 @@ export class TaskService {
 
       // Any task linked to a performance goal rolls up on change (project milestones → department KPIs).
       if (updatedTask.goalId) {
-        await this.updateLinkedGoalProgress(updatedTask.id);
+        await this.updateLinkedGoalProgress(updatedTask.id, updatedByUserId);
       }
 
       const existingTeam = Array.isArray(existingTask.team) ? existingTask.team : [];
@@ -1244,7 +1244,7 @@ export class TaskService {
       });
 
       if (updatedTask.goalId) {
-        await this.updateLinkedGoalProgress(updatedTask.id);
+        await this.updateLinkedGoalProgress(updatedTask.id, updatedByUserId);
       }
 
       const actorId = updatedByUserId || task.createdBy;
@@ -1385,7 +1385,7 @@ export class TaskService {
     });
 
     if (updatedTask.goalId) {
-      await this.updateLinkedGoalProgress(updatedTask.id);
+      await this.updateLinkedGoalProgress(updatedTask.id, actorId);
     }
 
     await TaskCollaborationService.createSystemMessage({
@@ -2056,7 +2056,7 @@ export class TaskService {
         select: { id: true }
       });
       if (anchor) {
-        await this.updateLinkedGoalProgress(anchor.id);
+        await this.updateLinkedGoalProgress(anchor.id, updatedByUserId);
       } else {
         await this.recalculateGoalProgressFromTasks(goalId);
         const goalAfter = await prisma.performanceGoal.findUnique({ where: { id: goalId } });

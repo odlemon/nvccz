@@ -196,7 +196,9 @@ export class PerformanceContractController {
         periodYear: req.body.periodYear,
         periodLabel: req.body.periodLabel,
         periodStart: req.body.periodStart,
-        periodEnd: req.body.periodEnd
+        periodEnd: req.body.periodEnd,
+        strategyId: req.body.strategyId ? String(req.body.strategyId) : null,
+        goalIds: Array.isArray(req.body.goalIds) ? req.body.goalIds.map(String) : null
       });
       if (typeof out !== "undefined") await applySignatories(out, req.body);
       res.status(201).json({ success: true, ...out });

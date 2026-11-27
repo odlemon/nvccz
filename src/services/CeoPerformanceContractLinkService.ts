@@ -52,32 +52,52 @@ export async function resolveCeoContractIdForCompanyGoal(
 }
 
 /**
- * Link company goals in the contract window to the CEO contract (idempotent).
+ * Link company goals to the CEO contract (idempotent).
+ * PM-14-008: scope is the goals explicitly chosen (`goalIds`) or, failing that, the company goals of the
+ * contract's strategy (given `strategyId`, else the newest active strategy covering the contract period).
+ * Only when no strategy exists does it fall back to unlinked company goals in the period window.
+ * Cancelled/archived goals are never linked.
  */
 export async function syncCompanyGoalsToCeoContract(
   contractId: string,
   periodStart: Date,
-  periodEnd: Date
-): Promise<{ linkedCount: number }> {
+  periodEnd: Date,
+  opts: { strategyId?: string | null; goalIds?: string[] | null } = {}
+): Promise<{ linkedCount: number; strategyId?: string | null }> {
   const windowStart = new Date(periodStart);
   const windowEnd = new Date(periodEnd);
+  const excluded = { NOT: { status: { in: ["cancelled", "CANCELLED", "archived", "ARCHIVED", "deleted"] } } };
+  const base: any = {
+    type: "company",
+    ...excluded,
+    OR: [{ performanceContractId: null }, { performanceContractId: contractId }]
+  };
 
-  const overlapping = await prisma.performanceGoal.findMany({
-    where: {
-      type: "company",
-      startDate: { lte: windowEnd },
-      endDate: { gte: windowStart },
-      OR: [{ performanceContractId: null }, { performanceContractId: contractId }]
-    },
-    select: { id: true, performanceContractId: true }
-  });
+  let strategyId: string | null = null;
+  const chosen = (opts.goalIds || []).map(String).filter(Boolean);
+  if (chosen.length) {
+    base.id = { in: chosen };
+  } else {
+    if (opts.strategyId) {
+      strategyId = String(opts.strategyId);
+    } else {
+      const strategy = await prisma.performanceStrategy.findFirst({
+        where: { status: "ACTIVE", archivedAt: null, periodStart: { lte: windowEnd }, periodEnd: { gte: windowStart } },
+        orderBy: { createdAt: "desc" },
+        select: { id: true }
+      });
+      strategyId = strategy?.id || null;
+    }
+    if (strategyId) base.strategyId = strategyId;
+    else {
+      base.startDate = { lte: windowEnd };
+      base.endDate = { gte: windowStart };
+    }
+  }
 
-  const toLink = overlapping.filter(
-    (g) => g.performanceContractId == null || g.performanceContractId === contractId
-  );
-
+  const toLink = await prisma.performanceGoal.findMany({ where: base, select: { id: true } });
   if (!toLink.length) {
-    return { linkedCount: 0 };
+    return { linkedCount: 0, strategyId };
   }
 
   const result = await prisma.performanceGoal.updateMany({
@@ -85,5 +105,5 @@ export async function syncCompanyGoalsToCeoContract(
     data: { performanceContractId: contractId }
   });
 
-  return { linkedCount: result.count };
+  return { linkedCount: result.count, strategyId };
 }

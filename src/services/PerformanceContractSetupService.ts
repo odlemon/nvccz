@@ -333,6 +333,8 @@ export async function createCEOPerformanceContract(params: {
   reviewerUserId?: string;
   approverUserId?: string;
   rejectIfDuplicate?: boolean;
+  strategyId?: string | null;
+  goalIds?: string[] | null;
 } & CreatePeriodInput) {
   if (!params.subjectUserId?.trim()) {
     throw new Error("subjectUserId (CEO user) is required for CEO performance contract");
@@ -360,7 +362,8 @@ export async function createCEOPerformanceContract(params: {
     const { linkedCount } = await syncCompanyGoalsToCeoContract(
       existing.id,
       periodStart,
-      periodEnd
+      periodEnd,
+      { strategyId: params.strategyId, goalIds: params.goalIds }
     );
     return { contract: existing, created: false, linkedGoalCount: linkedCount };
   }
@@ -383,7 +386,8 @@ export async function createCEOPerformanceContract(params: {
   const { linkedCount } = await syncCompanyGoalsToCeoContract(
     contract.id,
     periodStart,
-    periodEnd
+    periodEnd,
+    { strategyId: params.strategyId, goalIds: params.goalIds }
   );
   return { contract, created: true, linkedGoalCount: linkedCount };
 }

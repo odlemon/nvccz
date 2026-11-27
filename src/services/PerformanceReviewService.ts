@@ -270,6 +270,14 @@ export class PerformanceReviewService {
     // PM-12-004: the conditional write makes simultaneous sign-offs resolve to one; the others get the duplicate message.
     const signed = await prisma.$executeRawUnsafe(`UPDATE performance_reviews SET ${columnSql}=UTC_TIMESTAMP(3), updatedAt=UTC_TIMESTAMP(3) WHERE id=? AND ${columnSql} IS NULL AND isLocked=0`, reviewId);
     if (!signed) throw new Error(`You have already signed off this review as the ${isEmployee ? "employee" : "manager"}.`);
+    // PM-14-008: each sign-off is audited with the party that signed.
+    await AuditService.log({
+      userId: actor.id,
+      action: isEmployee ? "EMPLOYEE_SIGN_OFF" : "MANAGER_SIGN_OFF",
+      entityType: "PerformanceReview",
+      entityId: reviewId,
+      newValues: { party: isEmployee ? "employee" : "manager", stage: review.stage, reviewMeetingAt: workflow.reviewMeetingAt ?? null }
+    }).catch((e: any) => console.warn("[performance-reviews] sign-off audit failed", e?.message));
     return this.withReviewWorkflow(await prisma.performanceReview.findUnique({ where: { id: reviewId } }));
   }
 
@@ -584,6 +592,17 @@ export class PerformanceReviewService {
           }
         }
       });
+
+      // PM-14-008: review creation is audited like rating changes and finalization.
+      if (actor?.id) {
+        await AuditService.log({
+          userId: actor.id,
+          action: "CREATE",
+          entityType: "PerformanceReview",
+          entityId: performanceReview.id,
+          newValues: { revieweeId: performanceReview.revieweeId, reviewerId: performanceReview.reviewerId, reviewType: performanceReview.reviewType, reviewPeriod: performanceReview.reviewPeriod, stage: performanceReview.stage, status: performanceReview.status }
+        }).catch((e: any) => console.warn("[performance-reviews] create audit failed", e?.message));
+      }
 
       return performanceReview;
     } catch (error) {
@@ -1581,6 +1600,21 @@ export class PerformanceReviewService {
     }
   }
 
+  private static async reviewGoalScopeWhere(revieweeId: string, periodStart: Date, periodEnd: Date) {
+    const excluded = { NOT: { status: { in: ["cancelled", "CANCELLED", "archived", "ARCHIVED", "deleted"] } } };
+    const contracts = await prisma.performanceContract.findMany({
+      where: { contractType: "EMPLOYEE", subjectUserId: revieweeId, periodStart: { lte: periodEnd }, periodEnd: { gte: periodStart }, status: { notIn: ["CLOSED", "ARCHIVED", "CANCELLED"] } },
+      orderBy: [{ updatedAt: "desc" }],
+      select: { id: true, status: true }
+    });
+    const contract = contracts.find((c) => c.status === "ACTIVE") || contracts[0];
+    if (contract) {
+      const n = await prisma.performanceGoal.count({ where: { performanceContractId: contract.id, ...excluded } });
+      if (n > 0) return { contractId: contract.id, where: { performanceContractId: contract.id, ...excluded } };
+    }
+    return { contractId: null, where: { assignedToId: revieweeId, startDate: { lte: periodEnd }, endDate: { gte: periodStart }, ...excluded } };
+  }
+
   static async autopopulateQuantitativeSnapshot(reviewId: string, actor: { id: string }) {
     try {
       await this.assertPerformanceReviewAccessByReviewId(reviewId, actor);
@@ -1596,21 +1630,11 @@ export class PerformanceReviewService {
       const periodStart = review.reviewStartDate || new Date(`${review.reviewPeriod}-01-01`);
       const periodEnd = review.reviewEndDate || review.dueDate || new Date();
 
-      const [goals, tasks] = await Promise.all([
-        prisma.performanceGoal.findMany({
-          where: {
-            assignedToId: review.revieweeId,
-            startDate: {
-              lte: periodEnd
-            },
-            endDate: {
-              gte: periodStart
-            }
-          },
-          orderBy: {
-            title: "asc"
-          }
-        }),
+      // PM-14-008: only goals in scope for this reviewee and period - the objectives of the employee's
+      // contract covering the period when one exists - and never cancelled/archived goals.
+      const goalScope = await this.reviewGoalScopeWhere(review.revieweeId, periodStart, periodEnd);
+      const goals = await prisma.performanceGoal.findMany({ where: goalScope.where, orderBy: { title: "asc" } });
+      const [tasks] = await Promise.all([
         prisma.task.findMany({
           where: {
             isTrashed: false,
@@ -1619,7 +1643,8 @@ export class PerformanceReviewService {
             },
             date: {
               lte: periodEnd
-            }
+            },
+            ...(goalScope.contractId ? { goalId: { in: goals.map((g) => g.id) } } : {})
           },
           orderBy: {
             title: "asc"

@@ -649,14 +649,7 @@ export class PerformanceScorecardService {
     };
 
     const goals = await prisma.performanceGoal.findMany({
-      where: {
-        assignedToId: employeeUserId,
-        type: "individual",
-        OR: [
-          { performanceContractId: contract.id },
-          this.buildPeriodWhere(period)
-        ]
-      },
+      where: await this.employeeGoalScopeWhere(employeeUserId, contract.id, period),
       include: {
         kpi: true,
         parentGoal: {
@@ -682,6 +675,17 @@ export class PerformanceScorecardService {
       period,
       goals
     };
+  }
+
+  /**
+   * Goals in scope for an employee scorecard: the objectives on the employee's contract when it
+   * has any, otherwise their individual goals inside the period. Cancelled/archived goals never count.
+   */
+  private static async employeeGoalScopeWhere(employeeUserId: string, contractId: string, period: any) {
+    const excluded = { NOT: { status: { in: ["cancelled", "CANCELLED", "archived", "ARCHIVED", "deleted"] } } };
+    const onContract = await prisma.performanceGoal.count({ where: { performanceContractId: contractId, ...excluded } });
+    if (onContract > 0) return { performanceContractId: contractId, ...excluded };
+    return { assignedToId: employeeUserId, type: "individual", ...this.buildPeriodWhere(period), ...excluded };
   }
 
   private static taskStageDisplayLabel(stage: string) {
@@ -2212,17 +2216,10 @@ export class PerformanceScorecardService {
     }
 
     const goals = await prisma.performanceGoal.findMany({
-      where: {
-        assignedToId: params.employeeUserId,
-        type: "individual",
-        OR: [
-          { performanceContractId: contract.id },
-          this.buildPeriodWhere({
-            periodStart: contract.periodStart,
-            periodEnd: contract.periodEnd
-          })
-        ]
-      },
+      where: await this.employeeGoalScopeWhere(params.employeeUserId, contract.id, {
+        periodStart: contract.periodStart,
+        periodEnd: contract.periodEnd
+      }),
       include: {
         kpi: true,
         parentGoal: {
@@ -2232,7 +2229,8 @@ export class PerformanceScorecardService {
       orderBy: [{ displayOrder: "asc" }, { createdAt: "asc" }]
     });
 
-    const employeeRecord = employeeUser.employee;
+    // Line manager: the payroll employee record first, then the Performance reporting line (users.reporting_manager_id).
+    const employeeRecord = { ...(employeeUser.employee || {}), lineManagerUserId: employeeUser.employee?.lineManagerUserId || employeeUser.reportingManagerId || null };
     const period = {
       periodStart: contract.periodStart,
       periodEnd: contract.periodEnd,
@@ -2694,6 +2692,7 @@ export class PerformanceScorecardService {
         departmentId: true,
         departmentRole: true,
         role: { select: { name: true } },
+        reportingManagerId: true,
         employee: { select: { terminated: true, lineManagerUserId: true } }
       }
     });
@@ -2708,7 +2707,7 @@ export class PerformanceScorecardService {
     if (
       !canSaveEmployeeQualitativeEvaluation(params.viewer, {
         employeeUser: { id: employeeUser.id },
-        employeeRecord: employeeUser.employee
+        employeeRecord: { ...(employeeUser.employee || {}), lineManagerUserId: employeeUser.employee?.lineManagerUserId || employeeUser.reportingManagerId || null }
       })
     ) {
       throw new Error(
@@ -3421,6 +3420,15 @@ export class PerformanceScorecardService {
       }));
     }
 
+    // Department roll-up must use the same task-derived actuals as each employee scorecard.
+    // A child task-completion goal stores no numeric actual on PerformanceGoal, so reading only
+    // resolveStoredGoalActual() here incorrectly made completed employee work contribute 0%.
+    const taskBasedChildGoalIds = departmentGoals
+      .flatMap((goal: any) => goal.subGoals || [])
+      .filter((goal: any) => this.isTaskBasedIndividualGoal(goal))
+      .map((goal: any) => String(goal.id));
+    const tasksByChildGoalId = await this.fetchTasksByGoalIds(taskBasedChildGoalIds);
+
     if (departmentGoals.length > 0 && departmentGoals.every((g: any) => Boolean(g.isPendingApproval))) {
       throw new Error("No scoreable goals available.");
     }
@@ -3467,7 +3475,12 @@ export class PerformanceScorecardService {
         const eligibleChildren = childGoals.filter((cg) => {
           if (!cg.assignedToId) return false;
           const empSc = rollupScorecardByEmployee.get(cg.assignedToId);
-          return Boolean(empSc);
+          if (!empSc) return false;
+          if (this.isTaskBasedIndividualGoal(cg)) {
+            // No linked work means there is no measurable contribution to weight.
+            return (tasksByChildGoalId.get(cg.id) || []).length > 0;
+          }
+          return toNumber(cg.preciseTargetValue ?? cg.targetValue, 0) > 0;
         });
         const { weights: childRollupWeights, warnings: rollupWeightWarnings } =
           resolveDepartmentRollupChildWeights(eligibleChildren, goal.title);
@@ -3476,9 +3489,17 @@ export class PerformanceScorecardService {
         }
         const childContributions = eligibleChildren.map((childGoal, idx) => {
           const childStretch = parseStretchTargetValueFromActivities(childGoal.activities);
+          const taskBased = this.isTaskBasedIndividualGoal(childGoal);
+          const childTasks = taskBased ? (tasksByChildGoalId.get(childGoal.id) || []) : [];
+          const childTarget = taskBased
+            ? childTasks.length
+            : toNumber(childGoal.preciseTargetValue ?? childGoal.targetValue, 0);
+          const childActual = taskBased
+            ? childTasks.filter((task) => normaliseTaskStage(task.stage) === "completed").length
+            : resolveStoredGoalActual(childGoal).value;
           const childProgress = computeGoalProgress({
-            actualValue: resolveStoredGoalActual(childGoal).value,
-            targetValue: toNumber(childGoal.preciseTargetValue ?? childGoal.targetValue, 0),
+            actualValue: childActual,
+            targetValue: childTarget,
             isReverseKpi: childGoal.isReverseKpi,
             stretchScoringEnabled: departmentContract.stretchScoringEnabled,
             stretchTargetValue: childStretch
@@ -5028,6 +5049,56 @@ export class PerformanceScorecardService {
    * For scorecard UI: users with an overlapping **EMPLOYEE** performance contract for the period
    * (same window as `getEmployeeScorecard`). Excludes **CEO** — they use the CEO contract scorecard.
    */
+  static async listEmployeesForScorecardSelector() {
+    const userSelect = {
+      id: true,
+      firstName: true,
+      lastName: true,
+      email: true,
+      userDepartment: true,
+      departmentRole: true,
+      roleCode: true,
+      role: { select: { name: true } },
+      employee: { select: { terminated: true } }
+    } as const;
+    const [employeeRows, contractRows] = await Promise.all([
+      prisma.employee.findMany({
+        where: { terminated: false },
+        select: { user: { select: userSelect } }
+      }),
+      // Some valid employee contracts predate (or lack) an Employee profile row.
+      // Include their subject so a contract that can be scored is selectable.
+      prisma.performanceContract.findMany({
+        where: {
+          contractType: "EMPLOYEE",
+          subjectUserId: { not: null },
+          status: { notIn: ["ARCHIVED", "CANCELLED"] }
+        },
+        select: { subjectUser: { select: userSelect } }
+      })
+    ]);
+    const users = new Map<string, any>();
+    for (const row of employeeRows) if (row.user && !row.user.employee?.terminated) users.set(row.user.id, row.user);
+    for (const row of contractRows) {
+      const user = row.subjectUser;
+      if (user && !user.employee?.terminated) users.set(user.id, user);
+    }
+
+    return [...users.values()]
+      .filter((user) => user && !isCEO({ ...user, role: user.role }))
+      .map((user) => ({
+        id: user.id,
+        firstName: user.firstName,
+        lastName: user.lastName,
+        email: user.email,
+        userDepartment: user.userDepartment,
+        departmentRole: user.departmentRole,
+        roleCode: user.roleCode,
+        roleName: user.role?.name ?? null
+      }))
+      .sort((a, b) => `${a.firstName || ""} ${a.lastName || ""}`.localeCompare(`${b.firstName || ""} ${b.lastName || ""}`));
+  }
+
   static async listEmployeesWithContractForScorecardPeriod(params: {
     periodStart?: string;
     periodEnd?: string;
