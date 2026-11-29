@@ -62,6 +62,37 @@ export function isCeoOrPlatformAdministrator(user: any): boolean {
   return isCeo(user) || isPlatformAdministrator(user);
 }
 
+/**
+ * Accounting approval authority (NVCCZ rule, 2026-11): only the Finance Manager and the CFO approve anything in
+ * Accounting — posting journals, approving invoices, credit notes, customers, payments and payment runs, cashbook
+ * approvals, treasury accruals, period close/reopen. The keys below are the approver keys: whoever else holds them
+ * (CEO, platform administrators, a role JSON that carries them) is treated as not holding them. Finance Officers and
+ * Finance Assistants prepare and submit; the services' maker-checker then queues their work for an approver.
+ * Identity is exact (role code or role name), not the loose wording signals isCfoUser uses, so a UAT role named
+ * "... Temporary CFO Access" is not an approver.
+ */
+export const ACCOUNTING_APPROVER_KEYS = new Set(["manage_ledger", "accounting.treasury.approve", "accounting.period_lock.override"]);
+const ACCOUNTING_APPROVER_IDENTITIES = new Set(["FIN_MGR", "FINANCE_MANAGER", "CFO", "CHIEF_FINANCIAL_OFFICER"]);
+
+export function isAccountingApprover(user: any): boolean {
+  if (!user) return false;
+  const norm = (v: unknown) => String(v || "").trim().toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_|_$/g, "");
+  // The assigned role row decides; the denormalised users.roleCode is only a fallback when no role row is loaded
+  // (a stale roleCode "CFO" on a user whose role is now "admin" must not make them an approver).
+  const identities = user.role ? [user.role.code, user.role.name] : [user.roleCode];
+  return identities.some((v) => ACCOUNTING_APPROVER_IDENTITIES.has(norm(v)));
+}
+
+/** A system integration acting on a workflow's behalf (e.g. portfolio fee billing posts its own invoice), not a person. */
+function isAccountingSystemActor(user: any): boolean {
+  return String(user?.roleCode || "").trim().toUpperCase() === "INTEGRATION" && String(user?.role?.name || "") === "Integration" && !user?.role?.id;
+}
+
+/** The Accounting Audit Trail (page and API) is for the CEO and system administrators only — not Finance Manager or CFO. */
+export function canViewAccountingAuditTrail(user: any): boolean {
+  return isCeoOrPlatformAdministrator(user);
+}
+
 export function isCfoUser(user: any): boolean {
   if (!user) return false;
   const code = String(user.roleCode || "")
@@ -113,6 +144,8 @@ export function userHasEffectivePermission(user: any, permissionName: string): b
     const grants = assigned.activeVersion.permissions;
     return Boolean(grants && typeof grants === "object" && grants[permissionName] === true);
   }
+  // Accounting approver keys: Finance Manager / CFO only, ahead of every administrator or CEO bypass below.
+  if (ACCOUNTING_APPROVER_KEYS.has(permissionName) && !isAccountingApprover(user) && !isAccountingSystemActor(user)) return false;
   // Payroll administration is limited to the three designated business roles.
   // Other staff, including Finance managers and executives, retain employee
   // self-service through the separately authenticated and self-scoped My Pay API.

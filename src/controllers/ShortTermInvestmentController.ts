@@ -5,7 +5,7 @@ import { AuthRequest } from "../middleware/authenticate";
 import { prisma } from "../utils/database";
 import AuditService from "../services/AuditService";
 import { ShortTermInvestmentService } from "../services/ShortTermInvestmentService";
-import { isModulePrivilegedUser } from "../config/cfoModulePermissions";
+import { isAccountingApprover, isCfoUser } from "../config/cfoModulePermissions";
 import { evaluateInvestmentThreshold } from "../services/PaymentInvestmentApprovalService";
 import { Department } from "../services/ProcurementService";
 
@@ -197,7 +197,8 @@ export class ShortTermInvestmentController {
         payload.principal,
         payload.currencyId
       );
-      if (requiresApproval && !isModulePrivilegedUser(req.user)) {
+      // Above the threshold only the CFO books directly (an approver by role, so no administrator bypass).
+      if (requiresApproval && !(isAccountingApprover(req.user) && isCfoUser(req.user))) {
         const { ApprovalService } = await import("../services/ApprovalService");
         // No ShortTermInvestmentInstrument row exists yet — synthesize a placeholder id for the
         // ApprovalRequest; the real instrument (and its real id) is only created on approval.

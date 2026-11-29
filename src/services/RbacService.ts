@@ -1,5 +1,6 @@
 import { prisma } from "../utils/database";
 import AuditService from "./AuditService";
+import { ACCOUNTING_APPROVER_KEYS, isAccountingApprover } from "../config/cfoModulePermissions";
 import { STAFF_RBAC_CATALOG, STAFF_MODULE_ALIASES, moduleAccessKey, rbacKey, type RbacAction } from "../config/rbacCatalog";
 import { PORTFOLIO_CATALOGUE_VERSION, PORTFOLIO_PERMISSION_KEYS, portfolioCatalogue } from "../config/portfolioRbacCatalog";
 
@@ -268,6 +269,9 @@ export class RbacService {
       for (const key of [...permissions]) if (key.startsWith("performance.")) permissions.delete(key);
     }
     const visibleModules = marketingOfficer ? modules.filter((module) => !["performance", "performance-management"].includes(module)) : modules;
+    // Accounting approver keys are Finance Manager / CFO only (cfoModulePermissions): never report them to anyone else,
+    // so no screen offers an approval the server will refuse.
+    if (!isAccountingApprover(user)) for (const key of ACCOUNTING_APPROVER_KEYS) permissions.delete(key);
     return { permissions: [...permissions].sort(), modules: [...new Set(visibleModules)], isAdministrator: administrator };
   }
 

@@ -159,7 +159,7 @@ export class InvoiceReceiptService {
     if (!invoice || !invoice.isActive) fail("Invoice not found.", 404);
     if (invoice.status !== "DRAFT") fail(`Only draft invoices can be submitted. ${invoice.invoiceNumber} is ${invoice.status}.`, 409);
 
-    const canPost = isModulePrivilegedUser(user) || userHasEffectivePermission(user, "manage_ledger");
+    const canPost = userHasEffectivePermission(user, "manage_ledger"); // Finance Manager / CFO only
     // Posting the sale is the approver half of maker-checker: a preparer only asks for approval, and no journal exists
     // until an approver submits the invoice.
     if (!canPost) return this.requestApproval(invoice, user);
@@ -239,7 +239,7 @@ export class InvoiceReceiptService {
   /** An approver sends a draft that is awaiting approval back to its requester, with a reason. The draft is editable again. */
   static async returnToRequester(id: string, note: any, user: any) {
     if (!user?.id) fail("User not authenticated.", 401);
-    if (!(isModulePrivilegedUser(user) || userHasEffectivePermission(user, "manage_ledger"))) fail("You need the manage ledger permission (Finance Manager) to return an invoice to its requester.", 403);
+    if (!userHasEffectivePermission(user, "manage_ledger")) fail("You need the manage ledger permission (Finance Manager) to return an invoice to its requester.", 403);
     const reason = String(note ?? "").trim().slice(0, 2000);
     if (!reason) fail("A reason is required to return an invoice to its requester.", 400);
     const invoice = await prisma.invoice.findUnique({ where: { id }, include: { currency: true, customer: true } });
@@ -357,7 +357,7 @@ export class InvoiceReceiptService {
     if (bank.currencyId === invoice.currencyId && cash > outstanding + 0.005) fail(`Receipt amount cannot exceed the outstanding balance of ${invoice.currency?.code} ${outstanding.toFixed(2)}.`);
     const reference = (params.reference || "").trim() || this.defaultReference(invoice, receiptDate);
     // a preparer's receipt goes through maker-checker like every other cashbook receipt
-    const canPostReceipt = isModulePrivilegedUser(user) || userHasEffectivePermission(user, "manage_ledger");
+    const canPostReceipt = userHasEffectivePermission(user, "manage_ledger"); // Finance Manager / CFO only
     await this.receive(invoice, bank, cash, receiptDate, reference, userId, (params.notes || "").trim() || undefined, settlementDiscount, !canPostReceipt);
     await prisma.invoice.update({ where: { id }, data: { paymentMethod: method } });
     return InvoiceService.getInvoiceById(id);

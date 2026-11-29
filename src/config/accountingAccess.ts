@@ -38,7 +38,9 @@ export const ACC = {
 const READ_ANY = [ACC.VIEW, ACC.MANAGE, ACC.LEDGER_VIEW, ACC.LEDGER_POST, ACC.REPORTS];
 const REPORTS_READ = [ACC.REPORTS];
 
-export type AccessRule = { read?: string[]; write?: string[]; any?: string[] };
+/** `who` adds an identity check on top of the keys: "approver" = Finance Manager or CFO (isAccountingApprover),
+ *  "audit" = CEO or a system administrator (canViewAccountingAuditTrail). */
+export type AccessRule = { read?: string[]; write?: string[]; any?: string[]; who?: "approver" | "audit" };
 /**
  * Rules by path (after the mount, e.g. "/api/accounting/journal-entries/x/post"), first match wins; "write" means any
  * method other than GET/HEAD/OPTIONS. A rule with `any` applies to every method. `exempt` routes keep only their own
@@ -61,9 +63,16 @@ export const ACCOUNTING_EXEMPT: RegExp[] = [
 export const ACCOUNTING_RULES: Array<[RegExp, AccessRule]> = [
   // Access Control is an administrator/CEO-only review, including direct API calls.
   [/^\/api\/accounting\/access(\/|$)/, { any: [ACC.ACCESS] }],
-  // Period audit and close-task data are not general accounting records; keep
-  // the API policy aligned with the corresponding restricted pages.
-  [/^\/api\/accounting\/audit(\/|$)/, { read: [ACC.PERIOD_AUDIT, ACC.ACCESS] }],
+  // The Audit Trail (every method: list, export, integrity, gap acknowledgement) is for the CEO and system
+  // administrators only — Finance Manager and CFO included in the refusal unless they also hold one of those roles.
+  [/^\/api\/accounting\/audit(\/|$)/, { any: [ACC.VIEW, ACC.PERIOD_AUDIT, ACC.ACCESS], who: "audit" }],
+  [/^\/api\/accounting\/journal-entries\/audit-trail(\/|$)/, { any: [ACC.VIEW, ACC.PERIOD_AUDIT, ACC.ACCESS], who: "audit" }],
+  // Closing or reopening a period (committing lock changes) is an approval: Finance Manager / CFO. Drafting the
+  // changes, fiscal years and close tasks stay with period managers (Finance Officers and Assistants included).
+  [/^\/api\/accounting\/fiscal-calendar\/locks\/commit\/?$/, { any: [ACC.PERIOD_MANAGE], who: "approver" }],
+  [/^\/api\/cashbook\/periods\/lock\/?$/, { any: [ACC.PERIOD_MANAGE], who: "approver" }],
+  // approving a suggested bank match or rejecting a reconciliation result is an approval
+  [/^\/api\/accounting\/bank-reconciliation\/(approve-match|results\/[^/]+\/reject)\/?$/, { any: [ACC.BANK_REC], who: "approver" }],
   [/^\/api\/accounting\/close-tasks(\/|$)/, { read: [ACC.PERIOD_VIEW, ACC.PERIOD_MANAGE, ACC.PERIOD_AUDIT], write: [ACC.PERIOD_MANAGE] }],
   // Portfolio/PE feeds expose financial reporting data and require the same
   // report permission as Accounting statements, regardless of their legacy

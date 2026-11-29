@@ -17,20 +17,25 @@ const K = {
   VIEW: "view_accounting", MANAGE: "manage_accounting", LV: "view_ledger", LP: "manage_ledger",
   REP: "view_financial_reports", REPM: "manage_financial_reports", BANK: "bank_reconciliation",
   PV: "accounting.period_lock.view", PM: "accounting.period_lock.manage", PA: "accounting.period_lock.audit_view",
-  PO: "accounting.period_lock.override", TR: "accounting.treasury.manage", TRA: "accounting.treasury.approve",
+  PO: "accounting.period_lock.override", TRV: "accounting.treasury.view", TRC: "accounting.treasury.create", TR: "accounting.treasury.manage", TRA: "accounting.treasury.approve",
   ACC: "accounting.access.manage", TV: "accounting.timesheets.view", TM: "accounting.timesheets.manage",
 };
-const ALL = Object.values(K);
+const MANAGED_ACCOUNTING = Object.values(K);
+const ALL = MANAGED_ACCOUNTING.filter((key) => key !== K.TRC);
+const CFO = ALL.filter((key) => key !== K.ACC);
 const TIME_VIEW = [K.TV];
 const TIME_MANAGER = [K.TV, K.TM];
 const PREPARER = [K.VIEW, K.MANAGE, K.LV, K.REP, K.BANK, K.PV, K.TR, K.TV];
 const FINANCE_MANAGER = [K.VIEW, K.MANAGE, K.LV, K.LP, K.REP, K.REPM, K.BANK, K.PV, K.PM, K.PA, K.TR, K.TRA, K.TV, K.TM];
-const FINANCE_ASSISTANT = [K.VIEW, K.MANAGE, K.LV, K.TV];
+// NVCCZ rule (2026-11): Finance Officer and Finance Assistant do everything in Accounting except approve and the Audit
+// Trail. Approver keys (manage_ledger, treasury approve, period override) stay with Finance Manager / CFO, and the code
+// refuses them to anyone else anyway (cfoModulePermissions ACCOUNTING_APPROVER_KEYS). Same set as
+// NVCCZ_Training_Admin_Notes/accounting_roles_2026-11-29.sql.
+const FINANCE_PREPARER_FULL = [K.VIEW, K.MANAGE, K.LV, K.REP, K.REPM, K.BANK, K.PV, K.PM, K.TRV, K.TRC, K.TR, K.TV];
+const FINANCE_ASSISTANT = FINANCE_PREPARER_FULL;
 const FINANCE_AUDITOR = [K.VIEW, K.LV, K.REP, K.PV, K.PA, K.TV];
 const EXTERNAL_AUDITOR = [K.VIEW, K.LV, K.REP, K.PV, K.PA];
 const PAYROLL_MANAGER = [K.VIEW, K.LV, K.TV, K.TM];
-const CFO = ALL.filter((key) => key !== K.ACC);
-
 const ROLE_DEFINITIONS = [
   { name: "admin", code: "ADMIN", department: "Administration", description: "Platform administrator" },
   { name: "System Administrator", code: "SYSADMIN", department: "IT", description: "Platform administrator" },
@@ -55,7 +60,8 @@ const norm = (value: unknown) => String(value || "").trim().toUpperCase().replac
 const ADMIN = new Set(["ADMIN", "ADMINISTRATOR", "SYSADMIN", "SYSTEM_ADMIN", "SYSTEM_ADMINISTRATOR", "SUPER_ADMIN", "SUPERADMIN"]);
 const CFO_NAMES = new Set(["CFO", "CHIEF_FINANCIAL_OFFICER"]);
 const FINANCE_MANAGER_NAMES = new Set(["FIN_MGR", "FINANCE_MANAGER"]);
-const ACCOUNTANT_NAMES = new Set(["ACCOUNTANT", "FIN_OFF", "FINANCE_OFFICER"]);
+const ACCOUNTANT_NAMES = new Set(["ACCOUNTANT"]);
+const OFFICER_NAMES = new Set(["FIN_OFF", "FINANCE_OFFICER"]);
 const ASSISTANT_NAMES = new Set(["FIN_ASST", "FINANCE_ASSISTANT"]);
 const INTERNAL_AUDITOR_NAMES = new Set(["INT_AUDITOR", "INTERNAL_AUDITOR"]);
 const EXTERNAL_AUDITOR_NAMES = new Set(["EXT_AUDITOR", "EXTERNAL_AUDITOR"]);
@@ -73,6 +79,7 @@ function grantsForRole(role: any): string[] {
   if (matches(CFO_NAMES)) return CFO;
   if (tokens.has("CEO")) return ALL; // Explicit task override: CEO has all Accounting permissions.
   if (matches(FINANCE_MANAGER_NAMES)) return FINANCE_MANAGER;
+  if (matches(OFFICER_NAMES)) return FINANCE_PREPARER_FULL;
   if (matches(ACCOUNTANT_NAMES)) return PREPARER;
   if (matches(ASSISTANT_NAMES)) return FINANCE_ASSISTANT;
   if (matches(INTERNAL_AUDITOR_NAMES)) return FINANCE_AUDITOR;
@@ -131,9 +138,9 @@ async function main() {
     if (String(role.description || "").startsWith("Custom performance role")) { skipped += 1; continue; }
     const before = Array.isArray(role.permissions) ? role.permissions.filter((entry) => entry && typeof entry === "object" && entry.name) : [];
     const desired = grantsForRole(role);
-    const next = before.filter((entry) => !ALL.includes(entry.name));
+    const next = before.filter((entry) => !MANAGED_ACCOUNTING.includes(entry.name));
     for (const key of desired) next.push({ name: key, value: true });
-    const currentManaged = before.filter((entry) => ALL.includes(entry.name)).map((entry) => ({ name: entry.name, value: entry.value === true })).sort((a, b) => a.name.localeCompare(b.name));
+    const currentManaged = before.filter((entry) => MANAGED_ACCOUNTING.includes(entry.name)).map((entry) => ({ name: entry.name, value: entry.value === true })).sort((a, b) => a.name.localeCompare(b.name));
     const targetManaged = desired.map((name) => ({ name, value: true })).sort((a, b) => a.name.localeCompare(b.name));
     if (JSON.stringify(currentManaged) === JSON.stringify(targetManaged)) continue;
     console.log(`[${CHECK ? "would update" : "update"}] ${role.name}: ${targetManaged.map((entry) => entry.name).join(", ") || "no Accounting grants"}`);

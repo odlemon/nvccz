@@ -7,8 +7,14 @@
  */
 import { authenticate } from "./authenticate";
 import { isExternalPortalUser } from "../utils/portalAuth";
-import { userHasEffectivePermission } from "../config/cfoModulePermissions";
+import { userHasEffectivePermission, isAccountingApprover, canViewAccountingAuditTrail } from "../config/cfoModulePermissions";
 import { ACCOUNTING_EXEMPT, ACCOUNTING_RULES, ACCOUNTING_DEFAULT } from "../config/accountingAccess";
+
+/** The identity a route's rule demands on top of its keys (null = none, or the route is exempt). */
+export function accountingIdentityFor(path: string): "approver" | "audit" | null {
+  if (ACCOUNTING_EXEMPT.some((re) => re.test(path))) return null;
+  return accountingRuleFor(path).who || null;
+}
 
 const READ_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
@@ -35,7 +41,14 @@ export function accountingAccessGuard(req: any, res: any, next: any) {
     if (!user) return res.status(401).json({ success: false, message: "Unauthorized" });
     if (isExternalPortalUser(user)) return res.status(403).json({ success: false, message: "Accounting is not available to portal accounts." });
     if (!keys.some((k) => userHasEffectivePermission(user, k))) {
-      return res.status(403).json({ success: false, message: "Your role does not include this part of Accounting.", code: "ACCOUNTING_FORBIDDEN" });
+      return res.status(403).json({ success: false, message: `Your role does not hold the Accounting permission this action requires. Required permission: ${keys.join(" or ")}.`, code: "ACCOUNTING_FORBIDDEN" });
+    }
+    const who = accountingIdentityFor(path);
+    if (who === "audit" && !canViewAccountingAuditTrail(user)) {
+      return res.status(403).json({ success: false, message: "The Accounting audit trail is available to the CEO and system administrators only.", code: "ACCOUNTING_AUDIT_FORBIDDEN" });
+    }
+    if (who === "approver" && !isAccountingApprover(user)) {
+      return res.status(403).json({ success: false, message: "Only a Finance Manager or the CFO can approve this in Accounting.", code: "ACCOUNTING_APPROVER_REQUIRED" });
     }
     next();
   });

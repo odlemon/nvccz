@@ -12,7 +12,8 @@ import AuditService from "./AuditService";
 import { userHasEffectivePermission, isModulePrivilegedUser } from "../config/cfoModulePermissions";
 
 const fail = (message: string, statusCode = 400): never => { throw Object.assign(new Error(message), { statusCode }); };
-export const canPostLedger = (user: any) => !!user && (isModulePrivilegedUser(user) || userHasEffectivePermission(user, "manage_ledger"));
+// Finance Manager / CFO only: manage_ledger is an approver key (cfoModulePermissions ACCOUNTING_APPROVER_KEYS); no admin bypass.
+export const canPostLedger = (user: any) => !!user && userHasEffectivePermission(user, "manage_ledger");
 const nameOf = (u: any) => [u?.firstName, u?.lastName].filter(Boolean).join(" ") || u?.email || "A colleague";
 const r2 = (n: any) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 

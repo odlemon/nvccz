@@ -1,6 +1,6 @@
 // @ts-nocheck
 import { prisma } from "../utils/database";
-import { isModulePrivilegedUser } from "../config/cfoModulePermissions";
+import { isModulePrivilegedUser, isAccountingApprover } from "../config/cfoModulePermissions";
 import { persistProcurementEntityRejection } from "../utils/procurementRejectionPersistence";
 import { Department, DepartmentRole } from "./ProcurementService";
 import { UserMasterPolicyService } from "./UserMasterPolicyService";
@@ -16,12 +16,19 @@ const PROCUREMENT_APPROVAL_STAGES = new Set([
 // of them acts first, and the rest of that step closes. Accounting executions follow procurement here: the investment
 // booking, the payment run and the chart-of-accounts change each need one approver of the step, not all of them.
 const ONE_DECISION_STAGES = new Set([...PROCUREMENT_APPROVAL_STAGES, "PAYMENT_EXECUTION", "INVESTMENT_BOOKING", "MASTER_DATA_COA"]);
+const ACCOUNTING_APPROVAL_STAGES = new Set(["PAYMENT_EXECUTION", "INVESTMENT_BOOKING", "MASTER_DATA_COA"]);
 
 async function approverCanActOnApproval(
   tx: any,
   approval: { approverId: string; request?: { stageType?: string } | null },
   approverId: string
 ): Promise<boolean> {
+  // Accounting approvals (payment execution, investment booking, chart-of-accounts change) are decided by a Finance
+  // Manager or the CFO only — the person named on the step must also be one, and no administrator stands in.
+  if (ACCOUNTING_APPROVAL_STAGES.has(String(approval.request?.stageType || ""))) {
+    const accountingApprover = await tx.user.findUnique({ where: { id: approverId }, include: { role: true } });
+    return approval.approverId === approverId && isAccountingApprover(accountingApprover);
+  }
   if (approval.approverId === approverId) return true;
   const approver = await tx.user.findUnique({
     where: { id: approverId },
