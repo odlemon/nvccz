@@ -4,6 +4,7 @@ import { TaskService } from "../services/TaskService";
 import { TaskLifecycleService } from "../services/TaskLifecycleService";
 import { TaskCollaborationService } from "../services/TaskCollaborationService";
 import { parseDate } from "../utils/dateHelper";
+import { perfActor, departmentUserIds } from "../services/PerformanceScope";
 
 /** Platform admin — sees all tasks on GET /tasks/my; others see team membership only. */
 function isTasksAdminUser(user: { role?: { name?: string } | null; roleCode?: string | null }): boolean {
@@ -68,7 +69,7 @@ export class TaskController {
         task
       });
     } catch (error: any) {
-      res.status(400).json({
+      res.status(error?.statusCode === 403 ? 403 : 400).json({
         success: false,
         message: error.message
       });
@@ -108,7 +109,25 @@ export class TaskController {
       if (category) filters.category = String(category).trim();
       if (includeArchived === "true") filters.includeArchived = true;
 
-      const tasks = await TaskService.getAllTasks(filters);
+      const all = await TaskService.getAllTasks(filters);
+      // Performance-linked tasks follow the Performance data scope (UAT PM-01-004): outside the organisation scope a caller
+      // sees only those they created, are on, or that belong to their department / reporting line. Plain tasks are unchanged
+      // (Home's team workload reads them org-wide).
+      let tasks = all;
+      if (!isTasksAdminUser(req.user)) {
+        const a = await perfActor(req.user);
+        if (!a.org) {
+          const mine = new Set(a.scope === "department" ? await departmentUserIds(a) : []);
+          mine.add(a.id);
+          tasks = all.filter((t: any) => {
+            if (!t.goalId && !t.isPerformanceTask && a.scope !== "self") return true;
+            const team = Array.isArray(t.team) ? t.team.map(String) : [];
+            if (t.createdBy === a.id || team.includes(a.id)) return true;
+            if (a.scope !== "department") return false;
+            return team.some((id: string) => mine.has(id)) || (!!t.department && !!a.departmentName && String(t.department).toLowerCase() === a.departmentName.toLowerCase());
+          });
+        }
+      }
 
       res.status(200).json({
         success: true,
@@ -163,10 +182,18 @@ export class TaskController {
         : await TaskService.getUserTasks(userId, filters);
 
       // Field name stays `goalId`; value is the linked goal title for display (not the UUID).
-      const tasksForClient = tasks.map((task: { goalId?: string | null; goal?: { title?: string } | null }) => ({
-        ...task,
-        goalId: task.goal?.title ?? null
-      }));
+      // ?view=list: the list shape (no activity history, assets or nested application; goal and creator trimmed to the
+      // fields lists show). The drawer reads the full task from GET /tasks/:id. Without view=list the shape is unchanged.
+      const lean = String((req.query as any).view || "") === "list";
+      const tasksForClient = tasks.map((task: any) => {
+        const row: any = { ...task, goalId: task.goal?.title ?? null };
+        if (lean) {
+          delete row.activities; delete row.assets; delete row.application;
+          if (row.goal) row.goal = { id: row.goal.id, title: row.goal.title, type: row.goal.type, stage: row.goal.stage, status: row.goal.status };
+          if (row.creator) row.creator = { id: row.creator.id, firstName: row.creator.firstName, lastName: row.creator.lastName };
+        }
+        return row;
+      });
 
       res.status(200).json({
         success: true,
@@ -190,11 +217,14 @@ export class TaskController {
 
       await TaskLifecycleService.assertCanAccess(id, req.user?.id);
 
-      const task = await TaskService.getTaskById(id);
+      const task: any = await TaskService.getTaskById(id);
+      // Tell the client whether this caller may change it, so a read-only viewer gets no move/edit controls (PM-01-007).
+      const { performanceTaskWritable } = await import("../services/TaskService");
+      const canEdit = await performanceTaskWritable(task, req.user?.id);
 
       res.status(200).json({
         success: true,
-        task
+        task: task ? { ...task, readOnly: !canEdit, permissions: { canEdit } } : task
       });
     } catch (error: any) {
       res.status(404).json({
@@ -256,7 +286,7 @@ export class TaskController {
         task
       });
     } catch (error: any) {
-      res.status(error?.statusCode === 403 ? 403 : 400).json({
+      res.status([403, 409].includes(error?.statusCode) ? error.statusCode : 400).json({
         success: false,
         message: error.message
       });
@@ -274,6 +304,12 @@ export class TaskController {
           success: false,
           message: "Stage is required"
         });
+      }
+      // UAT PM-07-006: outside production a client can ask for a simulated server failure to test its rollback.
+      if (process.env.NODE_ENV !== "production" && String(req.headers["x-simulate-failure"] || "") === "task-stage") {
+        const e: any = new Error("The task status could not be saved because the server failed (simulated). Nothing was changed; try again.");
+        e.statusCode = 500;
+        throw e;
       }
 
       const task = await TaskService.updateTaskStage(
@@ -293,9 +329,17 @@ export class TaskController {
         task
       });
     } catch (error: any) {
-      res.status(error?.statusCode === 403 ? 403 : 400).json({
+      // UAT PM-07-006: a refused or failed status change is traceable (request id + audit row); nothing is reported as saved.
+      const requestId = require("crypto").randomUUID();
+      const status = [403, 409, 500].includes(error?.statusCode) ? error.statusCode : 400;
+      try {
+        const AuditService = (await import("../services/AuditService")).default;
+        await AuditService.log({ userId: req.user?.id || null, action: "TASK_STAGE_UPDATE_FAILED", entityType: "Task", entityId: String(req.params.id), newValues: { requestId, requestedStage: req.body?.stage ?? null, httpStatus: status, message: String(error?.message || "").slice(0, 300) } });
+      } catch (_) { /* audit is best effort */ }
+      res.status(status).json({
         success: false,
-        message: error.message
+        message: error.message,
+        requestId
       });
     }
   }
@@ -736,7 +780,7 @@ export class TaskController {
         data: result
       });
     } catch (error: any) {
-      return res.status(400).json({
+      return res.status(error?.statusCode === 409 ? 409 : 400).json({
         success: false,
         message: error.message
       });

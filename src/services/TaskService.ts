@@ -350,6 +350,7 @@ function stageSystemMessage(stage: string) {
     todo: "To Do",
     delayed: "Delayed",
     in_progress: "In Progress",
+    mid_way: "Mid-way",
     completed: "Complete",
     amber: "Amber",
     red: "Red",
@@ -412,6 +413,8 @@ export function computeTaskPercentage(task: any): number {
     case 'completed':
       return 100;
     case 'in_progress':
+      return 50;
+    case 'mid_way':
       return 50;
     case 'todo':
       return 0;
@@ -556,6 +559,36 @@ export interface HistoricalTaskEntryRequest {
   source?: string;
 }
 
+
+/**
+ * Who may change a performance-linked task (UAT PM-01-007): its creator, the people on it, a manager who holds one of
+ * them in scope (department scope / reporting line), or a platform / Performance administrator. Everyone else who can
+ * see it (executives, HR oversight) reads it only. Plain and due-diligence tasks keep their own rules.
+ */
+export async function performanceTaskWritable(task: any, actorId?: string): Promise<boolean> {
+  if (!task || (!task.goalId && !task.isPerformanceTask) || (task.fromDueDiligence && task.applicationId)) return true;
+  if (!actorId) return false;
+  if (task.createdBy === actorId) return true;
+  const team = Array.isArray(task.team) ? task.team.map(String) : (() => { try { return JSON.parse(String(task.team || "[]")).map(String); } catch { return []; } })();
+  if (team.includes(actorId)) return true;
+  const actor: any = await prisma.user.findUnique({ where: { id: actorId }, include: { role: true } });
+  if (!actor) return false;
+  const roleName = String(actor.role?.name || actor.roleCode || "").trim().toLowerCase();
+  if (["admin", "super admin", "superadmin", "system administrator"].includes(roleName)) return true;
+  const { perfActor, personInScope, isPerfAdmin } = await import("./PerformanceScope");
+  if (isPerfAdmin(actor)) return true;
+  const a = await perfActor(actor);
+  if (a.org) return false;
+  for (const id of team) if (await personInScope(a, id)) return true;
+  return false;
+}
+export async function assertPerformanceTaskWriteAccess(task: any, actorId?: string) {
+  if (!actorId) return;
+  if (await performanceTaskWritable(task, actorId)) return;
+  const err: any = new Error("This task is read-only for you: only the people on it and their manager can change it.");
+  err.statusCode = 403;
+  throw err;
+}
 
 /**
  * Due-diligence tasks belong to the deal team. Another analyst must not change them (UAT CFG-005 / DD-004).
@@ -743,6 +776,22 @@ export class TaskService {
           }
           throw new Error("Cannot link tasks to a goal until the goal is active.");
         }
+        // UAT PM-01-005: work on an individual goal goes to its owner or to people the creator manages, and only someone who
+        // may act on the owner (themselves, their manager / department scope, or the organisation scope) may set it.
+        if (!request.fromDueDiligence && !request.applicationId && String(goal.type).toLowerCase() === "individual" && goal.assignedToId) {
+          const { perfActor, personInScope } = await import("./PerformanceScope");
+          const actor = await perfActor(creator);
+          if (!actor.org) {
+            const ownerOk = await personInScope(actor, goal.assignedToId);
+            const strangers: string[] = [];
+            for (const id of teamUserIds) if (id !== goal.assignedToId && !(await personInScope(actor, id))) strangers.push(id);
+            if (!ownerOk || strangers.length) {
+              const e: any = new Error(strangers.length ? "Tasks on this goal can only be assigned to its owner or to people who report to you." : "You can only add tasks to the goals of people who report to you.");
+              e.statusCode = 403;
+              throw e;
+            }
+          }
+        }
         if (normalizedIsPerformanceTask && normalizedGoalId) {
           console.log(
             breakdownLogTag,
@@ -859,6 +908,21 @@ export class TaskService {
       });
 
       const [taskWithApplication] = await attachApplicationDataToTasks([task]);
+      // A new task on a goal changes that goal's progress at once (not only on a later task edit).
+      if (normalizedGoalId) {
+        try {
+          const goalAfter = await this.recalculateGoalProgressFromTasks(normalizedGoalId);
+          if (goalAfter.kpiId) {
+            const { PerformanceGoalService } = await import("./PerformanceGoalService");
+            await PerformanceGoalService.recalculateKPIProgress(goalAfter.kpiId);
+          }
+          if (goalAfter.parentGoalId) {
+            await this.updateParentGoalProgress(goalAfter.parentGoalId);
+          }
+        } catch (recountErr) {
+          console.error(`Failed to recount goal ${normalizedGoalId} after task create:`, recountErr);
+        }
+      }
       if (normalizedIsPerformanceTask && normalizedGoalId) {
         console.log(
           breakdownLogTag,
@@ -891,6 +955,8 @@ export class TaskService {
       }
 
       await assertDueDiligenceTaskWriteAccess(existingTask, updatedByUserId);
+      await assertPerformanceTaskWriteAccess(existingTask, updatedByUserId);
+      await (await import("./PerformanceTaskControlService")).PerformanceTaskControlService.assertNotSignedEvidence(existingTask, updatedByUserId, "update", { fields: Object.keys(request || {}).filter((k) => (request as any)[k] !== undefined) });
 
       const beforeRedZone = isRedZoneTask(existingTask);
 
@@ -1130,8 +1196,14 @@ export class TaskService {
       }
 
       await assertDueDiligenceTaskWriteAccess(task, updatedByUserId);
+      // UAT PM-07-011: evidence on a locked (signed) review is not changed.
+      await (await import("./PerformanceTaskControlService")).PerformanceTaskControlService.assertNotSignedEvidence(task, updatedByUserId, "stage", { stage });
 
       const normalizedStage = normaliseTaskStage(stage);
+      // reopening completed goal-linked work has its own approver rule below (PM-07-007)
+      if (!(task.goalId && normaliseTaskStage(task.stage) === "completed" && normalizedStage !== "completed")) {
+        await assertPerformanceTaskWriteAccess(task, updatedByUserId);
+      }
       await FpaPlanningPmTaskBridge.guardPerformanceChange(id, { nextStage: normalizedStage });
 
       if (task.fromDueDiligence && task.applicationId) {
@@ -1182,7 +1254,9 @@ export class TaskService {
       let updateData: any = {
         stage: normalizedStage,
         status: normalizedStage,
-        ...(reopenActivity ? { activities: [...(Array.isArray(task.activities) ? task.activities : []), reopenActivity] } : {})
+        ...(reopenActivity ? { activities: [...(Array.isArray(task.activities) ? task.activities : []), reopenActivity] } : {}),
+        // UAT PM-07-002: stage history with actor/time; completion time stored, and kept when the task is reopened.
+        ...(normaliseTaskStage(task.stage) !== normalizedStage ? { taskMetadata: (await import("./PerformanceTaskControlService")).PerformanceTaskControlService.stageMetadata(task, normalizedStage, updatedByUserId) } : {})
       };
 
       // Completed work should not stay flagged overdue / red-zone in API responses
@@ -1322,6 +1396,7 @@ export class TaskService {
     if (!(request.historicalDate instanceof Date) || Number.isNaN(request.historicalDate.getTime())) {
       throw new Error("historicalDate must be a valid date");
     }
+    await (await import("./PerformanceTaskControlService")).PerformanceTaskControlService.assertNotSignedEvidence(task, actorId, "historical-entry", { historicalDate: request.historicalDate.toISOString() });
 
     const beforeRedZone = isRedZoneTask(task);
 
@@ -1659,7 +1734,9 @@ export class TaskService {
         isTrashed: false,
         OR: [
           { team: { array_contains: userId } },
-          { taskMetadata: { path: '$.sharedWith', array_contains: userId } }
+          { taskMetadata: { path: '$.sharedWith', array_contains: userId } },
+          // Gap E-1: a creator's own list includes work they assigned to someone else ("assigned by me").
+          { createdBy: userId }
         ]
       };
 
@@ -1743,7 +1820,11 @@ export class TaskService {
         }
       });
 
-      return attachApplicationDataToTasks(tasks, { minimal: true });
+      const shaped = tasks.map((t: any) => {
+        const team = Array.isArray(t.team) ? t.team.map(String) : [];
+        return { ...t, assignedByMe: t.createdBy === userId && !team.includes(userId) };
+      });
+      return attachApplicationDataToTasks(shaped, { minimal: true });
     } catch (error) {
       throw error;
     }
@@ -1908,8 +1989,9 @@ export class TaskService {
     if (typeof fastPath?.newGoalCurrent === "number" && Number.isFinite(fastPath.newGoalCurrent)) {
       newCurrentValue = fastPath.newGoalCurrent;
     } else {
+      // archived tasks leave the goal's completion count (UAT PM-02-006 policy); their records are kept
       linkedTasks = await prisma.task.findMany({
-        where: { goalId, isTrashed: false },
+        where: { goalId, isTrashed: false, stage: { not: "archived" } },
         select: { stage: true, monetaryValueAchieved: true, monetaryValue: true, percentValueAchieved: true, percentValue: true, kpi: true }
       });
       newCurrentValue = this.computeGoalCurrentFromTasks(goal, linkedTasks);
@@ -1942,10 +2024,21 @@ export class TaskService {
     // takes the task-completion average as its progress — e.g. 2 of 4 tasks complete = 50%.
     const goalTargetNum = goal.targetValue != null ? Number(goal.targetValue) : 0;
     const monetaryTasks = linkedTasks.some((t: any) => Number(t.monetaryValue ?? 0) > 0);
-    if (!(goalTargetNum > 0) && !monetaryTasks && linkedTasks.length > 0) {
+    // A goal whose unit is "tasks" is measured by its tasks too: archived tasks leave both sides of the count (PM-02-006).
+    const taskMeasured = /^tasks?$/i.test(String((goal as any).targetUnit || "").trim());
+    if (taskMeasured && !monetaryTasks) {
+      // Handbook session 06: a goal counted in tasks shows task completion = completed / linked tasks (in-progress work
+      // is not partly complete), on both the full and the fast recalculation path, so a reopened task lowers it at once.
+      const counted = linkedTasks.length > 0 ? linkedTasks : await prisma.task.findMany({ where: { goalId, isTrashed: false, stage: { not: "archived" } }, select: { stage: true } });
+      if (counted.length > 0) progressState.progressPercentage = Math.round((counted.filter((t: any) => String(t.stage).toLowerCase() === "completed").length / counted.length) * 10000) / 100;
+    } else if (!(goalTargetNum > 0) && !monetaryTasks && linkedTasks.length > 0) {
       progressState.progressPercentage = Math.round(averageProgress * 100) / 100;
     }
-    const isCompleted = progressState.isTargetMet || averageProgress >= 100;
+    // A lower-is-better goal at exactly 0 has no measurement yet: it is not "met" (same rule as goal create), so a new
+    // task on it must not complete the goal straight away.
+    const unmeasuredReverseZero = goal.isReverseKpi === true && newCurrentValue === 0;
+    const targetMet = progressState.isTargetMet && !unmeasuredReverseZero;
+    const isCompleted = targetMet || averageProgress >= 100;
 
     const updatedGoal = await prisma.performanceGoal.update({
       where: { id: goal.id },
@@ -1953,12 +2046,14 @@ export class TaskService {
         currentValue: newCurrentValue,
         preciseCurrentValue: String(newCurrentValue),
         progressPercentage: progressState.progressPercentage,
-        status: progressState.isTargetMet || averageProgress >= 100 ? "completed" : progressState.status,
+        status: isCompleted ? "completed" : progressState.isTargetMet ? "active" : progressState.status,
         stage: isCompleted
           ? "completed"
           : taskInProgress || newCurrentValue > 0
             ? "in_progress"
-            : progressState.stage,
+            : unmeasuredReverseZero && progressState.stage === "completed"
+              ? "planning"
+              : progressState.stage,
         ...legacyProgressFieldsForGoal(goal, newCurrentValue),
         updatedAt: new Date()
       }
@@ -1967,12 +2062,15 @@ export class TaskService {
     const rollupAndJournal = async () => {
       const [{ companyGoalId, companyGoal }] = await Promise.all([
         PerformanceGoalService.rollupParentChainFromLeaf(goalId),
-        Math.abs(increment) >= 0.0005 && taskId
+        // A recount with no single task behind it (a linked task deleted, archived or moved away) still moves the
+        // goal's value, so it is journalled too: otherwise the event ledger drifts from currentValue and the next
+        // check-in (which re-sums the ledger) silently undoes the recount.
+        Math.abs(increment) >= 0.0005
           ? PerformanceGoalProgressEventService.recordEvent({
               goalId,
               amount: increment,
               source: "task",
-              sourceRef: taskId,
+              sourceRef: taskId || `recount:${Date.now()}`,
               createdById: actorId || goal.createdById,
               skipRecompute: true
             })
@@ -2115,6 +2213,7 @@ export class TaskService {
 
   static async bulkTrashTasks(taskIds: string[], updatedByUserId?: string) {
     for (const tid of taskIds) await FpaPlanningPmTaskBridge.guardPerformanceChange(tid, { trash: true });
+    for (const tid of taskIds) await (await import("./PerformanceTaskControlService")).PerformanceTaskControlService.assertNotSignedEvidence(tid, updatedByUserId, "delete");
     const tasks = await prisma.task.findMany({
       where: {
         id: {
@@ -2171,6 +2270,7 @@ export class TaskService {
   /** Soft-delete a task (UAT: remove card) and recompute linked goal rollups. */
   static async trashTask(taskId: string, updatedByUserId?: string) {
     await FpaPlanningPmTaskBridge.guardPerformanceChange(taskId, { trash: true });
+    await (await import("./PerformanceTaskControlService")).PerformanceTaskControlService.assertNotSignedEvidence(taskId, updatedByUserId, "delete");
     const task = await prisma.task.findUnique({
       where: { id: taskId },
       select: { id: true, goalId: true, isTrashed: true }

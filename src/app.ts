@@ -8,14 +8,13 @@ import accountingOverviewRoutes from "./routes/accountingOverviewRoutes";
 import paymentRunRoutes from "./routes/paymentRunRoutes";
 import expenseClaimRoutes from "./routes/expenseClaimRoutes"
 import receivablesRoutes from "./routes/receivablesRoutes";
-import { startAccountingJobScheduler } from "./services/AccountingJobService";
 import { accountingAccessGuard } from "./middleware/accountingAccessGuard";
+import { accountingEntityScope } from "./middleware/accountingEntityScope";
+import accountingEntityAccessRoutes from "./routes/accountingEntityAccessRoutes";
 import { authenticate } from "./middleware/authenticate";
-import { denyMarketingOfficerFromPerformance } from "./middleware/performanceModuleAccessGuard";
+import { denyMarketingOfficerFromPerformance, auditPerformanceDenials } from "./middleware/performanceModuleAccessGuard";
 import "./utils/multerContext"; // must load before any route file builds an upload middleware
 import express from "express"
-import { VendorComplianceJobService } from "./services/VendorComplianceJobService";
-import { startNotificationScheduler } from "./services/notifications/ProcurementNotificationJobs";
 import { createServer } from "http"
 import cors from "cors"
 import helmet from "helmet"
@@ -49,6 +48,8 @@ import newsletterRoutes from "./routes/newsletterRoutes"
 import newsletterSubscriptionRoutes from "./routes/newsletterSubscriptionRoutes"
 import newsFeedRoutes from "./routes/newsFeedRoutes"
 import eventRoutes from "./routes/eventRoutes"
+import eventAccountingRoutes from "./routes/eventAccountingRoutes"
+import portfolioFeeBillingRoutes from "./routes/portfolioFeeBillingRoutes"
 import homepageRoutes from "./routes/homepageRoutes"
 import serviceRequestRoutes from "./routes/serviceRequestRoutes"
 import appAccessRequestRoutes from "./routes/appAccessRequestRoutes"
@@ -61,9 +62,14 @@ import publicProcurementRoutes from "./routes/publicProcurementRoutes"
 import expenseCategoryRoutes from "./routes/expenseCategoryRoutes"
 import expenseRoutes from "./routes/expenseRoutes"
 import journalEntryRoutes from "./routes/journalEntryRoutes"
+import qaFaultRoutes from "./routes/qaFaultRoutes"
+import openingBalanceRoutes from "./routes/openingBalanceRoutes"
+import { qaFaultsAvailable } from "./utils/qaFaults"
 import chartOfAccountsRoutes from "./routes/chartOfAccountsRoutes"
 import invoiceRoutes from "./routes/invoiceRoutes"
 import purchaseInvoiceRoutes from "./routes/purchaseInvoiceRoutes"
+import settlementDiscountPolicyRoutes from "./routes/settlementDiscountPolicyRoutes"
+import purchaseInvoicePaymentRequestRoutes from "./routes/purchaseInvoicePaymentRequestRoutes"
 import customerRoutes from "./routes/customerRoutes"
 import incomeStatementRoutes from "./routes/incomeStatementRoutes"
 import cashFlowRoutes from "./routes/cashFlowRoutes"
@@ -73,6 +79,7 @@ import accountingDashboardRoutes from "./routes/accountingDashboardRoutes"
 import shortTermInvestmentRoutes from "./routes/shortTermInvestmentRoutes"
 import accountingPeIntegrationV1Routes from "./routes/accountingPeIntegrationV1Routes"
 import statementOfEquityRoutes from "./routes/statementOfEquityRoutes"
+import controlReconciliationRoutes from "./routes/controlReconciliationRoutes"
 import revenueRoutes from "./routes/revenueRoutes"
 import revenueSourceRoutes from "./routes/revenueSourceRoutes"
 import revenueCategoryRoutes from "./routes/revenueCategoryRoutes"
@@ -83,6 +90,7 @@ import cashbookBatchImportRoutes from "./routes/cashbookBatchImportRoutes"
 import openItemMatchingRoutes from "./routes/openItemMatchingRoutes"
 import transactionReversalRoutes from "./routes/transactionReversalRoutes"
 import cashbookTransferRoutes from "./routes/cashbookTransferRoutes"
+import cashbookApprovalRoutes from "./routes/cashbookApprovalRoutes"
 import entryTypeRoutes from "./routes/entryTypeRoutes"
 import trialBalanceRoutes from "./routes/trialBalanceRoutes"
 import fiscalCalendarRoutes from "./routes/fiscalCalendarRoutes"
@@ -94,6 +102,7 @@ import applicationRoutes from "./routes/applicationRoutes"
 import applicantPortalRoutes from "./routes/applicantPortalRoutes"
 import boardReviewRoutes from "./routes/boardReviewRoutes"
 import termSheetRoutes from "./routes/termSheetRoutes"
+import portfolioTeamTemplateRoutes from "./routes/portfolioTeamTemplateRoutes"
 import investmentImplementationRoutes from "./routes/investmentImplementationRoutes"
 import listedEquityMarketDataRoutes from "./routes/listedEquityMarketDataRoutes"
 import listedEquityPortfolioRoutes from "./routes/listedEquityPortfolioRoutes"
@@ -137,6 +146,12 @@ import scorecardPillarRoutes from "./routes/scorecardPillarRoutes"
 import payrollRoutes from "./routes/payrollRoutes"
 import payrollDashboardRoutes from "./routes/payrollDashboardRoutes"
 import payrollComplianceRoutes from "./routes/payrollComplianceRoutes"
+import portfolioDocumentsVaultRoutes from "./routes/portfolioDocumentsVaultRoutes"
+import portfolioLpManagementRoutes from "./routes/portfolioLpManagementRoutes"
+import portfolioESignatureRoutes from "./routes/portfolioESignatureRoutes"
+import portfolioStageARoutes from "./routes/portfolioStageARoutes"
+import reportsVaultRoutes from "./routes/reportsVaultRoutes"
+import portfolioMailerListsRoutes from "./routes/portfolioMailerListsRoutes"
 import fundReportingRoutes from "./routes/fundReportingRoutes"
 import fundReportingCronRoutes from "./routes/fundReportingCronRoutes"
 import lpPortalRoutes from "./routes/lpPortalRoutes"
@@ -151,7 +166,8 @@ import dealExecutionPackRoutes from "./routes/dealExecutionPackRoutes"
 import taxReturnPackRoutes from "./routes/taxReturnPackRoutes"
 import exchangeRateDisplayRoutes from "./routes/exchangeRateDisplayRoutes"
 import exchangeRateDisplayCronRoutes from "./routes/exchangeRateDisplayCronRoutes"
-import { startStreetRateAutoRefresh, stopStreetRateAutoRefresh } from "./services/exchangeRateDisplay/StreetRateAutoRefreshScheduler"
+import { stopStreetRateAutoRefresh } from "./services/exchangeRateDisplay/StreetRateAutoRefreshScheduler"
+import { startBackgroundJobs } from "./services/BackgroundJobScheduler"
 import procurementRoutes from "./routes/procurementRoutes"
 import procurementSuite06Routes from "./routes/procurementSuite06Routes"
 import vendorDocumentAttachmentRoutes from "./routes/vendorDocumentAttachmentRoutes"
@@ -166,6 +182,7 @@ import assetRoutes from "./routes/assetRoutes"
 import cronRoutes from "./routes/cronRoutes"
 import publicReportingTestRoutes from "./routes/publicReportingTestRoutes"
 import creditNoteRoutes from "./routes/creditNoteRoutes"
+import supplierCreditNoteRoutes from "./routes/supplierCreditNoteRoutes"
 import statementRoutes from "./routes/statementRoutes"
 import multiCurrencyRoutes from "./routes/multiCurrencyRoutes"
 import vatRateRoutes from "./routes/vatRateRoutes"
@@ -176,12 +193,12 @@ import performanceScorecardRoutes from "./routes/performanceScorecardRoutes"
 import performanceAnalyticsRoutes from "./routes/performanceAnalyticsRoutes"
 import performanceConfigRoutes from "./routes/performanceConfigRoutes"
 import performanceIntegrationRoutes from "./routes/performanceIntegrationRoutes"
-import { startPerformanceIntegrationRefreshScheduler } from "./services/PerformanceIntegrationOverviewService"
 import performanceBscEntryRoutes from "./routes/performanceBscEntryRoutes"
 import bscWorkflowRoutes from "./routes/bscWorkflowRoutes"
 import performanceContractRoutes from "./routes/performanceContractRoutes"
 import performanceCorrectiveActionRoutes from "./routes/performanceCorrectiveActionRoutes"
 import performanceSettingsRoutes from "./routes/performanceSettingsRoutes"
+import performanceKpiEvaluationRoutes from "./routes/performanceKpiEvaluationRoutes"
 import performanceAlertRoutes from "./routes/performanceAlertRoutes"
 import performanceDocumentRoutes from "./routes/performanceDocumentRoutes"
 import performanceScorecardEntryRoutes from "./routes/performanceScorecardEntryRoutes"
@@ -190,14 +207,17 @@ import performanceRiskRoutes from "./routes/performanceRiskRoutes"
 import performanceKpiRegistryRoutes from "./routes/performanceKpiRegistryRoutes"
 import performancePillarGovernanceRoutes from "./routes/performancePillarGovernanceRoutes"
 import performanceProjectRoutes from "./routes/performanceProjectRoutes"
+import performanceTaskControlRoutes from "./routes/performanceTaskControlRoutes"
 import performanceAccessRoutes from "./routes/performanceAccessRoutes"
 import performanceReportRoutes from "./routes/performanceReportRoutes"
 import performanceStrategyHubRoutes from "./routes/performanceStrategyHubRoutes"
 import performanceImportRoutes from "./routes/performanceImportRoutes"
 import performanceGoLiveRoutes from "./routes/performanceGoLiveRoutes"
+import performanceCalibrationRoutes from "./routes/performanceCalibrationRoutes"
 import performanceCommandCentreRoutes from "./routes/performanceCommandCentreRoutes"
-import { startPerformanceReportScheduler } from "./services/PerformanceReportService"
-import { startPerformanceAlertScheduler, startPerformanceGlRetryScheduler } from "./services/PerformanceAlertRuleService"
+import performanceExecutiveOverviewRoutes from "./routes/performanceExecutiveOverviewRoutes"
+import performanceAssuranceRoutes from "./routes/performanceAssuranceRoutes"
+import performanceBscDashboardRoutes from "./routes/performanceBscDashboardRoutes"
 import accountingApiRoutes from "./routes/accountingApiRoutes"
 import vatReportRoutes from "./routes/vatReportRoutes"
 import glLedgerDetailRoutes from "./routes/glLedgerDetailRoutes"
@@ -223,6 +243,9 @@ app.set("trust proxy", Number(process.env.TRUST_PROXY_HOPS ?? 1))
 
 // Public media must run before Helmet/compression so no middleware adds CORP/COOP and PNGs are not gzip-broken.
 app.use("/api/public-media", publicMediaRoutes)
+
+// Stage C2: deal documents are served only through signed, expiring links the API issues in its own responses.
+app.use(require("./services/MediaUrlSigner").installSignedMediaResponseHook)
 
 // TODO: tighten CORP/COOP for production once public-media + CDN behavior is settled.
 app.use(
@@ -293,6 +316,9 @@ app.use(cors({
       "http://localhost:3150",
       // Dedicated Performance worktree UI.
       "http://localhost:3162",
+      // Payroll UAT worktree UI.
+      "http://localhost:3171",
+      "http://127.0.0.1:3171",
       "http://127.0.0.1:3000",
       "http://127.0.0.1:3001",
       "http://127.0.0.1:3002",
@@ -331,7 +357,7 @@ app.use(cors({
     // ALLOW_LOOPBACK_CORS=1 rather than keyed off NODE_ENV, because this dev machine's .env pins
     // NODE_ENV=production and a NODE_ENV-gated branch would be silently dead here. A rejected
     // origin surfaces in the browser only as "Request failed", with no clue as to the cause.
-    if (origin && process.env.ALLOW_LOOPBACK_CORS === "1" && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
+    if (origin && process.env.ALLOW_LOOPBACK_CORS === "1" && /^https?:\/\/(([a-z0-9-]+\.)?localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
       return callback(null, true);
     }
     
@@ -358,10 +384,15 @@ app.use(cors({
     'X-Client-Application',
     'X-Depreciation-Cron-Secret',
     'X-Reporting-Reminders-Cron-Secret',
+    // Test-only headers honoured outside production (UAT PM-07-006 simulated failure, PM-08-003 test clock).
+    ...(process.env.NODE_ENV !== 'production' ? ['X-Simulate-Failure', 'X-Perf-As-Of'] : []),
   ],
-  exposedHeaders: ['X-Request-Id', 'ETag'],
+  exposedHeaders: ['X-Request-Id', 'ETag', 'X-Total-Count'],
   optionsSuccessStatus: 200
 }))
+// Stage C2: optional fund isolation (Settings > Security > Restrict users to assigned funds); no-op while the policy is off.
+// Registered after CORS so a refusal reaches the browser as a readable 403.
+app.use(require("./services/portfolio/portfolioStageC2").fundIsolationMiddleware)
 const jsonBodyVerify = (req: any, _res: any, buf: Buffer) => {
   const url = String(req.originalUrl || req.url || "");
   if (url.includes("/webhooks/")) {
@@ -372,8 +403,14 @@ app.use((req, res, next) => {
   const url = String(req.originalUrl || req.url || "");
   const largeBody =
     req.method === "POST" && /\/api\/investment-ops\/files(\/?$|\?)/.test(url);
+  const signaturePath = url.split("?")[0];
+  const signatureCompleteBody =
+    req.method === "POST" &&
+    signaturePath.startsWith("/api/portfolio/e-signatures/sign/") &&
+    signaturePath.endsWith("/complete") &&
+    signaturePath.split("/").length === 7;
   express.json({
-    limit: largeBody ? "30mb" : "100kb",
+    limit: largeBody ? "30mb" : signatureCompleteBody ? "3mb" : "100kb",
     verify: jsonBodyVerify,
   })(req, res, next);
 });
@@ -653,6 +690,35 @@ app.get("/test-db", async (req, res) => {
 app.use("/api/cron", cronRoutes)
 app.use("/api/public/reporting", publicReportingTestRoutes)
 
+// Portfolio activity trail (who did what, when) for deal and fund writes, including denied attempts.
+app.use("/api", require("./services/portfolio/portfolioAudit").friendlyDbErrorMiddleware)
+app.use("/api", require("./services/portfolio/portfolioAudit").portfolioAuditMiddleware)
+
+// Pipeline list cache: any successful write under /api invalidates it so deal lists never lag a change.
+app.use("/api", (req, res, next) => {
+  if (req.method !== "GET" && req.method !== "OPTIONS" && req.method !== "HEAD") {
+    res.on("finish", () => {
+      if (res.statusCode < 400) {
+        try {
+          require("./services/ApplicationService").ApplicationService.invalidateLightListCache()
+        } catch {
+          /* cache only */
+        }
+        // Tell open Portfolio workspaces the pipeline changed (applicant portal submits, other staff edits).
+        try {
+          const url = String(req.originalUrl || "")
+          if (/^\/api\/(applications|funds|board-reviews?|portfolio|fundraising|capital-calls|distributions|term-sheets)(\/|\?|$)/.test(url)) {
+            require("./services/RealtimeSocketService").emitToAll("portfolio:changed", { method: req.method, at: Date.now() })
+          }
+        } catch {
+          /* realtime hint only */
+        }
+      }
+    })
+  }
+  next()
+})
+
 // Auth routes
 app.use("/api/auth", authRoutes)
 
@@ -676,6 +742,7 @@ app.use("/api/posts", postRoutes)
 app.use("/api/newsletters", newsletterRoutes)
 app.use("/api/newsletter", newsletterSubscriptionRoutes)
 app.use("/api/news-feed", newsFeedRoutes)
+app.use("/api/events", eventAccountingRoutes)
 app.use("/api/events", eventRoutes)
 app.use("/api/homepage", homepageRoutes)
 app.use("/api/service-requests", serviceRequestRoutes)
@@ -691,6 +758,8 @@ app.use("/api/public", publicProcurementRoutes)
 // Accounting access: one guard in front of every Accounting and Cashbook router below — staff only, and the permission the
 // route's rule names (src/config/accountingAccess.ts). Routers keep their own checks on top.
 app.use(["/api/accounting", "/api/cashbook", "/api/vat", "/accounting/api"], accountingAccessGuard)
+app.use(["/api/accounting", "/api/cashbook", "/api/vat", "/accounting/api"], accountingEntityScope)
+app.use("/api/accounting/access/entities", accountingEntityAccessRoutes)
 app.use("/api/accounting/jobs", accountingJobRoutes)
 app.use("/api/accounting/me", accountingMeRoutes)
 app.use("/api/accounting/audit", accountingAuditRoutes)
@@ -704,10 +773,15 @@ app.use("/api/accounting/currencies", currencyRoutes)
 app.use("/api/accounting/vendors", vendorRoutes)
 app.use("/api/accounting/expense-categories", expenseCategoryRoutes)
 app.use("/api/accounting/expenses", expenseRoutes)
+app.use("/api/accounting/opening-balances", openingBalanceRoutes)
 app.use("/api/accounting/journal-entries", journalEntryRoutes)
+// QA-only failure injection: mounted only when UAT_FAULTS=1 against a loopback arcus_dev/arcus_uat database (see utils/qaFaults.ts)
+if (qaFaultsAvailable()) app.use("/api/qa-faults", qaFaultRoutes)
 app.use("/api/accounting/chart-of-accounts", chartOfAccountsRoutes)
 app.use("/api/accounting/invoices", invoiceRoutes)
+app.use("/api/accounting/settlement-discount-policy", settlementDiscountPolicyRoutes)
 app.use("/api/accounting/purchase-invoices", purchaseInvoiceRoutes)
+app.use("/api/accounting/payment-requests", purchaseInvoicePaymentRequestRoutes)
 app.use("/api/accounting/customers", customerRoutes)
 app.use("/api/accounting/income-statement", incomeStatementRoutes)
 app.use("/api/accounting/cash-flow", cashFlowRoutes)
@@ -717,6 +791,7 @@ app.use("/api/accounting/dashboard", accountingDashboardRoutes)
 app.use("/api/accounting/short-term-investments", shortTermInvestmentRoutes)
 app.use("/api/accounting/v1", accountingPeIntegrationV1Routes)
 app.use("/api/accounting/statement-of-equity", statementOfEquityRoutes)
+app.use("/api/accounting/control-reconciliation", controlReconciliationRoutes)
 app.use("/api/accounting/revenues", revenueRoutes)
 app.use("/api/accounting/revenue-sources", revenueSourceRoutes)
 app.use("/api/accounting/revenue-categories", revenueCategoryRoutes)
@@ -730,6 +805,7 @@ app.use("/api/cashbook/open-items", openItemMatchingRoutes)
 app.use("/api/cashbook/transactions", transactionReversalRoutes)
 app.use("/api/cashbook/reversals", transactionReversalRoutes)
 app.use("/api/cashbook/transfers", cashbookTransferRoutes)
+app.use("/api/cashbook/approvals", cashbookApprovalRoutes)
 
 // Enhanced cashbook routes (void, reconcile, etc.)
 app.use("/api/cashbook", cashbookRoutesEnhanced)
@@ -776,6 +852,7 @@ app.use("/api/applicant", applicantPortalRoutes)
 // Board Review routes
 app.use("/api/board-reviews", boardReviewRoutes)
 app.use("/api/term-sheets", termSheetRoutes)
+app.use("/api/portfolio-team-templates", portfolioTeamTemplateRoutes)
 
 // Investment Implementation routes
 app.use("/api/investment-implementations", investmentImplementationRoutes)
@@ -788,6 +865,7 @@ app.use("/api/investments/trades", listedEquityTradeRoutes)
 app.use("/api/investments", investmentMonitoringRoutes)
 
 // Fund Management routes
+app.use("/api/funds", portfolioFeeBillingRoutes)
 app.use("/api/funds", fundRoutes)
 
 // LP Fees & Distributions (fee policy, management fees, distributions). Mounted on the same prefix
@@ -811,7 +889,7 @@ app.use("/api/system-audit-log", systemAuditLogRoutes)
 // Performance Management routes
 // Shared task/KPI activity APIs also back Performance; close these paths before
 // the routers so every endpoint is protected, including direct API requests.
-app.use(["/api/performance", "/api/performance-reviews", "/api/tasks", "/api/activities", "/api/kpis", "/api/activity-logs"], authenticate, denyMarketingOfficerFromPerformance)
+app.use(["/api/performance", "/api/performance-reviews", "/api/tasks", "/api/activities", "/api/kpis", "/api/activity-logs"], auditPerformanceDenials, authenticate, denyMarketingOfficerFromPerformance)
 app.use("/api/performance/goals", performanceGoalRoutes)
 app.use("/api/performance/fpa-integration", performanceFpaIntegrationRoutes)
 app.use("/api/performance/etl", performanceETLRoutes)
@@ -840,14 +918,20 @@ app.use("/api/performance/scorecard-entries", performanceScorecardEntryRoutes)
 app.use("/api/performance/org", performanceOrgRoutes)
 app.use("/api/performance/risks", performanceRiskRoutes)
 app.use("/api/performance/kpi-registry", performanceKpiRegistryRoutes)
+app.use("/api/performance/kpi-evaluation", performanceKpiEvaluationRoutes)
 app.use("/api/performance/pillar-governance", performancePillarGovernanceRoutes)
 app.use("/api/performance/projects", performanceProjectRoutes)
+app.use("/api/performance/task-control", performanceTaskControlRoutes)
 app.use("/api/performance/access", performanceAccessRoutes)
 app.use("/api/performance/reports", performanceReportRoutes)
 app.use("/api/performance/strategy-hub", performanceStrategyHubRoutes)
 app.use("/api/performance/imports", performanceImportRoutes)
 app.use("/api/performance/go-live", performanceGoLiveRoutes)
+app.use("/api/performance/calibration", performanceCalibrationRoutes)
 app.use("/api/performance/command-centre", performanceCommandCentreRoutes)
+app.use("/api/performance/executive-overview", performanceExecutiveOverviewRoutes)
+app.use("/api/performance/assurance", performanceAssuranceRoutes)
+app.use("/api/performance/bsc-dashboard", performanceBscDashboardRoutes)
 
 // CEO Dashboard routes
 app.use("/api/ceo-dashboard", ceoDashboardRoutes)
@@ -887,12 +971,27 @@ app.use("/api/performance/breakdown", performanceBreakdownRoutes)
 app.use("/api/performance/individual-goals", individualGoalToTaskRoutes)
 
 // Payroll Management routes
+app.use("/api/payroll", require("./middleware/payrollDbUnavailable").payrollDbUnavailableResponse)
 app.use("/api/payroll", payrollRoutes)
 app.use("/api/payroll/compliance", payrollComplianceRoutes)
 app.use("/api/payroll/dashboard", payrollDashboardRoutes)
+app.use("/api/payroll", require("./middleware/payrollDbUnavailable").payrollDbUnavailableErrorHandler)
 
 // Fund Performance Reporting
 app.use("/api/fund-reporting", fundReportingRoutes)
+app.use("/api/portfolio-documents-vault", portfolioDocumentsVaultRoutes)
+app.use("/api/portfolio-lp-management", portfolioLpManagementRoutes)
+app.use("/api/portfolio/e-signatures", portfolioESignatureRoutes)
+app.use("/api/portfolio", portfolioStageARoutes)
+app.use("/api/portfolio", require("./routes/portfolioStageC2Routes").default)
+app.use("/api/portfolio", require("./routes/portfolioStageC4Routes").default)
+app.use("/api/portfolio", require("./routes/portfolioStageC5Routes").default)
+app.use("/api/portfolio", require("./routes/portfolioStageC7Routes").default)
+app.use("/api/portfolio", require("./routes/portfolioStageC8Routes").default)
+app.use("/api/portfolio-companies", require("./routes/portfolioStageC7Routes").valuationGuardRouter)
+app.use("/api/deals", require("./routes/portfolioStageC5Routes").dealsRouter)
+app.use("/api/reports-vault", reportsVaultRoutes)
+app.use("/api/portfolio-mailer-lists", portfolioMailerListsRoutes)
 app.use("/api/cron/fund-reporting", fundReportingCronRoutes)
 
 // LP Portal
@@ -945,6 +1044,7 @@ app.use("/api/accounting/assets", assetRoutes)
 
 // Credit Note routes
 app.use("/api/accounting/credit-notes", creditNoteRoutes)
+app.use("/api/accounting/supplier-credit-notes", supplierCreditNoteRoutes)
 
 // Statement of Accounts routes
 app.use("/api/accounting/statements", statementRoutes)
@@ -986,21 +1086,8 @@ const startServer = async (): Promise<void> => {
     }
 
     initSocketServer(httpServer)
-    // Vendor document / tax-clearance expiry: brings status in step with the calendar and alerts vendor managers before expiry.
-    VendorComplianceJobService.startScheduler()
-    // Procurement deadline / overdue-evaluation / escalation notifications (SRD §34)
-    startNotificationScheduler()
-    startPerformanceAlertScheduler()
-    startPerformanceGlRetryScheduler()
-    startPerformanceIntegrationRefreshScheduler()
-    startPerformanceReportScheduler()
-    // Accounting: interest accrual, depreciation, recurring journals, the daily rate, reminders (AccountingJobService)
-    startAccountingJobScheduler()
-
-    // FINDING-SR-002 fix: street/official USD-ZWG rates previously only refreshed when a staff
-    // member manually clicked "Force Ingest Run" on /street-rates/config — see
-    // src/services/exchangeRateDisplay/StreetRateAutoRefreshScheduler.ts for the cadence rationale.
-    startStreetRateAutoRefresh()
+    // All server-startup schedulers, including delayed first runs, pass through the local opt-out gate.
+    startBackgroundJobs()
 
     httpServer.listen(port, '0.0.0.0', () => {
       logger.info(`🚀 Server running on port ${port}`, {

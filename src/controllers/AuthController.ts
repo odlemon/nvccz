@@ -86,7 +86,7 @@ async function resolveResetPortal(user: any, hint: unknown): Promise<"staff" | "
 export class AuthController {
   async login(req: Request, res: Response, next: NextFunction) {
     try {
-      const { email, password, portal: portalRaw } = req.body;
+      const { email, password, portal: portalRaw } = req.body || {};
       
       if (!email || !password) {
         return res.status(400).json({ 

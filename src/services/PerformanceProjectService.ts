@@ -39,7 +39,7 @@ export class PerformanceProjectService {
     if (!projects.length) return [];
     const ids = projects.map((p) => p.id);
     const [tasks, hours] = await Promise.all([
-      prisma.task.findMany({ where: { projectId: { in: ids }, isTrashed: false }, select: { projectId: true, stage: true, date: true } }),
+      prisma.task.findMany({ where: { projectId: { in: ids }, isTrashed: false }, select: { projectId: true, stage: true, date: true, team: true, createdBy: true } }),
       prisma.timesheetEntry.groupBy({ by: ["projectId"], where: { projectId: { in: ids } }, _sum: { hours: true } })
     ]);
     const uids = [...new Set(projects.map((p) => p.ownerId).filter(Boolean))];
@@ -52,7 +52,11 @@ export class PerformanceProjectService {
     return projects.map((p) => {
       const mine = tasks.filter((t) => t.projectId === p.id);
       const done = mine.filter((t) => t.stage === "completed").length;
-      return { ...p, budget: p.budget == null ? null : Number(p.budget), ownerName: p.ownerId ? nm.get(p.ownerId) || null : null, goalTitle: p.goalId ? gm.get(p.goalId) || null : null, taskCount: mine.length, doneCount: done, overdueCount: mine.filter((t) => t.stage !== "completed" && +new Date(t.date) < now).length, progress: mine.length ? Math.round((done / mine.length) * 100) : null, hoursLogged: Number((hours.find((h) => h.projectId === p.id) || { _sum: { hours: 0 } })._sum.hours || 0) };
+      // People on the project: its owner and everyone on its tasks' teams. More than one makes it a group project.
+      const people = new Set<string>();
+      if (p.ownerId) people.add(p.ownerId);
+      mine.forEach((t: any) => { (Array.isArray(t.team) ? t.team : []).forEach((id: any) => people.add(String(id))); if (t.createdBy) people.add(String(t.createdBy)); });
+      return { ...p, memberCount: people.size, isGroup: people.size > 1, budget: p.budget == null ? null : Number(p.budget), ownerName: p.ownerId ? nm.get(p.ownerId) || null : null, goalTitle: p.goalId ? gm.get(p.goalId) || null : null, taskCount: mine.length, doneCount: done, overdueCount: mine.filter((t) => t.stage !== "completed" && +new Date(t.date) < now).length, progress: mine.length ? Math.round((done / mine.length) * 100) : null, hoursLogged: Number((hours.find((h) => h.projectId === p.id) || { _sum: { hours: 0 } })._sum.hours || 0) };
     });
   }
 
@@ -118,6 +122,22 @@ export class PerformanceProjectService {
     const r = await prisma.task.updateMany({ where: { id: { in: taskIds } }, data: { projectId: id } });
     await AuditService.log({ userId: actor.id, action: "ASSIGN_TASKS", entityType: "PerformanceProject", entityId: id, newValues: { taskIds } });
     return { assigned: r.count };
+  }
+
+  /** Deletes a project nothing depends on yet: no live tasks, no logged hours, no cashbook entries carrying its code. Otherwise cancel it. */
+  static async remove(id: string, actor: any) {
+    const cur = await prisma.project.findUnique({ where: { id } });
+    if (!cur) throw new ProjectError("Project not found.", 404);
+    const [tasks, hours, cash] = await Promise.all([
+      prisma.task.count({ where: { projectId: id, isTrashed: false } }),
+      prisma.timesheetEntry.count({ where: { projectId: id } }),
+      cur.code ? prisma.cashbookEntry.count({ where: { projectCode: cur.code } }) : Promise.resolve(0)
+    ]);
+    if (tasks || hours || cash) throw new ProjectError(`This project has ${[tasks ? `${tasks} task${tasks === 1 ? "" : "s"}` : "", hours ? "logged hours" : "", cash ? "cashbook entries" : ""].filter(Boolean).join(", ")}, so it cannot be deleted. Remove them first or cancel the project instead.`, 409);
+    await prisma.task.updateMany({ where: { projectId: id }, data: { projectId: null } });
+    await prisma.project.delete({ where: { id } });
+    await AuditService.log({ userId: actor.id, action: "DELETE", entityType: "PerformanceProject", entityId: id, oldValues: cur });
+    return { deleted: true };
   }
 
   static async unassignTasks(id: string, taskIds: string[], actor: any) {
