@@ -1,4 +1,5 @@
 // @ts-nocheck
+import { qaFaultPoint } from "../utils/qaFaults";
 import { PrismaClient, Prisma, JournalEntry, JournalEntryLine, ChartOfAccounts } from "@prisma/client";
 import { prisma } from "../utils/database";
 import {
@@ -17,6 +18,7 @@ import {
 } from "./AuditTrailSequenceService";
 import {
   computeManualJournalZigEquivalence,
+  hasExplicitLineRates,
   hasMixedRecordedCurrencies,
   zigTotalsBalanced,
   type ZigLineBreakdown,
@@ -31,6 +33,8 @@ import { configuredChartOfAccountsNumber, reportingBucketAccountNo, resolveChart
 export interface CreateExpenseJournalEntryParams {
   vendorId: string;
   categoryName: string; // Changed from categoryId to categoryName
+  /** GL account configured on the expense category. */
+  expenseAccountId?: string;
   amount: number;
   vatAmount: number;
   totalAmount: number;
@@ -57,6 +61,8 @@ export interface CreateManualJournalEntryParams {
     description: string;
     /** When set, amounts on this line are in this currency (multi-currency manual journals). */
     currencyId?: string;
+    /** ZiG per one unit of the line currency, entered by the preparer (foreign-currency lines only). */
+    exchangeRate?: number;
   }>;
   createdById: string;
   /** Group Consolidation import: post source balances into a specific legal entity. */
@@ -81,6 +87,8 @@ export interface CreateInvoiceJournalEntryParams {
   createdById: string;
   /** When set, skips Zimrate in Prisma middleware for this journal entry create. */
   usdZwgRateSnapshot?: number;
+  /** Revenue account to credit (an invoice line's revenueAccountId); omitted = the default income account. */
+  incomeAccountId?: string;
 }
 
 export interface CreateInvoicePaymentJournalEntryParams {
@@ -167,6 +175,8 @@ export class JournalEntryService {
     journalEntryLines: CreateManualJournalEntryParams["journalEntryLines"]
   ): Promise<{
     totalAmountForHeader: Decimal;
+    /** The single ZiG rate the preparer entered (one-currency journals), stored as the journal's rate snapshot. */
+    uniformRate?: number;
     zigEquivalence?: { zigDebitTotal: string; zigCreditTotal: string; lines: ZigLineBreakdown[] };
   }> {
     const totalDebits = journalEntryLines.reduce((sum, line) => sum + line.debitAmount, 0);
@@ -192,12 +202,19 @@ export class JournalEntryService {
       }
     }
 
-    const mixed = hasMixedRecordedCurrencies(currencyId, journalEntryLines, idToCode);
+    const explicitRates = hasExplicitLineRates(currencyId, journalEntryLines, idToCode);
+    // a rate typed on a line means the base (ZiG) amounts are checked as well as the foreign amounts
+    const trulyMixed = hasMixedRecordedCurrencies(currencyId, journalEntryLines, idToCode);
+    let uniformRate: number | undefined;
+    const mixed = trulyMixed || explicitRates;
     let zigEquivalence:
       | { zigDebitTotal: string; zigCreditTotal: string; lines: ZigLineBreakdown[] }
       | undefined;
 
     if (mixed) {
+      if (explicitRates && !trulyMixed && Math.abs(totalDebits - totalCredits) > 0.01) {
+        throw new Error("Total debits must equal total credits");
+      }
       const zig = await computeManualJournalZigEquivalence(
         prisma,
         currencyId,
@@ -214,6 +231,13 @@ export class JournalEntryService {
         zigCreditTotal: zig.zigCreditTotal.toFixed(3),
         lines: zig.lines,
       };
+      if (explicitRates && !trulyMixed) {
+        const rates = journalEntryLines.map((l) => Number(l.exchangeRate ?? 0));
+        if (rates.some((r) => !(r > 0) || Math.abs(r - rates[0]) > 1e-9)) {
+          throw new Error("A journal is posted at one exchange rate: enter the same rate on every line, or leave the rate blank to use the system rate.");
+        }
+        uniformRate = rates[0];
+      }
     } else if (Math.abs(totalDebits - totalCredits) > 0.01) {
       throw new Error("Total debits must equal total credits");
     }
@@ -222,7 +246,7 @@ export class JournalEntryService {
       ? (zigEquivalence ? new Decimal(zigEquivalence.zigDebitTotal) : new Decimal(0))
       : new Decimal(totalDebits);
 
-    return { totalAmountForHeader, zigEquivalence };
+    return { totalAmountForHeader, zigEquivalence, uniformRate };
   }
 
   private static async assertNoPostingToReportingBuckets(
@@ -242,6 +266,30 @@ export class JournalEntryService {
       const a = bad[0];
       throw new Error(
         `${context}: ${a.accountNo} ${a.accountName} is a reporting bucket and cannot be used as a posting account. Select a specific bank/cash GL instead.`
+      );
+    }
+  }
+
+  /**
+   * Receivables and payables control accounts are maintained by their sub-ledgers (customer invoices, receipts, bills,
+   * payments). A user-prepared manual journal may not post to them, otherwise the control balance stops agreeing with
+   * the customer and supplier ledgers. System posters (sub-ledger workflows, opening balances) call
+   * createManualJournalEntry directly and are not affected; the user-facing journal endpoints call this guard.
+   */
+  static async assertNoManualPostingToControlAccounts(chartOfAccountIds: string[], context: string): Promise<void> {
+    const ids = [...new Set(chartOfAccountIds.filter(Boolean))];
+    if (ids.length === 0) return;
+    const accounts = await prisma.chartOfAccounts.findMany({
+      where: { id: { in: ids } },
+      select: { accountNo: true, accountName: true },
+    });
+    const arNo = configuredChartOfAccountsNumber(COA_KEYS.ACCOUNTS_RECEIVABLE, "1200");
+    const apNo = configuredChartOfAccountsNumber(COA_KEYS.ACCOUNTS_PAYABLE, "2000");
+    const hit = accounts.find((a) => a.accountNo === arNo || a.accountNo === apNo);
+    if (hit) {
+      const where = hit.accountNo === arNo ? "Receivables (a customer invoice or receipt)" : "Payables (a supplier bill or payment)";
+      throw new Error(
+        `${context}: ${hit.accountNo} ${hit.accountName} is a control account and cannot be posted to by a manual journal. Post through ${where} instead.`
       );
     }
   }
@@ -305,7 +353,7 @@ export class JournalEntryService {
       }
     }
 
-    const { totalAmountForHeader, zigEquivalence } = await this.validateManualJournalEconomics(
+    const { totalAmountForHeader, zigEquivalence, uniformRate } = await this.validateManualJournalEconomics(
       currencyId,
       journalEntryLines
     );
@@ -326,6 +374,7 @@ export class JournalEntryService {
             description,
             totalAmount: totalAmountForHeader,
             currencyId,
+            ...(uniformRate ? { usdZwgRateSnapshot: new Decimal(uniformRate) } : {}),
             updatedAt: new Date(),
           },
         });
@@ -408,7 +457,7 @@ export class JournalEntryService {
       );
       await this.assertNotFutureDated(transactionDate);
 
-      const { totalAmountForHeader, zigEquivalence } = await this.validateManualJournalEconomics(
+      const { totalAmountForHeader, zigEquivalence, uniformRate } = await this.validateManualJournalEconomics(
         currencyId,
         journalEntryLines
       );
@@ -423,12 +472,15 @@ export class JournalEntryService {
           currencyId,
           status: "PENDING",
           createdById,
+          ...(uniformRate ? { usdZwgRateSnapshot: new Decimal(uniformRate) } : {}),
           ...(forecastEntityId ? { forecastEntityId } : {}),
           ...(isEliminationEntry ? { isEliminationEntry: true } : {}),
         });
 
         const createdLines = [];
+        let qaLineNo = 0;
         for (const line of journalEntryLines) {
+          qaFaultPoint("journal.failAtLine", ++qaLineNo, `journal ${journalEntry.id} header written, failing before line ${qaLineNo}`);
           const journalEntryLine = await tx.journalEntryLine.create({
             data: {
               journalEntryId: journalEntry.id,
@@ -489,6 +541,12 @@ export class JournalEntryService {
       };
     } catch (error: any) {
       console.error("Error creating manual journal entry:", error);
+      if (error?.code === "P2002" || /Unique constraint failed[\s\S]*referenceNumber/i.test(String(error?.message || ""))) {
+        return {
+          success: false,
+          error: `Reference number "${String(params.referenceNumber ?? "").trim()}" is already used by another journal. Enter a different reference.`
+        };
+      }
       return {
         success: false,
         error: error.message || "Failed to create manual journal entry"
@@ -504,6 +562,7 @@ export class JournalEntryService {
       const {
         vendorId,
         categoryName,
+        expenseAccountId,
         amount,
         vatAmount,
         totalAmount,
@@ -516,7 +575,7 @@ export class JournalEntryService {
         createdById
       } = params;
 
-      const expenseAccount = await this.getExpenseAccount(categoryName);
+      const expenseAccount = await this.getExpenseAccount(categoryName, expenseAccountId);
       const vatInputAccount = await this.getVATInputAccount();
       // paid from a named bank: that bank's ledger account (not the first bank account found)
       let paidBank: any = null;
@@ -532,7 +591,18 @@ export class JournalEntryService {
       const receiptSuffix = receiptNumber ? `-${receiptNumber.substring(0, 20)}` : '';
       const referenceNumber = `EXP-${timestamp}${receiptSuffix}`;
       
-      const journalEntry = await createJournalEntryWithAuditSequence({
+      // a bank-paid expense may not be dated on or before that bank's reconciled date
+      if (paidBank) {
+        const { assertBankDatesOpen } = await import("../utils/reconciledPeriodGuard");
+        const tz = await FiscalCalendarService.getFiscalTimezone();
+        const ymd = getYmdInTimeZone(transactionDate, tz);
+        await assertBankDatesOpen(prisma, [{ bankId: paidBank.id, dateKey: `${String(ymd.y).padStart(4, "0")}-${String(ymd.m).padStart(2, "0")}-${String(ymd.day).padStart(2, "0")}` }]);
+      }
+
+      // journal, lines and the bank's cashbook line are created together, so a failure leaves nothing behind
+      const journalEntryLines: JournalEntryLine[] = [];
+      const journalEntry = await prisma.$transaction(async (tx) => {
+      const journalEntry = await assignNextAuditIdAndCreateJournal(tx, {
         transactionDate,
         referenceNumber: referenceNumber,
         description: `Expense: ${description}`,
@@ -542,21 +612,10 @@ export class JournalEntryService {
         createdById
       });
 
-      // Audit: CREATE JournalEntry (Expense)
-      await AuditService.log({
-        userId: createdById,
-        action: "CREATE",
-        entityType: "JournalEntry",
-        entityId: journalEntry.id,
-        newValues: journalEntry,
-      });
-
-      // Create journal entry lines for double-entry bookkeeping
-      const journalEntryLines: JournalEntryLine[] = [];
 
       // 1. Debit the expense account
       journalEntryLines.push(
-        await prisma.journalEntryLine.create({
+        await tx.journalEntryLine.create({
           data: {
             journalEntryId: journalEntry.id,
             chartOfAccountId: expenseAccount.id,
@@ -571,7 +630,7 @@ export class JournalEntryService {
       // 2. If taxable, debit VAT Input account
       if (isTaxable && vatAmount > 0) {
         journalEntryLines.push(
-          await prisma.journalEntryLine.create({
+          await tx.journalEntryLine.create({
             data: {
               journalEntryId: journalEntry.id,
               chartOfAccountId: vatInputAccount.id,
@@ -586,7 +645,7 @@ export class JournalEntryService {
 
       // 3. Credit the appropriate account based on payment method
       journalEntryLines.push(
-        await prisma.journalEntryLine.create({
+        await tx.journalEntryLine.create({
           data: {
             journalEntryId: journalEntry.id,
             chartOfAccountId: creditAccount.id,
@@ -601,8 +660,19 @@ export class JournalEntryService {
       // the payment is a cashbook line on that bank (draft with the journal; posted when the journal is approved)
       if (paidBank) {
         const { recordBankLeg } = await import("./CashbookJournalLinkService");
-        await recordBankLeg(null, { bankId: paidBank.id, journalEntryId: journalEntry.id, journalStatus: journalEntry.status, type: "PAYMENT", amount: totalAmount, transactionDate, description: `Expense: ${description}`, reference: receiptNumber || referenceNumber, contraAccountId: expenseAccount.id, createdById });
+        await recordBankLeg(tx, { bankId: paidBank.id, journalEntryId: journalEntry.id, journalStatus: journalEntry.status, type: "PAYMENT", amount: totalAmount, transactionDate, description: `Expense: ${description}`, reference: receiptNumber || referenceNumber, contraAccountId: expenseAccount.id, createdById });
       }
+      return journalEntry;
+      }, { maxWait: 10_000, timeout: 30_000 });
+
+      // Audit: CREATE JournalEntry (Expense)
+      await AuditService.log({
+        userId: createdById,
+        action: "CREATE",
+        entityType: "JournalEntry",
+        entityId: journalEntry.id,
+        newValues: journalEntry,
+      });
 
       return {
         journalEntry,
@@ -815,6 +885,7 @@ export class JournalEntryService {
       const {
         vendorId,
         categoryName,
+        expenseAccountId,
         amount,
         vatAmount,
         totalAmount,
@@ -827,7 +898,7 @@ export class JournalEntryService {
         createdById
       } = params;
 
-      const expenseAccount = await this.getExpenseAccount(categoryName);
+      const expenseAccount = await this.getExpenseAccount(categoryName, expenseAccountId);
       const vatInputAccount = await this.getVATInputAccount();
       const creditAccount = await this.getCreditAccount(paymentMethod);
 
@@ -1003,53 +1074,24 @@ export class JournalEntryService {
    * Get the expense account based on the category name
    * Maps expense categories to specific chart of accounts for proper journal entries
    */
-  private static async getExpenseAccount(categoryName: string): Promise<ChartOfAccounts> {
-    // Hardcoded mapping of expense categories to chart of accounts
-    // Updated to match actual chart of accounts
-    const categoryAccountMapping: { [key: string]: string } = {
-      "Salaries and Wages": "5030",        // Account 5030: Salaries and Wages
-      "Travel and Accommodation": "5070",  // Account 5070: Travel Expense
-      "Operations": "5090",                 // Account 5090: Other Operating Expenses
-      "Branding and Marketing": "5060",     // Account 5060: Marketing Expense
-      "Marketing": "5060",                  // Account 5060: Marketing Expense (alias)
-      // Small office equipment recorded as an expense must use an Expense account. Capital assets are
-      // created through Asset Management, whose acquisition flow debits a fixed-asset account.
-      "Office Equipment": "5010"            // Account 5010: Office Supplies Expense
-    };
+  private static async getExpenseAccount(categoryName: string, configuredAccountId?: string): Promise<ChartOfAccounts> {
+    let accountId = configuredAccountId;
 
-    // Get the account number for this category
-    const accountNumber = categoryAccountMapping[categoryName];
-    
-    if (!accountNumber) {
-      // Fallback to default expense account if category not mapped
-      console.warn(`No specific account mapping for category: ${categoryName}. Using default expense account.`);
-      const defaultExpenseAccount = await prisma.chartOfAccounts.findFirst({
-        where: {
-          accountType: "Expense",
-          isActive: true
-        }
+    if (!accountId) {
+      const category = await prisma.expenseCategory.findUnique({
+        where: { name: categoryName },
+        select: { isActive: true, glAccountId: true }
       });
-
-      if (!defaultExpenseAccount) {
-        throw new Error("No active expense account found in chart of accounts");
+      if (!category || !category.isActive || !category.glAccountId) {
+        throw new Error(`Expense category "${categoryName}" has no active GL mapping. Configure it in Settings > Expense Categories before posting.`);
       }
-
-      return defaultExpenseAccount;
+      accountId = category.glAccountId;
     }
 
-    // Find the specific account for this category
-    const expenseAccount = await prisma.chartOfAccounts.findFirst({
-      where: {
-        accountNo: accountNumber,
-        accountType: "Expense",
-        isActive: true
-      }
-    });
-
-    if (!expenseAccount) {
-      throw new Error(`Expense account ${accountNumber} not found in chart of accounts`);
+    const expenseAccount = await prisma.chartOfAccounts.findUnique({ where: { id: accountId } });
+    if (!expenseAccount || !expenseAccount.isActive || !/expense/i.test(String(expenseAccount.accountType || ""))) {
+      throw new Error(`The GL mapping for expense category "${categoryName}" is missing, inactive, or not an expense account. Update it in Settings > Expense Categories.`);
     }
-
     return expenseAccount;
   }
 
@@ -1394,6 +1436,8 @@ export class JournalEntryService {
         },
         cashbookEntries: {
           select: {
+            batchId: true,
+            batch: { select: { id: true, name: true } },
             id: true,
             type: true,
             amount: true,
@@ -1471,9 +1515,12 @@ export class JournalEntryService {
     endDate: Date,
     status?: 'POSTED' | 'PENDING' | 'VOID' | 'ALL' | 'POSTED_AND_PENDING',
     currencyId?: string,
-    pagination?: { limit: number; offset: number }
+    pagination?: { limit: number; offset: number },
+    referenceSearch?: string
   ): Promise<any[] | { entries: any[]; total: number; limit: number; offset: number }> {
-    const andConditions: any[] = [
+    // "All Statuses" is the audit view: reversed (void) originals and their linked VR- reversing journals stay listed
+    const showReversalHistory = status === 'ALL';
+    const andConditions: any[] = showReversalHistory ? [] : [
       {
         referenceNumber: {
           not: {
@@ -1491,6 +1538,10 @@ export class JournalEntryService {
     ];
     if (currencyId) {
       andConditions.unshift({ currencyId });
+    }
+    const normalizedReferenceSearch = String(referenceSearch || '').trim();
+    if (normalizedReferenceSearch) {
+      andConditions.unshift({ referenceNumber: { contains: normalizedReferenceSearch } });
     }
 
     const whereClause: any = {
@@ -1514,7 +1565,7 @@ export class JournalEntryService {
     // If status is 'ALL', don't add status filter
 
     // Exclude journal entries linked to voided/reversed cashbook entries
-    whereClause.cashbookEntries = {
+    const noVoidedCashbookLink = {
       none: {
         OR: [
           { status: 'VOIDED' },
@@ -1522,6 +1573,12 @@ export class JournalEntryService {
         ]
       }
     };
+    if (showReversalHistory || status === 'VOID') {
+      // a reversed journal keeps its (now voided) cashbook link, but must stay visible in the void/audit view
+      whereClause.AND = [...andConditions, { OR: [{ status: 'VOID' }, { cashbookEntries: noVoidedCashbookLink }] }];
+    } else {
+      whereClause.cashbookEntries = noVoidedCashbookLink;
+    }
 
     let totalForPagination: number | undefined;
     if (pagination) {
@@ -1534,6 +1591,7 @@ export class JournalEntryService {
         ? { skip: pagination.offset, take: Math.min(Math.max(1, pagination.limit), 500) }
         : {}),
       include: {
+        currency: { select: { id: true, code: true } },
         journalEntryLines: {
           include: {
             chartOfAccount: {
@@ -1653,6 +1711,8 @@ export class JournalEntryService {
         // Include cashbook entries with full transaction details
         cashbookEntries: {
           select: {
+            batchId: true,
+            batch: { select: { id: true, name: true } },
             id: true,
             type: true,
             amount: true,
@@ -1696,7 +1756,7 @@ export class JournalEntryService {
         return false;
       }
       // If journal entry is linked to cashbook entries, check their status
-      if (entry.cashbookEntries && entry.cashbookEntries.length > 0) {
+      if (entry.cashbookEntries && entry.cashbookEntries.length > 0 && !((showReversalHistory || status === 'VOID') && (entry as any).status === 'VOID')) {
         const hasVoidedOrReversed = entry.cashbookEntries.some(
           cb => cb.status === 'VOIDED' || cb.reversedAt !== null
         );
@@ -1705,7 +1765,7 @@ export class JournalEntryService {
         }
       }
       // Exclude reversal entries by reference number
-      if (entry.referenceNumber && (entry.referenceNumber.startsWith('VR-') || entry.referenceNumber.startsWith('REV-'))) {
+      if (!showReversalHistory && entry.referenceNumber && (entry.referenceNumber.startsWith('VR-') || entry.referenceNumber.startsWith('REV-'))) {
         return false;
       }
       return true;
@@ -1765,6 +1825,23 @@ export class JournalEntryService {
   /**
    * Post a journal entry (change status from PENDING to POSTED)
    */
+  /**
+   * For a PENDING journal that belongs to a sales invoice: move any line on 1125 (AR - LP Commitments) to the account the
+   * resolver now gives for receivables (1200). Same amounts, same journal id. Returns true when a line was moved.
+   */
+  static async remapSalesJournalArLine(journalEntryId: string): Promise<boolean> {
+    const je = await prisma.journalEntry.findUnique({ where: { id: journalEntryId }, select: { status: true } });
+    if (!je || je.status !== "PENDING") return false;
+    const inv = await prisma.invoice.findFirst({ where: { journalEntryId }, select: { id: true } });
+    if (!inv) return false;
+    const target = await this.getAccountsReceivableAccount();
+    if (!target || String(target.accountNo) === "1125") return false;
+    const wrong = await prisma.chartOfAccounts.findFirst({ where: { accountNo: "1125" }, select: { id: true } });
+    if (!wrong || wrong.id === target.id) return false;
+    const r = await prisma.journalEntryLine.updateMany({ where: { journalEntryId, chartOfAccountId: wrong.id }, data: { chartOfAccountId: target.id } });
+    return r.count > 0;
+  }
+
   static async postJournalEntry(
     journalEntryId: string,
     performedById?: string,
@@ -1813,6 +1890,11 @@ export class JournalEntryService {
         throw new Error("The preparer of a journal entry cannot also post it. An independent reviewer must post this entry.");
       }
 
+      // A sales-invoice journal prepared before the AR fix may carry its receivable on 1125 (LP Commitments); move it to the trade-debtors account.
+      if (await this.remapSalesJournalArLine(journalEntryId)) {
+        journalEntry.journalEntryLines = await prisma.journalEntryLine.findMany({ where: { journalEntryId } });
+      }
+
       // an account switched off after the journal was prepared
       const offAccount = await prisma.chartOfAccounts.findFirst({ where: { id: { in: journalEntry.journalEntryLines.map((l) => l.chartOfAccountId) }, isActive: false }, select: { accountNo: true, accountName: true } });
       if (offAccount) {
@@ -1834,22 +1916,50 @@ export class JournalEntryService {
         user: options?.user,
       });
 
-      // Update the status to POSTED
-      const updatedJournalEntry = await prisma.journalEntry.update({
-        where: { id: journalEntryId },
-        data: {
-          status: "POSTED",
-          updatedAt: new Date()
+      // No journal may post to a bank's ledger account on or before that bank's reconciled date: the reconciled
+      // balance would silently stop being true. Applies to every journal touching a bank-linked account (not only
+      // OB- opening journals), and runs before anything is written.
+      {
+        const { reconciledBankLedgerHits, reconciledPeriodMessage } = await import("../utils/reconciledPeriodGuard");
+        const tz = await FiscalCalendarService.getFiscalTimezone();
+        const ymd = getYmdInTimeZone(journalEntry.transactionDate, tz);
+        const dateKey = `${String(ymd.y).padStart(4, "0")}-${String(ymd.m).padStart(2, "0")}-${String(ymd.day).padStart(2, "0")}`;
+        const hits = await reconciledBankLedgerHits(prisma, journalEntry.journalEntryLines.map((l) => l.chartOfAccountId), dateKey);
+        if (hits.length) {
+          const isOpening = /^OB-/i.test(String(journalEntry.referenceNumber || "")) && /^Opening balances/i.test(String(journalEntry.description || ""));
+          throw Object.assign(new Error(reconciledPeriodMessage(hits[0].bankName, hits[0].through, isOpening ? "the opening balance" : "the journal")), { statusCode: 409, code: "BANK_PERIOD_RECONCILED" });
         }
-      });
-      // its bank side in the cashbook, if another module left it out (FINDINGS C-05)
-      try { const { ensureBankLeg } = await import("./CashbookJournalLinkService"); await ensureBankLeg(journalEntryId); } catch (_) { /* recorded by the nightly sweep */ }
-      // an investment's day of interest posted from the journal register is approved there too
-      await prisma.shortTermInvestmentAccrual.updateMany({ where: { journalEntryId, status: "PENDING_POST" }, data: { status: "POSTED" } });
-      // an expense raised with this journal is approved with it
-      await prisma.expense.updateMany({ where: { journalEntryId, status: { in: ["SUBMITTED", "POSTED", "DRAFT"] } }, data: { status: "APPROVED" } });
-      // a bank line recorded for this journal (CashbookJournalLinkService) is posted with it
-      await prisma.cashbookEntry.updateMany({ where: { journalEntryId, status: "PENDING" }, data: { status: "POSTED", postedAt: new Date(), postedById: performedById ?? null } });
+      }
+
+      // Status change, bill release, bank side and cashbook posting are one unit: a failure on the bank line
+      // (BANK_PERIOD_RECONCILED) rolls the whole post back, leaving no POSTED journal without its cashbook line.
+      const { ensureBankLeg } = await import("./CashbookJournalLinkService");
+      const expensesToApprove = await prisma.expense.findMany({ where: { journalEntryId, status: { in: ["SUBMITTED", "POSTED", "DRAFT"] } }, select: { id: true, status: true } });
+      const updatedJournalEntry = await prisma.$transaction(async (tx) => {
+        const updated = await tx.journalEntry.update({
+          where: { id: journalEntryId },
+          data: {
+            status: "POSTED",
+            updatedAt: new Date()
+          }
+        });
+        // Credit supplier bills are submitted with a PENDING journal. When an
+        // independent reviewer posts that journal, make the bill available to
+        // the normal AP payment and ageing workflows at the same time.
+        await tx.purchaseInvoice.updateMany({
+          where: { journalEntryId, status: "SUBMITTED" },
+          data: { status: "POSTED" }
+        });
+        // its bank side in the cashbook, if another module left it out (FINDINGS C-05); errors propagate
+        await ensureBankLeg(journalEntryId, tx);
+        // an investment's day of interest posted from the journal register is approved there too
+        await tx.shortTermInvestmentAccrual.updateMany({ where: { journalEntryId, status: "PENDING_POST" }, data: { status: "POSTED" } });
+        // an expense raised with this journal is approved with it
+        await tx.expense.updateMany({ where: { journalEntryId, status: { in: ["SUBMITTED", "POSTED", "DRAFT"] } }, data: { status: "APPROVED" } });
+        // a bank line recorded for this journal (CashbookJournalLinkService) is posted with it
+        await tx.cashbookEntry.updateMany({ where: { journalEntryId, status: "PENDING" }, data: { status: "POSTED", postedAt: new Date(), postedById: performedById ?? null } });
+        return updated;
+      }, { maxWait: 10_000, timeout: 30_000 });
 
       // Audit: POST journal entry
       await AuditService.log({
@@ -1860,6 +1970,10 @@ export class JournalEntryService {
         oldValues: journalEntry,
         newValues: updatedJournalEntry,
       });
+      // an expense approved by posting its journal records the approval on its own history too
+      for (const exp of expensesToApprove) {
+        await AuditService.log({ userId: performedById ?? journalEntry.createdById, action: "APPROVE", entityType: "Expense", entityId: exp.id, oldValues: { status: exp.status }, newValues: { status: "APPROVED", journalReference: journalEntry.referenceNumber } }).catch((e: any) => console.error("Expense approval audit failed:", e?.message || e));
+      }
 
       return updatedJournalEntry;
     } catch (error) {
@@ -1925,7 +2039,7 @@ export class JournalEntryService {
     return updated;
   }
 
-  static async voidJournalEntry(journalEntryId: string, performedById?: string, options?: { reason?: string | null }): Promise<JournalEntry> {
+  static async voidJournalEntry(journalEntryId: string, performedById?: string, options?: { reason?: string | null; reversalDate?: string | null }): Promise<JournalEntry> {
     try {
       // Fetch complete journal entry with lines for comprehensive audit trail
       const journalEntry = await prisma.journalEntry.findUnique({
@@ -1951,6 +2065,13 @@ export class JournalEntryService {
       const originalStatus = journalEntry.status;
       const voidTimestamp = new Date();
       const userId = performedById ?? journalEntry.createdById;
+      // an explicit reversal date (YYYY-MM-DD) dates the reversing journal; its period must be open too
+      let reversalDate = voidTimestamp;
+      if (options?.reversalDate) {
+        const parsed = new Date(`${String(options.reversalDate).slice(0, 10)}T12:00:00.000Z`);
+        if (Number.isNaN(parsed.getTime())) throw new Error("Reversal date is not a valid date.");
+        reversalDate = parsed;
+      }
 
       // a stock journal moves with its stock: voiding it alone would leave the ledger and the stock apart
       if (/^(STK|COGS)-/.test(String(journalEntry.referenceNumber || ""))) {
@@ -1977,6 +2098,15 @@ export class JournalEntryService {
           source: "API",
           actionType: "VOID_JOURNAL",
         });
+        if (options?.reversalDate) {
+          await PeriodLockService.assertModuleDateOpen({
+            moduleCode: "GL",
+            accountingDate: reversalDate,
+            userId,
+            source: "API",
+            actionType: "VOID_JOURNAL",
+          });
+        }
       }
 
       // Create reversing journal entry if original was POSTED
@@ -1991,7 +2121,7 @@ export class JournalEntryService {
           try {
             await prisma.$transaction(async (tx) => {
               reversalJournalEntry = await assignNextAuditIdAndCreateJournal(tx, {
-                transactionDate: voidTimestamp,
+                transactionDate: reversalDate,
                 referenceNumber: `VR-${journalEntry.referenceNumber}`,
                 description: `REVERSAL of Journal Entry ${journalEntry.referenceNumber}: ${journalEntry.description}`,
                 totalAmount: journalEntry.totalAmount,
@@ -2034,7 +2164,13 @@ export class JournalEntryService {
         }
       });
       // an expense raised with this journal: rejected if it was never approved, voided if it was
-      await prisma.expense.updateMany({ where: { journalEntryId, status: { notIn: ["REJECTED", "VOIDED"] } }, data: { status: originalStatus === "POSTED" ? "VOIDED" : "REJECTED" } });
+      const voidedExpenseStatus = originalStatus === "POSTED" ? "VOIDED" : "REJECTED";
+      const expensesOnJournal = await prisma.expense.findMany({ where: { journalEntryId, status: { notIn: ["REJECTED", "VOIDED"] } }, select: { id: true, status: true } });
+      await prisma.expense.updateMany({ where: { journalEntryId, status: { notIn: ["REJECTED", "VOIDED"] } }, data: { status: voidedExpenseStatus } });
+      // the expense's own history shows who voided it and why, not only its journal's
+      for (const exp of expensesOnJournal) {
+        await AuditService.log({ userId, action: voidedExpenseStatus === "VOIDED" ? "VOID" : "REJECT", entityType: "Expense", entityId: exp.id, oldValues: { status: exp.status }, newValues: { status: voidedExpenseStatus, reason: options?.reason ?? "Journal voided", journalReference: journalEntry.referenceNumber, reversalReference: (reversalJournalEntry as any)?.referenceNumber ?? null } }).catch((e: any) => console.error("Expense void audit failed:", e?.message || e));
+      }
       // its bank line goes with it, so the cashbook keeps agreeing with the ledger
       await prisma.cashbookEntry.updateMany({ where: { journalEntryId, status: { not: "VOIDED" } }, data: { status: "VOIDED", reversedAt: voidTimestamp, reversedById: userId ?? null, reversalReason: options?.reason ?? "Journal voided" } });
 
@@ -2140,7 +2276,12 @@ export class JournalEntryService {
       const skipAudit = !!tx;
 
       const [incomeAccount, vatOutputAccount, debitAccount] = await Promise.all([
-        JournalEntryService.getIncomeAccount(),
+        params.incomeAccountId
+          ? prisma.chartOfAccounts.findFirst({ where: { id: params.incomeAccountId, isActive: true } }).then((a) => {
+              if (!a) throw new Error("The revenue account chosen for this invoice is missing or inactive.");
+              return a;
+            })
+          : JournalEntryService.getIncomeAccount(),
         JournalEntryService.getVATOutputAccount(),
         JournalEntryService.getAccountsReceivableAccount()
       ]);
