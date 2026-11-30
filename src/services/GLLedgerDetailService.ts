@@ -385,13 +385,6 @@ export class GLLedgerDetailService {
             // Convert amounts to base currency
             debitAmountBaseCurrency = debitAmount * exchangeRate;
             creditAmountBaseCurrency = creditAmount * exchangeRate;
-            
-            // Update running balance in base currency
-            if (isDebitNaturalBalance(account.naturalBalance, account.accountType)) {
-              runningBalanceBaseCurrency = runningBalanceBaseCurrency + debitAmountBaseCurrency - creditAmountBaseCurrency;
-            } else {
-              runningBalanceBaseCurrency = runningBalanceBaseCurrency + creditAmountBaseCurrency - debitAmountBaseCurrency;
-            }
           } catch (error: any) {
             // If exchange rate is missing, it's likely because:
             // 1. Transaction is in a currency that doesn't have exchange rates set up
@@ -411,10 +404,17 @@ export class GLLedgerDetailService {
           }
         } else if (includeMultiCurrency && baseCurrencyId && transactionCurrencyId === baseCurrencyId) {
           // Already in base currency
-          runningBalanceBaseCurrency = runningBalance;
           debitAmountBaseCurrency = debitAmount;
           creditAmountBaseCurrency = creditAmount;
           exchangeRate = 1;
+        }
+
+        // The base running balance follows on from the base opening balance line by line. (It used to be reset to the
+        // native running balance on every base-currency line, which mixed raw ZiG into it on a mixed-currency account.)
+        if (includeMultiCurrency && baseCurrencyId) {
+          runningBalanceBaseCurrency = isDebitNaturalBalance(account.naturalBalance, account.accountType)
+            ? runningBalanceBaseCurrency + debitAmountBaseCurrency - creditAmountBaseCurrency
+            : runningBalanceBaseCurrency + creditAmountBaseCurrency - debitAmountBaseCurrency;
         }
 
         // Determine transaction type
@@ -525,11 +525,52 @@ export class GLLedgerDetailService {
         console.log(`   Net Change (Base): ${baseCurrency?.code || 'N/A'} ${netChangeBaseCurrency?.toFixed(2) || '0.00'}`);
       }
 
+      // An account posted in more than one currency (e.g. AR, share capital, revenue with both USD and ZiG journals)
+      // has no meaningful native balance: adding raw USD and raw ZiG gave figures that matched neither currency nor the
+      // trial balance. With no currency filter such an account reports its balances and totals in the base currency, at
+      // each journal's locked rate, as the trial balance does. A single-currency account (a ZiG bank) keeps its native
+      // figures, with the base equivalents alongside as before.
+      let reportInBase = false;
+      if (!currencyId && includeMultiCurrency && baseCurrencyId) {
+        const usedCurrencies =
+          restrictToBankId && bankScopedJeIds?.length === 0
+            ? []
+            : await prisma.journalEntry.findMany({
+                where: {
+                  ...buildJournalEntryWhereForGlReporting({ lte: endDate }),
+                  ...(restrictToBankId && bankScopedJeIds?.length ? { id: { in: bankScopedJeIds } } : {}),
+                  journalEntryLines: { some: { chartOfAccountId: account.id } },
+                },
+                select: { currencyId: true },
+                distinct: ['currencyId'],
+              });
+        reportInBase = usedCurrencies.filter((c) => c.currencyId).length > 1;
+      }
+
+      let reportOpening = openingBalance;
+      let reportClosing = closingBalance;
+      let reportDebits = totalDebits;
+      let reportCredits = totalCredits;
+      let reportNet = netChange;
+      if (reportInBase) {
+        reportOpening = openingBalanceBaseCurrency;
+        reportDebits = totalDebitsBaseCurrency ?? 0;
+        reportCredits = totalCreditsBaseCurrency ?? 0;
+        reportNet = netChangeBaseCurrency ?? 0;
+        reportClosing = new Decimal(openingBalanceBaseCurrency).plus(reportNet).toNumber();
+        for (const t of transactions) {
+          if (t.runningBalanceBaseCurrency !== undefined) t.runningBalance = t.runningBalanceBaseCurrency;
+        }
+        console.log(`   Mixed-currency account: balances reported in ${baseCurrency?.code} (closing ${reportClosing.toFixed(2)})`);
+      }
+
       const summary: any = {
-        totalDebits: totalDebits,
-        totalCredits: totalCredits,
-        netChange: netChange,
-        transactionCount: transactions.length
+        totalDebits: reportDebits,
+        totalCredits: reportCredits,
+        netChange: reportNet,
+        transactionCount: transactions.length,
+        balanceCurrency: reportInBase ? (baseCurrency?.code || 'BASE') : (currencyId ? undefined : 'NATIVE'),
+        mixedCurrency: reportInBase,
       };
 
       // Add multi-currency summary if enabled
@@ -546,8 +587,8 @@ export class GLLedgerDetailService {
           accountName: account.accountName,
           accountType: account.accountType,
           naturalBalance: isDebitNaturalBalance(account.naturalBalance, account.accountType) ? 'DEBIT' : 'CREDIT',
-          openingBalance: openingBalance,
-          closingBalance: closingBalance
+          openingBalance: reportOpening,
+          closingBalance: reportClosing
         },
         period: {
           startDate: startDate.toISOString().split('T')[0],
