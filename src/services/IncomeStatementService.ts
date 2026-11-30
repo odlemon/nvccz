@@ -6,6 +6,7 @@ import { Decimal } from "decimal.js";
 import { startOfUtcDay, endOfUtcDay } from "../utils/dateHelper";
 import { baseContext, isBaseReport, toBaseAmounts, journalsToBase, baseCurrencyRow } from "../utils/baseCurrencyAmounts";
 import { configuredChartOfAccountsNumber, COA_KEYS } from "../config/chartOfAccountsMapping";
+import { isBelowTheLinePnlAccount } from "../utils/dashboardFigures";
 
 const INCOME_VAT_INPUT_NO = configuredChartOfAccountsNumber(COA_KEYS.VAT_INPUT, "1101");
 const INCOME_VAT_OUTPUT_NO = configuredChartOfAccountsNumber(COA_KEYS.VAT_OUTPUT, "2100");
@@ -566,8 +567,8 @@ export class IncomeStatementService {
       // already reduce it through its net amount.
       const isIncomeType = account.accountType === "Revenue" || account.accountType === "Income";
       const isTaxExpense = account.accountType === "Expense" && /(corporate|income) tax/i.test(account.accountName || "");
-      if (accountNoValue >= 6000 && accountNoValue <= 6999) {
-        // Other income and expense items from the Arcus chart of accounts.
+      if (isBelowTheLinePnlAccount(account)) {
+        // Other income and expense items (6xxx other income/expense, FX, rounding); 6xxx payroll is operating.
         const line: IncomeStatementLine = {
           ...baseLine,
           // The section total is added to net income: other income adds, other expense (e.g. realised FX loss) subtracts.
