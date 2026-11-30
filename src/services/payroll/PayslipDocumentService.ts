@@ -4,6 +4,7 @@ import { prisma } from "../../utils/database";
 import { buildPayslipPdfBuffer, safePayslipPdfFileBaseName } from "../../utils/payslipPdf";
 import { loadCapitalCallAccountingLetterhead } from "../../utils/capitalCallAccountingLetterhead";
 import { remoteUploadService } from "../RemoteUploadService";
+import { runCached } from "./payrollRunCache";
 
 /**
  * The date printed as "Payment date" on a payslip: the pay date of the run's pay-calendar
@@ -52,12 +53,13 @@ export class PayslipDocumentService {
       },
     });
 
-    const letterhead = await loadCapitalCallAccountingLetterhead().catch(() => null);
+    // Same letterhead (and logo download) for every payslip in a processing run: loaded once per run (NFR-003).
+    const letterhead = await runCached("payslip:letterhead", () => loadCapitalCallAccountingLetterhead().catch(() => null));
     const employeeName = `${payslip.employee.user.firstName} ${payslip.employee.user.lastName}`;
     const ccy = employeePayroll?.legs?.length
       ? "USD"
       : String(payslip.currency?.code || payslip.currency?.symbol || "USD").toUpperCase();
-    const paymentDateLabel = await payslipPaymentDateLabel(payslip.payrollRun);
+    const paymentDateLabel = await runCached(`payslip:payDate:${payrollRunId}`, () => payslipPaymentDateLabel(payslip.payrollRun));
 
     const allowances =
       employeePayroll?.allowances?.map((a) => ({
@@ -65,9 +67,12 @@ export class PayslipDocumentService {
         amount: Number(a.amount || 0),
       })) || [];
 
-    const statutoryCodes = /^(PAYE|NSSA|AIDS(?:_LEVY)?|SDL)(?:\b|_)/i;
+    // The catalogue code is AIDSLEVY (no underscore); accept both spellings so the AIDS row is not listed twice.
+    // A statutory line is recognised by catalogue code or by its name ("AIDS Levy" has a space, the code AIDSLEVY does not).
+    const isStatutoryDeduction = (d) => /^(PAYE|NSSA|AIDS_?LEVY|SDL)(?:\b|_)/i.test(String(d.deductionType?.code || "")) || /^(PAYE|NSSA|AIDS\s*LEVY|SDL)\b/i.test(String(d.deductionType?.name || ""));
     const deductions = (employeePayroll?.deductions || [])
-      .filter((d) => !statutoryCodes.test(String(d.deductionType?.code || d.deductionType?.name || "")))
+      // A prior-period PAYE correction is a labelled line of its own, not the leg's PAYE.
+      .filter((d) => String(d.deductionType?.code || "").toUpperCase() === "PAYE_CORRECTION" || !isStatutoryDeduction(d))
       .map((d) => ({
         name: d.deductionType?.name || "Deduction",
         amount: Number(d.amount || 0),
@@ -110,7 +115,22 @@ export class PayslipDocumentService {
       employerContributions,
       currencyLegs,
       letterhead,
+      calculationNotes: await PayslipDocumentService.calculationNotes(payslip.payrollRunId, payslip.employeeId),
     });
+  }
+
+  /** Notes stored when the run was processed (payroll_calc_details), for the payslip. */
+  static async calculationNotes(payrollRunId: string, employeeId: string): Promise<string[]> {
+    const rows: any[] = await prisma.$queryRawUnsafe(
+      "SELECT detail FROM payroll_calc_details WHERE payroll_run_id = ? AND employee_id = ? LIMIT 1", payrollRunId, employeeId,
+    ).catch(() => []);
+    if (!rows.length) return [];
+    const d = typeof rows[0].detail === "string" ? JSON.parse(rows[0].detail) : rows[0].detail;
+    const notes: string[] = [...(d?.notes || [])];
+    for (const l of d?.loans || []) {
+      notes.push(`${l.type === "ADVANCE" ? "Advance" : "Loan"} ${l.reference || ""}: balance ${l.opening} less ${l.recovered} recovered = ${l.closing} outstanding.`.replace("  ", " "));
+    }
+    return notes;
   }
 
   static async generateAndStore(employeeId: string, payrollRunId: string) {

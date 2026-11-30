@@ -72,6 +72,20 @@ async function componentCodeConflict(rawCode: unknown, rawName: unknown, selfId?
   return clash ? `Component code ${code} is already used by the ${clash}. Choose a different code.` : null;
 }
 
+/** Returns a message when a supplied date is not a real calendar date, else null (absent values pass). */
+function invalidCalendarDate(value: unknown): string | null {
+  if (value === undefined || value === null || value === '') return null;
+  const text = value instanceof Date ? value.toISOString() : String(value).trim();
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:$|[T ])/.exec(text);
+  if (!m) return `"${text}" is not a valid date. Use YYYY-MM-DD.`;
+  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  const probe = new Date(Date.UTC(y, mo - 1, d));
+  if (mo < 1 || mo > 12 || probe.getUTCFullYear() !== y || probe.getUTCMonth() !== mo - 1 || probe.getUTCDate() !== d) {
+    return `"${text.slice(0, 10)}" is not a real calendar date.`;
+  }
+  return Number.isNaN(new Date(text).getTime()) ? `"${text}" is not a valid date.` : null;
+}
+
 export class PayrollController {
   static async listComponentAccounts(req: Request, res: Response) {
     try {
@@ -133,6 +147,17 @@ export class PayrollController {
         if (component.calculationMethod === 'FIXED' && amount === null) return res.status(400).json({ success: false, message: 'Enter the fixed earning amount.' });
         const existing = await prisma.salaryStructure.findFirst({ where: { ...overlaps, employeeId: { in: employeeIds }, allowanceTypeId: componentId } });
         if (existing) return res.status(409).json({ success: false, message: 'An employee already has an overlapping assignment for this earning.' });
+        // Policy limit (UAT PAY-SET-008): an amount over the earning's limit is held as an exception for a second approver.
+        const policy: any[] = await prisma.$queryRawUnsafe('SELECT max_amount AS maxAmount FROM allowance_types WHERE id = ?', componentId);
+        const limit = policy[0]?.maxAmount != null ? Number(policy[0].maxAmount) : null;
+        if (limit !== null && amount !== null && amount > limit) {
+          const actorId = (req as any).user?.id || null;
+          for (const employeeId of employeeIds) {
+            await prisma.$executeRawUnsafe('INSERT INTO payroll_allowance_exceptions (id, employee_id, allowance_type_id, requested_amount, limit_amount, effective_date, requested_by) VALUES (?,?,?,?,?,?,?)',
+              `pax_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`, employeeId, componentId, amount.toFixed(2), limit.toFixed(2), start, actorId);
+          }
+          return res.status(409).json({ success: false, code: 'ALLOWANCE_OVER_LIMIT', message: `${component.name} is limited to ${limit.toFixed(2)}. The ${amount.toFixed(2)} request was sent for exception approval and is not applied until a second authorised user approves it.` });
+        }
         await prisma.salaryStructure.createMany({ data: employeeIds.map(employeeId => ({ employeeId, allowanceTypeId: componentId, amount: component.calculationMethod === 'FIXED' ? amount : 0, currencyId: currencyId || null, effectiveDate: start, endDate: end })) });
       } else {
         const component = await prisma.deductionTypes.findFirst({ where: { id: componentId, isActive: true } });
@@ -141,9 +166,18 @@ export class PayrollController {
         if (existing) return res.status(409).json({ success: false, message: 'An employee already has an overlapping assignment for this deduction.' });
         await prisma.employeeDeduction.createMany({ data: employeeIds.map(employeeId => ({ employeeId, deductionTypeId: componentId, amount, rate, effectiveDate: start, endDate: end })) });
       }
+      // Traceable assignment history (UAT PAY-DED-007): who assigned which component, to whom, for which dates.
+      try {
+        const comp: any = kind === 'EARNING'
+          ? await prisma.allowanceTypes.findFirst({ where: { id: componentId }, select: { name: true } })
+          : await prisma.deductionTypes.findFirst({ where: { id: componentId }, select: { name: true } });
+        const numbers = (await prisma.employee.findMany({ where: { id: { in: employeeIds } }, select: { employeeNumber: true } })).map((e) => e.employeeNumber).filter(Boolean);
+        const day = (d: Date | null) => d ? d.toISOString().slice(0, 10) : 'open-ended';
+        await PayrollAuditService.record({ action: kind === 'EARNING' ? 'EARNING_ASSIGNED' : 'DEDUCTION_ASSIGNED', eventClass: 'Change', entityType: 'payroll_component_assignment', entityId: String(componentId), entityLabel: numbers.join(', ').slice(0, 255), detail: `${comp?.name || componentId}: ${amount !== null ? amount.toFixed(2) : rate !== null ? `${rate}%` : 'policy amount'} for ${numbers.join(', ')} from ${day(start)} to ${day(end)}`.slice(0, 900), actor: (req as any).user, request: req });
+      } catch { /* the assignment stands even if the audit row cannot be written; the request log still records it */ }
       return res.status(201).json({ success: true, data: { assigned: employeeIds.length } });
     } catch (error) {
-      return res.status(500).json({ success: false, message: 'Unable to assign the pay component.' });
+      return res.status(500).json({ success: false, message: 'Unable to assign the pay component.', error: error instanceof Error ? error.message : undefined });
     }
   }
 
@@ -213,6 +247,9 @@ export class PayrollController {
       if (!Number.isFinite(basicSalaryNum)) {
         return res.status(400).json({ success: false, message: 'basicSalary must be a number' });
       }
+      if (basicSalaryNum <= 0) {
+        return res.status(400).json({ success: false, message: 'Basic salary must be greater than zero.' });
+      }
 
       let pictureUrl: string | null = null;
       try {
@@ -257,16 +294,14 @@ export class PayrollController {
       }
 
       // Auto-generate employee number
-      const lastEmployee = await prisma.employee.findFirst({
-        orderBy: { employeeNumber: 'desc' }
-      });
-
-      let nextEmployeeNumber = 'EMP001';
-      if (lastEmployee && lastEmployee.employeeNumber) {
-        const lastNumber = parseInt(lastEmployee.employeeNumber.replace('EMP', ''));
-        const nextNumber = lastNumber + 1;
-        nextEmployeeNumber = `EMP${nextNumber.toString().padStart(3, '0')}`;
-      }
+      // Scan every number and ignore malformed ones: a lexical 'desc' sort picked
+      // a value such as "EMPNaN" (parseInt of non-digits) and cascaded NaN into new records.
+      const numberRows = await prisma.employee.findMany({ select: { employeeNumber: true } });
+      const maxNumber = numberRows.reduce((max: number, row: any) => {
+        const match = /^EMP(\d+)$/i.exec(String(row.employeeNumber ?? '').trim());
+        return match ? Math.max(max, Number(match[1])) : max;
+      }, 0);
+      const nextEmployeeNumber = `EMP${String(maxNumber + 1).padStart(3, '0')}`;
 
       const actorId = (req as any).user?.id;
       if (!actorId) {
@@ -343,8 +378,24 @@ export class PayrollController {
       // show their record again to reinstate them. `terminated: true` is the one state that actually leaves the
       // roster; a suspended employee stays listed (the frontend already derives a "Suspended employee" exception
       // for them precisely because they're still on the roster) and its drawer offers Reinstate instead of Edit.
+      // PAY-NFR-006: honour list filters server-side so a filtered view/export never carries unfiltered records.
+      const q = req.query as Record<string, any>;
+      const search = String(q.search || '').trim();
+      const department = String(q.department || '').trim();
+      const and: any[] = [{ terminated: false }];
+      if (search) and.push({ OR: [
+        { employeeNumber: { contains: search } },
+        { idNumber: { contains: search } },
+        { user: { is: { firstName: { contains: search } } } },
+        { user: { is: { lastName: { contains: search } } } },
+        { user: { is: { email: { contains: search } } } },
+      ] });
+      if (department) and.push({ OR: [
+        { departmentCode: department },
+        { user: { is: { department: { is: { name: department } } } } },
+      ] });
       const employees = await prisma.employee.findMany({
-        where: { terminated: false },
+        where: { AND: and },
         include: {
           user: {
             select: { id: true, firstName: true, lastName: true, email: true, mobileNumber: true, jobTitle: true, branch: true, costCentre: true, department: { select: { name: true, branch: true } }, role: { select: { name: true, code: true } } }
@@ -478,7 +529,10 @@ export class PayrollController {
           roleId: employee.user?.roleId ?? null,
           lineManagerUserId: employee.lineManagerUserId ?? null,
           payGroupId: payGroup?.payGroupId ?? null,
+          // Version stamp for the stale-write check (UAT PAY-SEC-011): send it back as expectedUpdatedAt.
+          updatedAt: employee.updatedAt,
         },
+        updatedAt: employee.updatedAt,
         contact: { email: employee.user?.email, mobile: employee.user?.mobileNumber, address: employee.address, nextOfKin: employee.nextOfKin, nextOfKinContact: employee.nextOfKinContact },
         leaveBalances: employee.leaveBalances.map((x: any) => ({ leaveType: x.leaveType, balance: Number(x.balance) })),
         training: {
@@ -492,9 +546,15 @@ export class PayrollController {
       };
       if (canViewCompensation) {
         const latest = employee.employeePayrolls[0] as any;
+        // Currency the monthly base is held in (UAT PAY-SAL-009); ZIG = paid 100% in ZiG.
+        const salaryCurrency = String(((await prisma.$queryRawUnsafe('SELECT salary_currency AS c FROM employees WHERE id = ?', employee.id)) as any[])[0]?.c || 'USD').toUpperCase();
         data.compensation = {
           monthlyBase: Number(employee.basicSalary),
-          currency: employee.currency?.code ?? null,
+          // The monthly base is labelled in its own salary currency, so a ZiG salary never reads
+          // as "USD 1,016.00"; the payment currency stays under bankAndStatutory.paymentCurrency.
+          currency: salaryCurrency,
+          monthlyBaseCurrency: salaryCurrency,
+          salaryCurrency,
           salarySplitUsdPct: Number(employee.salarySplitUsdPct),
           salarySplitZigPct: Number(employee.salarySplitZigPct),
           latestPayroll: latest ? { period: latest.payrollRun?.payPeriod ?? latest.payrollRun?.name, status: latest.payrollRun?.status, gross: Number(latest.grossPay), net: Number(latest.netPay), deductions: Number(latest.totalDeductions), currency: latest.currency?.code ?? null, allowances: latest.allowances.map((x: any) => ({ name: x.allowanceType?.name, amount: Number(x.amount), currency: x.currency?.code ?? null })), payrollDeductions: latest.deductions.map((x: any) => ({ name: x.deductionType?.name, amount: Number(x.amount), currency: x.currency?.code ?? null })) } : null,
@@ -567,6 +627,12 @@ export class PayrollController {
       } = req.body;
 
       const createdById = (req as any).user.id;
+
+      // Reject impossible dates (2026-02-31) instead of letting Date roll them over (UAT PAY-NFR-008).
+      for (const [label, value] of [['start date', startDate], ['end date', endDate]] as const) {
+        const problem = invalidCalendarDate(value);
+        if (problem) return res.status(400).json({ success: false, message: `The payroll run ${label} ${problem}` });
+      }
 
       let startDateObj = new Date(startDate);
       let endDateObj = new Date(endDate);
@@ -670,9 +736,15 @@ export class PayrollController {
       const groupCurrencies = new Set((calendarPeriod?.payGroup?.currencies ?? []).map((c: any) => String(c.currencyCode).toUpperCase()));
       const groupUsesZig = Boolean(dualCurrency) || groupCurrencies.has('ZIG');
       const isHistoricalPeriod = endDateObj.toISOString().slice(0, 10) < new Date().toISOString().slice(0, 10);
+      // The run carries the approved rate effective for its period end (UAT PAY-FX-008); preview
+      // and processing resolve the same date, so a future period never inherits today's rate.
+      // A USD-only pay group never converts to ZiG, so a missing or unreachable USD/ZiG quote must
+      // not block its run (UAT PAY-TAX-015 regression run 2); the run then carries no rate.
       const fxRateUsdZig = isHistoricalPeriod && groupUsesZig
         ? await resolveHistoricalPayrollUsdZigAskRate(endDateObj)
-        : await resolvePayrollUsdZigRate();
+        : groupUsesZig
+          ? await resolvePayrollUsdZigRate(endDateObj)
+          : await resolvePayrollUsdZigRate(endDateObj).catch(() => null);
 
       const payrollRun = await prisma.$transaction(async (tx) => {
         const created = await tx.payrollRun.create({
@@ -746,7 +818,9 @@ export class PayrollController {
 
       await PayrollService.processPayrollRun(payrollRunId, createdById);
 
+      const summaryStart = Date.now();
       const payrollRun = await PayrollService.getPayrollRunSummary(payrollRunId);
+      console.info(`[Payroll] process ${payrollRunId}: response summary ${Date.now() - summaryStart} ms`);
 
       await PayrollAuditService.record({
         action: 'PAYROLL_RUN_PROCESSED',
@@ -1025,6 +1099,10 @@ export class PayrollController {
         }
       });
 
+      // Policy columns (UAT PAY-SAL-007/008) live outside the Prisma model.
+      const policy: any[] = await prisma.$queryRawUnsafe('SELECT id, is_non_cash AS isNonCash, max_amount AS maxAmount FROM allowance_types').catch(() => []);
+      const byId = new Map(policy.map((p: any) => [p.id, p]));
+      for (const t of allowanceTypes as any[]) { const p: any = byId.get(t.id); t.isNonCash = !!Number(p?.isNonCash || 0); t.maxAmount = p?.maxAmount != null ? Number(p.maxAmount) : null; }
       res.json({
         success: true,
         data: allowanceTypes
@@ -1549,10 +1627,8 @@ export class PayrollController {
       });
 
       if (!employee) {
-        return res.status(404).json({
-          success: false,
-          message: 'Employee record not found'
-        });
+        // No linked employee record: a clean empty self-service view, not an error.
+        return res.json({ success: true, data: null });
       }
       if (employee.terminated) {
         return res.status(403).json({
@@ -1589,10 +1665,7 @@ export class PayrollController {
       });
 
       if (!employee) {
-        return res.status(404).json({
-          success: false,
-          message: 'Employee record not found'
-        });
+        return res.json({ success: true, data: [] });
       }
       if (employee.terminated) {
         return res.status(403).json({
@@ -1710,10 +1783,7 @@ export class PayrollController {
       });
 
       if (!employee) {
-        return res.status(404).json({
-          success: false,
-          message: 'Employee record not found'
-        });
+        return res.json({ success: true, data: [] });
       }
       if (employee.terminated) {
         return res.status(403).json({
@@ -1967,6 +2037,14 @@ export class PayrollController {
           leaveType: normalizedType,
         }
       });
+
+      // Leave ledger (UAT PAY-LVE): opening or manual adjustment row so the balance history is complete.
+      await prisma.$executeRawUnsafe(
+        'INSERT INTO payroll_leave_transactions (id, employee_id, leave_type, entry_type, days, opening_balance, closing_balance, note, created_by) VALUES (?,?,?,?,?,?,?,?,?)',
+        `plt_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`, employee.id, normalizedType, existingBalance ? 'ADJUSTMENT' : 'OPENING',
+        (parsedBalance - Number(existingBalance?.balance || 0)).toFixed(2), Number(existingBalance?.balance || 0).toFixed(2), parsedBalance.toFixed(2),
+        existingBalance ? 'Manual balance adjustment' : 'Opening balance', (req as any).user?.id || null,
+      ).catch((e: any) => console.warn('[Payroll] leave ledger write failed', e?.message));
 
       let leaveBalance;
       if (existingBalance) {
@@ -2437,6 +2515,9 @@ export class PayrollController {
       const { page = 1, limit = 10, status } = req.query;
 
       const whereClause: any = {};
+      // PAY-INT-008: runs of employers the user is not granted are not listed.
+      const hiddenRuns = await (await import('../services/payroll/PayrollEmployerEntityService')).PayrollEmployerEntityService.hiddenRunIds((req as any).user?.id);
+      if (hiddenRuns.size) whereClause.id = { notIn: [...hiddenRuns] };
       if (status) {
         whereClause.status = status;
       }
@@ -2619,7 +2700,8 @@ export class PayrollController {
       const expectedUpdatedAt = payrollFormField(req, 'expectedUpdatedAt');
       if (expectedUpdatedAt) {
         const expected = new Date(String(expectedUpdatedAt));
-        if (!Number.isNaN(expected.getTime()) && Math.abs(expected.getTime() - existing.updatedAt.getTime()) > 999) {
+        // Any save after the stamp the form was opened with is a conflict, even within the same second.
+        if (!Number.isNaN(expected.getTime()) && existing.updatedAt.getTime() !== expected.getTime()) {
           return res.status(409).json({
             success: false,
             code: 'EMPLOYEE_CHANGED_SINCE_OPENED',
@@ -2634,7 +2716,8 @@ export class PayrollController {
         });
       }
       const actor = (req as any).user;
-      const asksCompensationChange = basicSalaryRaw !== undefined || currencyId !== undefined || salarySplitUsdRaw !== undefined || salarySplitZigRaw !== undefined;
+      const salaryCurrencyRaw = payrollFormField(req, 'salaryCurrency');
+      const asksCompensationChange = basicSalaryRaw !== undefined || currencyId !== undefined || salarySplitUsdRaw !== undefined || salarySplitZigRaw !== undefined || salaryCurrencyRaw !== undefined;
       const asksBankOrStatutoryChange = [bankName, branchCode, accountNumber, idNumber, nssaNumber, taxResidence, payrollFormField(req, 'zimraBpNumber')].some((value) => value !== undefined);
       if (asksCompensationChange && !userHasEffectivePermission(actor, 'payroll.components.manage')) {
         return res.status(403).json({ success: false, message: 'Your Payroll role cannot change employee compensation.' });
@@ -2757,6 +2840,25 @@ export class PayrollController {
         data.salarySplitZigPct = zigShare;
       }
 
+      // Salary source currency (UAT PAY-SAL-009): ZIG = the basic is a ZiG amount, paid 100% in ZiG.
+      let salaryCurrency: string | undefined;
+      if (salaryCurrencyRaw !== undefined && salaryCurrencyRaw !== '') {
+        salaryCurrency = String(salaryCurrencyRaw).trim().toUpperCase();
+        if (!['USD', 'ZIG'].includes(salaryCurrency)) return res.status(400).json({ success: false, message: 'Salary currency must be USD or ZIG.' });
+        if (salaryCurrency === 'ZIG') {
+          const { resolvePayrollUsdZigRate } = await import('../services/payroll/PayrollFxService');
+          const currentRate = await resolvePayrollUsdZigRate().then((r) => Number(r.toString())).catch(() => null);
+          if (!Number.isFinite(Number(currentRate)) || Number(currentRate) <= 0) {
+            return res.status(409).json({ success: false, message: 'A current USD/ZiG ask rate is unavailable. Try again after the daily rate has loaded.' });
+          }
+          data.salarySplitUsdPct = 0;
+          data.salarySplitZigPct = 1;
+        } else if (salarySplitUsdRaw === undefined && salarySplitZigRaw === undefined) {
+          const currentCcy: any[] = await prisma.$queryRawUnsafe('SELECT salary_currency AS c FROM employees WHERE id = ?', id);
+          if (String(currentCcy[0]?.c || 'USD').toUpperCase() === 'ZIG') { data.salarySplitUsdPct = 1; data.salarySplitZigPct = 0; }
+        }
+      }
+
       const userData: Record<string, unknown> = {};
       if (mobileNumber !== undefined) userData.mobileNumber = mobileNumber;
       if (userBranch !== undefined) userData.branch = userBranch;
@@ -2788,10 +2890,16 @@ export class PayrollController {
           userData.jobTitle = role?.name ?? null;
         }
       }
+      // Contact and placement fields live on the user row; still advance the employee's
+      // version stamp so a stale contact-only save is caught too (UAT PAY-SEC-011).
+      if (Object.keys(userData).length || resolvedPayGroupId !== undefined || salaryCurrency !== undefined) data.updatedAt = new Date();
       const employee = await prisma.$transaction(async (tx) => {
         const updated = await tx.employee.update({ where: { id }, data, include: { currency: true } });
         if (resolvedPayGroupId !== undefined) {
           await tx.$executeRawUnsafe('UPDATE employees SET pay_group_id = ? WHERE id = ?', resolvedPayGroupId, id);
+        }
+        if (salaryCurrency !== undefined) {
+          await tx.$executeRawUnsafe('UPDATE employees SET salary_currency = ? WHERE id = ?', salaryCurrency, id);
         }
         if (Object.keys(userData).length) await tx.user.update({ where: { id: existing.userId }, data: userData });
         return tx.employee.findUnique({ where: { id }, include: { user: { select: { firstName: true, lastName: true, email: true, mobileNumber: true, jobTitle: true, branch: true, costCentre: true, department: { select: { name: true, branch: true } }, role: { select: { name: true } } } }, currency: true } });
@@ -2810,9 +2918,10 @@ export class PayrollController {
       for (const key of Object.keys(userData)) {
         if (userTracked[key] && shown(key, userBefore[key]) !== shown(key, (userData as any)[key])) valueChanges.push(`${userTracked[key]} ${shown(key, userBefore[key])} → ${shown(key, (userData as any)[key])}`);
       }
-      const otherFields = [...Object.keys(data).filter((key) => !tracked[key]), ...Object.keys(userData).filter((key) => !userTracked[key])];
+      if (salaryCurrency !== undefined) valueChanges.push(`Salary currency → ${salaryCurrency}`);
+      const otherFields = [...Object.keys(data).filter((key) => !tracked[key] && key !== 'updatedAt'), ...Object.keys(userData).filter((key) => !userTracked[key])];
       const changeDetail = [valueChanges.join('; '), otherFields.length ? `also updated: ${otherFields.join(', ')}` : ''].filter(Boolean).join('. ');
-      await PayrollAuditService.record({ action: 'EMPLOYEE_PROFILE_UPDATED', eventClass: Object.keys(data).some((key) => tracked[key] && shown(key, (existing as any)[key]) !== shown(key, (data as any)[key])) ? 'Sensitive' : 'Change', entityType: 'payroll_employee', entityId: id, entityLabel: employee?.employeeNumber, detail: `Employee profile updated: ${changeDetail || 'no field changed'}`, actor: (req as any).user, request: req });
+      await PayrollAuditService.record({ action: 'EMPLOYEE_PROFILE_UPDATED', eventClass: Object.keys(data).some((key) => tracked[key] && shown(key, (existing as any)[key]) !== shown(key, (data as any)[key])) ? 'Sensitive' : 'Change', entityType: 'payroll_employee', entityId: id, entityLabel: employee?.employeeNumber, detail: `Employee profile updated: ${changeDetail || 'no field changed'}${(() => { const why = String(payrollFormField(req, 'changeReason') ?? '').trim(); return why ? `. Reason: ${why.slice(0, 300)}` : ''; })()}`, actor: (req as any).user, request: req });
 
       res.json({
         success: true,
@@ -2868,6 +2977,37 @@ export class PayrollController {
   /**
    * Terminate employment (FHA / HR). Excludes employee from payroll & scorecard lists; cancels open EMPLOYEE performance contracts; syncs turnover KPIs.
    */
+  // Set an employee's number (repairs a malformed number such as "EMPNaN"). Format
+  // EMP + 3 or more digits, unique across employees, audited with before and after values.
+  static async setEmployeeNumber(req: Request, res: Response) {
+    try {
+      const { id } = req.params;
+      const actor = (req as any).user;
+      if (!actor?.id) return res.status(401).json({ success: false, message: 'Unauthorized' });
+      const next = String(req.body?.employeeNumber ?? '').trim().toUpperCase();
+      if (!/^EMP\d{3,}$/.test(next)) {
+        return res.status(400).json({ success: false, message: 'Employee number must look like EMP001 (EMP followed by at least three digits).' });
+      }
+      const employee = await prisma.employee.findUnique({ where: { id }, select: { id: true, employeeNumber: true } });
+      if (!employee) return res.status(404).json({ success: false, message: 'Employee not found' });
+      const clash = await prisma.employee.findFirst({ where: { employeeNumber: next, NOT: { id } }, select: { id: true } });
+      if (clash) return res.status(409).json({ success: false, message: `${next} is already used by another employee.` });
+      const before = employee.employeeNumber;
+      await prisma.employee.update({ where: { id }, data: { employeeNumber: next } });
+      await PayrollAuditService.record({
+        action: 'EMPLOYEE_NUMBER_SET',
+        eventClass: 'Change',
+        entityType: 'payroll_employee',
+        entityId: id,
+        entityLabel: next,
+        detail: `Employee number changed from ${before ?? 'none'} to ${next}.`,
+      } as any);
+      return res.json({ success: true, data: { id, employeeNumber: next, previousEmployeeNumber: before } });
+    } catch (error: any) {
+      return res.status(500).json({ success: false, message: error?.message || 'Could not set employee number' });
+    }
+  }
+
   static async terminateEmployee(req: Request, res: Response) {
     try {
       const { id } = req.params;
@@ -2973,6 +3113,10 @@ export class PayrollController {
    */
   static async updatePayrollRun(req: Request, res: Response) {
     try {
+      for (const [label, value] of [['start date', req.body?.startDate], ['end date', req.body?.endDate]] as const) {
+        const problem = invalidCalendarDate(value);
+        if (problem) return res.status(400).json({ success: false, message: `The payroll run ${label} ${problem}` });
+      }
       const { payrollRunId } = req.params;
       const {
         name,
@@ -3085,7 +3229,7 @@ export class PayrollController {
       let refreshedFxRate;
       if (refreshFxRate === true) {
         const { resolvePayrollUsdZigRate } = await import('../services/payroll/PayrollFxService');
-        refreshedFxRate = await resolvePayrollUsdZigRate();
+        refreshedFxRate = await resolvePayrollUsdZigRate(endDate ? new Date(endDate) : existingPayrollRun.endDate);
       }
 
       let historicalAskRate;

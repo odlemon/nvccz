@@ -5913,6 +5913,8 @@ model Employee {
   zimraBpNumber                String?                 @map("zimra_bp_number")
   salarySplitUsdPct            Decimal                 @default(1.0) @map("salary_split_usd_pct") @db.Decimal(8, 6)
   salarySplitZigPct            Decimal                 @default(0.0) @map("salary_split_zig_pct") @db.Decimal(8, 6)
+  /// UAT PAY-SAL-009 / PAY-FX-002: NULL or USD = basic salary in USD; ZIG = basic salary in ZiG. Read and written through raw SQL.
+  salaryCurrency               String?                 @map("salary_currency") @db.VarChar(3)
   contractEffectiveDate        DateTime?               @map("contract_effective_date") @db.Date
   complianceBlockedPermissions Json?                   @map("compliance_blocked_permissions")
   user                         User                    @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -13817,4 +13819,17 @@ model PerformanceReviewDispute {
   @@index([reviewId])
   @@index([status])
   @@map("performance_review_disputes")
+}
+
+/// UAT PAY-RPT-007: departments a user may see in generated Payroll reports. Accessed through raw SQL.
+model PayrollReportDepartmentScope {
+  id             String   @id @db.VarChar(191)
+  userId         String   @map("user_id") @db.VarChar(191)
+  departmentName String   @map("department_name") @db.VarChar(191)
+  createdBy      String?  @map("created_by") @db.VarChar(191)
+  createdAt      DateTime @default(now()) @map("created_at") @db.DateTime(3)
+
+  @@unique([userId, departmentName], map: "payroll_report_department_scopes_user_dept")
+  @@index([userId], map: "payroll_report_department_scopes_user")
+  @@map("payroll_report_department_scopes")
 }

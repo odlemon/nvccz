@@ -138,6 +138,7 @@ export class PayrollEmployeeProvisionController {
         salarySplitZigPct,
         payGroupId,
         contractEffectiveDate,
+        salaryCurrency,
       } = req.body ?? {}
 
       // --- validate up front, with messages the UI can show ------------------
@@ -151,9 +152,17 @@ export class PayrollEmployeeProvisionController {
       if (!startText) problems.push("Start date is required")
       else if (!/^\d{4}-\d{2}-\d{2}/.test(startText) || Number.isNaN(new Date(startText).getTime()) || new Date(startText).toISOString().slice(0, 10) !== startText.slice(0, 10)) problems.push(`Start date "${startText}" is not a real calendar date. Use YYYY-MM-DD.`)
       const basic = Number(basicSalary)
-      if (!Number.isFinite(basic) || basic < 0) problems.push("Basic salary must be a number")
-      const usdShare = salarySplitUsdPct === undefined || salarySplitUsdPct === null || salarySplitUsdPct === "" ? 1 : Number(salarySplitUsdPct)
-      const zigShare = salarySplitZigPct === undefined || salarySplitZigPct === null || salarySplitZigPct === "" ? 0 : Number(salarySplitZigPct)
+      if (basicSalary === undefined || basicSalary === null || String(basicSalary).trim() === "" || !Number.isFinite(basic)) problems.push("Basic salary must be a number")
+      else if (basic <= 0) problems.push("Basic salary must be greater than zero.")
+      // Salary source currency (UAT PAY-SAL-009): "ZIG" means basicSalary is a ZiG amount, paid
+      // in full in ZiG. It implies a 0% USD / 100% ZiG allocation.
+      const salaryCcy = salaryCurrency === undefined || salaryCurrency === null || salaryCurrency === "" ? "USD" : String(salaryCurrency).trim().toUpperCase()
+      if (!["USD", "ZIG"].includes(salaryCcy)) problems.push("Salary currency must be USD or ZIG")
+      const zigSalary = salaryCcy === "ZIG"
+      const splitGiven = !(salarySplitUsdPct === undefined || salarySplitUsdPct === null || salarySplitUsdPct === "")
+      if (zigSalary && splitGiven && (Number(salarySplitUsdPct) !== 0 || Number(salarySplitZigPct ?? 1) !== 1)) problems.push("A ZiG salary is paid 100% in ZiG; leave the USD/ZiG allocation at 0% / 100%")
+      const usdShare = zigSalary ? 0 : salarySplitUsdPct === undefined || salarySplitUsdPct === null || salarySplitUsdPct === "" ? 1 : Number(salarySplitUsdPct)
+      const zigShare = zigSalary ? 1 : salarySplitZigPct === undefined || salarySplitZigPct === null || salarySplitZigPct === "" ? 0 : Number(salarySplitZigPct)
       if (!Number.isFinite(usdShare) || !Number.isFinite(zigShare) || usdShare < 0 || zigShare < 0 || usdShare > 1 || zigShare > 1 || Math.abs(usdShare + zigShare - 1) > 0.000001) {
         problems.push("USD and ZiG salary allocations must be between 0 and 100 percent and total exactly 100 percent")
       }
@@ -278,6 +287,7 @@ export class PayrollEmployeeProvisionController {
         if (payGroup?.id) {
           await tx.$executeRawUnsafe('UPDATE employees SET pay_group_id = ? WHERE id = ?', payGroup.id, employee.id)
         }
+        await tx.$executeRawUnsafe('UPDATE employees SET salary_currency = ? WHERE id = ?', salaryCcy, employee.id)
 
         return { user, employee }
       })
@@ -288,7 +298,7 @@ export class PayrollEmployeeProvisionController {
         entityType: "employee",
         entityId: created.employee.id,
         entityLabel: created.employee.employeeNumber,
-        detail: `Created ${created.user.firstName} ${created.user.lastName} (${created.user.email}) with role ${role.name}`,
+        detail: `Created ${created.user.firstName} ${created.user.lastName} (${created.user.email}) with role ${role.name}; basic salary ${salaryCcy} ${basic.toFixed(2)}`,
         actor: (req as any).user,
         request: req,
       })

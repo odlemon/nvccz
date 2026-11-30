@@ -1,5 +1,6 @@
 import Decimal from "decimal.js";
 import { prisma } from "../../utils/database";
+import { runCached } from "./payrollRunCache";
 
 export type CurrencyLegCode = "USD" | "ZIG";
 
@@ -23,7 +24,9 @@ export interface LevyConfig {
 }
 
 function roundMoney(amount: Decimal, currencyCode: string): Decimal {
-  const dp = currencyCode === "ZIG" ? 3 : 2;
+  // Both currencies are money in cents (UAT PAY-FX-005): a 3 dp ZiG amount cannot be paid
+  // or posted, and the residue surfaced as rounding plugs in the payroll journal.
+  const dp = 2;
   return amount.toDecimalPlaces(dp, Decimal.ROUND_HALF_UP);
 }
 
@@ -31,7 +34,7 @@ export async function loadLevyConfig(
   currencyCode: CurrencyLegCode,
   effectiveDate: Date
 ): Promise<LevyConfig> {
-  const rows = await prisma.statutoryLevyConfig.findMany({
+  const rows = await runCached(`levy:${currencyCode}:${effectiveDate.toISOString()}`, () => prisma.statutoryLevyConfig.findMany({
     where: {
       currencyCode,
       isActive: true,
@@ -39,7 +42,7 @@ export async function loadLevyConfig(
       OR: [{ effectiveTo: null }, { effectiveTo: { gte: effectiveDate } }],
     },
     orderBy: { effectiveFrom: "asc" },
-  });
+  }));
   // No hard-coded statutory defaults (PAY-TAX-015): every rate must come from the effective-dated
   // configuration. A silent fallback applied USD figures (e.g. a 700 NSSA ceiling) to ZiG legs and
   // hid a missing configuration behind plausible-looking numbers.
@@ -64,7 +67,7 @@ export async function calculateProgressivePaye(
   currencyCode: CurrencyLegCode,
   effectiveDate: Date
 ): Promise<Decimal> {
-  const rows = await prisma.zimraTaxBracket.findMany({
+  const rows = await runCached(`brackets:${currencyCode}:${effectiveDate.toISOString()}`, () => prisma.zimraTaxBracket.findMany({
     where: {
       currencyCode,
       isActive: true,
@@ -72,7 +75,7 @@ export async function calculateProgressivePaye(
       OR: [{ effectiveTo: null }, { effectiveTo: { gte: effectiveDate } }],
     },
     orderBy: [{ lowerBound: "asc" }, { effectiveFrom: "desc" }],
-  });
+  }));
   const latestByLowerBound = new Map<string, (typeof rows)[number]>();
   for (const row of rows) {
     const key = row.lowerBound.toString();
@@ -119,6 +122,7 @@ export async function calculateStatutoryLeg(
   nssaAmountOverride?: Decimal
 ): Promise<StatutoryLegResult> {
   const levy = await loadLevyConfig(currencyCode, effectiveDate);
+  grossPay = roundMoney(grossPay, currencyCode);
   const payeAmount = payeAmountOverride ?? await calculateProgressivePaye(taxableGross, currencyCode, effectiveDate);
   const aidsLevyAmount = roundMoney(payeAmount.mul(levy.aidsRate), currencyCode);
   const pensionable = Decimal.min(grossPay, levy.nssaCeiling);
@@ -128,11 +132,12 @@ export async function calculateStatutoryLeg(
     .add(aidsLevyAmount)
     .add(nssaAmount)
     .add(otherDeductions);
-  const netPay = roundMoney(grossPay.sub(totalDeductions), currencyCode);
+  // Net is gross less the rounded deductions, so gross - deductions = net to the cent.
+  const netPay = grossPay.sub(roundMoney(totalDeductions, currencyCode));
 
   return {
     currencyCode,
-    grossPay: roundMoney(grossPay, currencyCode),
+    grossPay,
     payeAmount,
     aidsLevyAmount,
     nssaAmount,

@@ -27,12 +27,21 @@ function drawKeyValueRow(
   const startY = opts?.y ?? doc.y;
   const valW = opts?.valW ?? doc.page.width - (startX + keyW) - 50;
   doc.font("Helvetica-Bold").fillColor("#333333").text(key, startX, startY, { width: keyW });
-  doc.font("Helvetica").fillColor("#000000").text(val, startX + keyW, startY, {
+  doc.font("Helvetica").fillColor("#000000");
+  // Long values (names, emails) shrink to fit one line, down to 7pt, before any ellipsis,
+  // so they stay readable without wrapping onto the next row or adding a page.
+  const baseSize = doc._fontSize || 10;
+  if (opts?.ellipsis) {
+    let size = baseSize;
+    while (size > 7 && doc.fontSize(size).widthOfString(String(val ?? "")) > valW - 2) size -= 0.5;
+    doc.fontSize(size);
+  }
+  doc.text(val, startX + keyW, startY, {
     width: valW,
-    // PDFKit only truncates when a height is given; without it a long value (an email
-    // address) wrapped onto the next row and overprinted it.
+    // PDFKit only truncates when a height is given; without it a long value wrapped onto the next row.
     ...(opts?.ellipsis ? { height: 12, ellipsis: true, lineBreak: false } : {}),
   });
+  doc.fontSize(baseSize);
   doc.y = Math.max(doc.y, startY + 14);
   doc.x = 50;
 }
@@ -43,7 +52,7 @@ function drawTwoColumnDetails(doc: any, params: { left: Array<[string, string]>;
   const contentW = pageW - margin * 2;
   const colGap = 22;
   const colW = (contentW - colGap) / 2;
-  const keyW = 118;
+  const keyW = 100;
   const valW = colW - keyW;
 
   const startY = doc.y;
@@ -136,6 +145,8 @@ export async function buildPayslipPdfBuffer(params: {
   employerContributions?: Array<{ name: string; amount: number; currencyCode?: string }>;
   currencyLegs?: Array<{ currencyCode: string; grossPay: number; totalDeductions: number; netPay: number }>;
   letterhead?: CapitalCallAccountingLetterhead | null;
+  /** How this period was calculated: proration, salary changes, leave, hours, loans, corrections. */
+  calculationNotes?: string[];
 }): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     // Buffer pages so a level, consistently placed confidentiality/footer line
@@ -238,7 +249,8 @@ export async function buildPayslipPdfBuffer(params: {
       ? currencyLegs.map((leg) => `${leg.currencyCode} ${fmtMoney(Number(leg.netPay) || 0)}`).join(" · ")
       : `${ccy} ${fmtMoney(params.netPay)}`;
     doc.text(netPayLabel, margin + 10, bandY + 8, { width: contentW - 20, align: "right" });
-    doc.moveDown(2.2);
+    // Tighter when calculation notes follow, so a typical payslip still fits one page.
+    doc.moveDown((params.calculationNotes || []).length ? 1.6 : 2.2);
 
     doc.font("Helvetica-Bold").fontSize(11).fillColor("#111111").text("Bank details", margin, doc.y);
     doc.moveDown(0.35);
@@ -250,16 +262,26 @@ export async function buildPayslipPdfBuffer(params: {
       right: [["Branch code", params.bankBranchCode || "—"]],
     });
 
-    doc.moveDown(1.2);
+    const notes = (params.calculationNotes || []).filter(Boolean);
+    if (notes.length) {
+      doc.moveDown(0.7);
+      doc.font("Helvetica-Bold").fontSize(10).fillColor("#111111").text("Calculation notes", margin, doc.y);
+      doc.moveDown(0.2);
+      doc.font("Helvetica").fontSize(8).fillColor("#333333");
+      for (const note of notes) doc.text(`• ${note}`, margin, doc.y, { width: contentW, lineGap: 0.5 });
+    }
+
+    // The company name is already in the letterhead and the footer, so it is not repeated here:
+    // as a trailing line it was what spilled onto a blank page 2 (UAT PAY-PAY-006). The
+    // disclaimer goes in the body when it fits, otherwise just above the footer rule of the
+    // last page, never on a page of its own.
+    const disclaimer = "This is a computer-generated payslip. If you have any queries, please contact the HR/Payroll department.";
+    doc.moveDown(notes.length ? 0.7 : 1.2);
     doc.font("Helvetica").fontSize(8.5).fillColor("#666666");
-    doc.text(
-      "This is a computer-generated payslip. If you have any queries, please contact the HR/Payroll department.",
-      { align: "left" }
-    );
-    doc.moveDown(0.4);
-    doc.text(lh?.displayName || process.env.COMPANY_NAME_SHORT || "NVCCZ", {
-      align: "right",
-    });
+    const bodyBottom = doc.page.height - doc.page.margins.bottom;
+    const disclaimerHeight = doc.heightOfString(disclaimer, { width: contentW });
+    const disclaimerInFooter = doc.y + disclaimerHeight > bodyBottom;
+    if (!disclaimerInFooter) doc.text(disclaimer, margin, doc.y, { width: contentW, align: "left" });
 
     const pageRange = doc.bufferedPageRange();
     for (let pageIndex = pageRange.start; pageIndex < pageRange.start + pageRange.count; pageIndex += 1) {
@@ -271,6 +293,10 @@ export async function buildPayslipPdfBuffer(params: {
       const pageHeight = doc.page.height;
       const footerY = pageHeight - 46;
       doc.save();
+      if (disclaimerInFooter && pageIndex === pageRange.start + pageRange.count - 1) {
+        doc.font("Helvetica").fontSize(7.5).fillColor("#666666");
+        doc.text(disclaimer, margin, footerY - 13, { width: pageWidth - margin * 2, lineBreak: false, ellipsis: true, height: 10 });
+      }
       doc.strokeColor("#24376f").lineWidth(1.2).moveTo(margin, footerY).lineTo(pageWidth - margin, footerY).stroke();
       doc.font("Helvetica").fontSize(7.5).fillColor("#56627c");
       doc.text(`${lh?.displayName || process.env.COMPANY_NAME_SHORT || "NVCCZ"} · Payroll · Confidential`, margin, footerY + 8, {

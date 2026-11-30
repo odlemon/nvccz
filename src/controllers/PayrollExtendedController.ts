@@ -7,7 +7,8 @@ import { PayslipDocumentService } from "../services/payroll/PayslipDocumentServi
 import { safePayslipPdfFileBaseName } from "../utils/payslipPdf";
 import { PayrollComplianceService } from "../services/payroll/PayrollComplianceService";
 import { ComplianceExpiryCronService } from "../services/payroll/ComplianceExpiryCronService";
-import { assertPayrollHrAccess } from "../services/payroll/payrollAccessHelpers";
+import { assertPayrollHrAccess, isPayrollPrivilegedUser } from "../services/payroll/payrollAccessHelpers";
+import { CONTACT_SELF_SERVICE_FIELDS, CONTACT_CHANGE_TYPE, validateContactPayload } from "../services/payroll/EmployeeChangeRequestService";
 import { PayrollAuditService } from "../services/payroll/PayrollAuditService";
 
 function assertHrRole(req: Request, res: Response): boolean {
@@ -39,10 +40,14 @@ export class PayrollExtendedController {
     try {
       if (!assertHrRole(req, res)) return;
       const { id } = req.params;
-      const employee = await prisma.employee.update({
-        where: { id },
-        data: { lifecycleStatus: "SUSPENDED", isActive: false },
-      });
+      const current = await prisma.employee.findUnique({ where: { id }, select: { id: true, userId: true, terminated: true, employeeNumber: true } });
+      if (!current) return res.status(404).json({ success: false, message: "Employee not found." });
+      if (current.terminated) return res.status(409).json({ success: false, message: "A terminated employee cannot be suspended." });
+      const [employee] = await prisma.$transaction([
+        prisma.employee.update({ where: { id }, data: { lifecycleStatus: "SUSPENDED", isActive: false } }),
+        prisma.user.update({ where: { id: current.userId }, data: { status: "SUSPENDED", tokenVersion: { increment: 1 }, deactivatedAt: null } }),
+      ]);
+      await PayrollAuditService.record({ action: "EMPLOYEE_SUSPENDED", eventClass: "Change", entityType: "payroll_employee", entityId: id, entityLabel: current.employeeNumber, detail: "Employee suspended and active sessions revoked", actor: (req as any).user, request: req });
       res.json({ success: true, data: employee });
     } catch (e: any) {
       res.status(400).json({ success: false, message: e.message });
@@ -53,10 +58,14 @@ export class PayrollExtendedController {
     try {
       if (!assertHrRole(req, res)) return;
       const { id } = req.params;
-      const employee = await prisma.employee.update({
-        where: { id },
-        data: { lifecycleStatus: "ACTIVE", isActive: true, terminated: false },
-      });
+      const current = await prisma.employee.findUnique({ where: { id }, select: { id: true, userId: true, terminated: true, employeeNumber: true } });
+      if (!current) return res.status(404).json({ success: false, message: "Employee not found." });
+      if (current.terminated) return res.status(409).json({ success: false, message: "Terminated employment cannot be reinstated from the suspension workflow." });
+      const [employee] = await prisma.$transaction([
+        prisma.employee.update({ where: { id }, data: { lifecycleStatus: "ACTIVE", isActive: true } }),
+        prisma.user.update({ where: { id: current.userId }, data: { status: "ACTIVE", tokenVersion: { increment: 1 }, deactivatedAt: null } }),
+      ]);
+      await PayrollAuditService.record({ action: "EMPLOYEE_REINSTATED", eventClass: "Change", entityType: "payroll_employee", entityId: id, entityLabel: current.employeeNumber, detail: "Employee reinstated and sessions refreshed", actor: (req as any).user, request: req });
       // Performance's turnover-rate goals are recomputed on termination; a reinstatement changes the rate back
       try {
         const { EmployeeTerminationService } = await import("../services/EmployeeTerminationService");
@@ -72,16 +81,40 @@ export class PayrollExtendedController {
 
   static async submitChangeRequest(req: Request, res: Response) {
     try {
-      if (!assertHrRole(req, res)) return;
       const { id } = req.params;
-      const { changeType, payload } = req.body;
+      const body = req.body || {};
       const makerUserId = (req as any).user.id;
+      // Accept { changeType, payload } or the single-field form { field, newValue, reason }.
+      const payload: Record<string, unknown> = body.payload && typeof body.payload === "object" ? { ...body.payload } : {};
+      if (body.field) payload[String(body.field)] = body.newValue;
+      let changeType = body.changeType ? String(body.changeType) : "";
+      const keys = Object.keys(payload);
+      const contactOnly = keys.length > 0 && keys.every((k) => (CONTACT_SELF_SERVICE_FIELDS as readonly string[]).includes(k));
+      // Employee self-service (UAT PAY-PAY-009): any employee may ask Payroll to change their
+      // OWN mobile number, email or address. Salary, bank and statutory fields stay HR-only.
+      const own = await prisma.employee.findUnique({ where: { id }, select: { userId: true } });
+      const isOwnRecord = Boolean(own && own.userId === makerUserId);
+      const privileged = isPayrollPrivilegedUser((req as any).user);
+      if (!privileged) {
+        if (!isOwnRecord) { assertHrRole(req, res); return; }
+        if (!contactOnly) {
+          return res.status(403).json({ success: false, message: "Through self-service you can change only your mobile number, email address and home address. Salary, bank and statutory details are changed by Payroll." });
+        }
+      }
+      if (!keys.length) return res.status(400).json({ success: false, message: "Choose the detail to change and its new value." });
+      if (contactOnly && (!changeType || !privileged)) changeType = CONTACT_CHANGE_TYPE;
+      if (changeType === CONTACT_CHANGE_TYPE) {
+        const problem = validateContactPayload(payload);
+        if (problem) return res.status(400).json({ success: false, message: problem });
+      }
       const result = await EmployeeChangeRequestService.submitChangeRequest(
         id,
         makerUserId,
-        changeType,
-        payload || {}
+        changeType || "PROFILE_UPDATE",
+        payload,
+        body.reason ? String(body.reason).slice(0, 500) : undefined
       );
+      await PayrollAuditService.record({ action: "EMPLOYEE_CHANGE_REQUESTED", eventClass: "Change", entityType: "payroll_employee", entityId: id, entityLabel: result?.employee?.employeeNumber, detail: `Change request ${result.id} (${changeType || "PROFILE_UPDATE"}) submitted for ${keys.join(", ")}${isOwnRecord ? " by the employee" : ""}.`, actor: (req as any).user, request: req }).catch(() => undefined);
       res.status(201).json({ success: true, data: result });
     } catch (e: any) {
       res.status(400).json({ success: false, message: e.message });
@@ -333,6 +366,7 @@ export class PayrollExtendedController {
       res.setHeader("Content-Type", "application/pdf");
       const filename = `Payslip-${safePayslipPdfFileBaseName(employee.employeeNumber || "Employee")}-${safePayslipPdfFileBaseName(payslip.payrollRun?.payPeriod || "Period")}.pdf`;
       res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+      await (await import("./PayrollLifecycleController")).recordPayslipDelivery({ payslipId: payslip.id, employeeId: employee.id, payrollRunId: payslip.payrollRunId, channel: "PORTAL_DOWNLOAD", status: "DOWNLOADED", actorId: userId });
       res.send(buffer);
     } catch (e: any) {
       res.status(404).json({ success: false, message: e.message });

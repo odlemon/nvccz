@@ -146,6 +146,15 @@ export const PAYROLL_ROLE_GRANTS: Record<string, string[]> = {
     P.componentsView,
     P.componentsManage,
     P.calendarView,
+    // Approves leave requests and imported time entries (checker on period inputs).
+    P.leaveView,
+    P.leaveManage,
+    P.inputsView,
+    P.inputsManage,
+    // Payroll reports, limited to the manager's own department(s) by
+    // PayrollReportService department scoping (UAT PAY-RPT-007).
+    P.reportsView,
+    P.reportsManage,
     P.bankFileView,
     P.bankFileManage,
     P.bankFileGenerate,
@@ -155,9 +164,9 @@ export const PAYROLL_ROLE_GRANTS: Record<string, string[]> = {
   // Standing maker access for Finance Assistants (replaces ad-hoc temporary roles).
   // Prepares and edits runs and their inputs and can read the supporting data, but holds
   // NEITHER runs.approve (checker) NOR runs.release, so a Finance Assistant can never
-  // approve or release a run they prepared. Can generate and download the bank file of an
-  // approved run (bank files are only issued from approved runs). No access, settings or
-  // employee-record management.
+  // approve or release a run they prepared. May view bank-file status (masked accounts) but
+  // may NOT generate, regenerate or download a bank file carrying full account numbers
+  // (UAT PAY-BNK-010). No access, settings or employee-record management.
   "Finance Assistant": [
     P.dashboardView,
     P.employeesView,
@@ -169,8 +178,6 @@ export const PAYROLL_ROLE_GRANTS: Record<string, string[]> = {
     P.inputsManage,
     P.reportsView,
     P.bankFileView,
-    P.bankFileGenerate,
-    P.bankFileDownload,
   ],
 
   // Generates the statutory outputs required by HR (P4 and NSSA schedules).

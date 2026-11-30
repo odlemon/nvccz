@@ -39,6 +39,29 @@ router.use(async (req: Request, res: Response) => {
     return res.status(403).send("This file is available only through an authorised download.");
   }
 
+  // PAY-SEC-010: payroll files (payslip PDFs, payroll vault documents, employee certificates) share the media store's
+  // temp/ folder with public images, so they are refused here by lookup and served only by the authenticated
+  // payroll download endpoints (which read the store server-side, not through this route).
+  if (/\.(pdf|csv|txt|xlsx?|docx?|zip)$/i.test(relativePath)) {
+    const fileName = relativePath.split("/").pop() || "";
+    try {
+      const { prisma } = require("../utils/database");
+      const like = `%/${fileName}%`;
+      const hit: any[] = await prisma.$queryRawUnsafe(
+        "SELECT 1 FROM payslips WHERE storage_path = ? OR file_url LIKE ? UNION ALL SELECT 1 FROM payroll_documents WHERE storage_path = ? OR storage_path LIKE ? OR file_url LIKE ? UNION ALL SELECT 1 FROM employee_certifications WHERE storage_path = ? OR storage_path LIKE ? OR file_url LIKE ? LIMIT 1",
+        fileName, like, fileName, like, like, fileName, like, like
+      );
+      if (hit.length) {
+        prisma.auditLog.create({ data: { userId: null, action: "DOCUMENT_ACCESS_DENIED", entityType: "PayrollFile", entityId: relativePath.slice(0, 190), newValues: { reason: "payroll file requested through public media", ip: req.ip } } }).catch(() => undefined);
+        return res.status(403).json({ success: false, code: "PAYROLL_FILE_AUTH_REQUIRED", message: "Payroll files are available only through an authorised payroll download." });
+      }
+    } catch (e: any) {
+      // Fail closed for payroll-named files if the lookup itself fails.
+      if (/payslip|payroll/i.test(fileName)) return res.status(503).send("Temporarily unavailable");
+      logger.warn("public media payroll lookup failed", { error: e?.message });
+    }
+  }
+
   const eventVideo = /^event-anniversary-videos\//i.test(relativePath);
   const base = eventVideo
     ? (process.env.EVENTS_MEDIA_INTERNAL_BASE?.trim() || resolveInternalMediaBaseUrl()).replace(/\/+$/, "")
