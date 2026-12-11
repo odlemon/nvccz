@@ -5,6 +5,7 @@ import multer from "multer";
 import { authenticate } from "../middleware/authenticate";
 import { requireAnyPermission } from "../middleware/permissionAuth";
 import { PerformanceVaultService, VaultError } from "../services/PerformanceVaultService";
+import { PerformanceVaultLibrary } from "../services/PerformanceVaultLibrary";
 import { PerformanceDocumentController } from "../controllers/PerformanceDocumentController";
 import { isPerfAdmin } from "../services/PerformanceScope";
 import { prisma } from "../utils/database";
@@ -160,7 +161,7 @@ const vrun = (fn) => async (req: any, res: any) => {
   try {
     res.json({ success: true, data: await fn(req) });
   } catch (e: any) {
-    res.status(e instanceof VaultError ? e.statusCode : 500).json({ success: false, message: e?.message || "Error" });
+    res.status(e instanceof VaultError ? e.statusCode : e?.statusCode || 500).json({ success: false, message: e?.message || "Error" });
   }
 };
 const isAdmin = (req: any) => isPerfAdmin(req.user);
@@ -176,8 +177,15 @@ router.get("/vault/meta", read, vrun(() => PerformanceVaultService.meta()));
 router.get("/vault", read, vrun(async (req) => PerformanceVaultService.list(documentWhere(await perfActor(req.user)))));
 router.post("/vault/authored", write, docPlacement, vrun((req) => PerformanceVaultService.createAuthored(req.body || {}, req.user)));
 router.post("/vault/upload", write, performanceDocumentUpload.single("file"), docPlacement, vrun((req) => PerformanceVaultService.upload(req.file, req.body || {}, req.user)));
+// the library: vault documents plus the linked records; each source applies its own access rule (PerformanceVaultLibrary)
+const ver = (req: any) => (req.query.version ? Number(req.query.version) : undefined);
+router.get("/vault/library", read, vrun((req) => PerformanceVaultLibrary.list(req.user)));
+router.get("/vault/library/:key", read, vrun((req) => PerformanceVaultLibrary.view(req.params.key, req.user, ver(req))));
+router.get("/vault/library/:key/file", read, vrun((req) => PerformanceVaultLibrary.file(req.params.key, req.user, ver(req), true)));
+router.get("/vault/library/:key/pdf", read, vrun((req) => PerformanceVaultLibrary.pdf(req.params.key, req.user, ver(req))));
 router.get("/vault/:id", read, docRule("view"), vrun((req) => PerformanceVaultService.get(req.params.id)));
 router.get("/vault/:id/content", read, docRule("view"), vrun((req) => PerformanceVaultService.content(req.params.id, req.query.version ? Number(req.query.version) : undefined)));
+router.get("/vault/:id/download-link", read, docRule("view"), vrun((req) => PerformanceVaultService.downloadLink(req.params.id, req.query.version ? Number(req.query.version) : undefined, req.user.id)));
 router.put("/vault/:id", write, docRule("write"), docPlacement, vrun((req) => PerformanceVaultService.updateMeta(req.params.id, req.body || {}, req.user)));
 router.post("/vault/:id/versions", write, docRule("write"), performanceDocumentUpload.single("file"), vrun((req) => PerformanceVaultService.addVersion(req.params.id, req.file, req.body || {}, req.user)));
 router.post("/vault/:id/submit", write, docRule("write"), vrun((req) => PerformanceVaultService.transition(req.params.id, "in_review", req.body?.note, req.user, isAdmin(req))));
@@ -296,5 +304,10 @@ router.patch("/:id", write, docRule("write"), docPlacement, PerformanceDocumentC
  *         description: Performance document not found
  */
 router.delete("/:id", write, docRule("write"), PerformanceDocumentController.remove);
+
+router.use((err: any, _req: any, res: any, next: any) => {
+  if (err?.code === "LIMIT_FILE_SIZE") return res.status(413).json({ success: false, message: "The file is larger than 50 MB." });
+  next(err);
+});
 
 export default router;

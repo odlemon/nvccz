@@ -2,8 +2,9 @@
 import { Decimal } from "@prisma/client/runtime/library";
 import { prisma } from "../utils/database";
 import { parseDate } from "../utils/dateHelper";
-import { userHasEffectivePermission } from "../config/cfoModulePermissions";
 import { perfScopeOf } from "./PerformanceScope";
+import * as rules from "./timesheetRules";
+import { TimesheetWorkspaceService } from "./TimesheetWorkspaceService";
 
 /**
  * The week-ending and entry dates are DATE columns. parseDate() anchors a date-only string at noon UTC, and a
@@ -26,7 +27,7 @@ export type UpsertEntryInput = {
   source?: "MANUAL" | "TIMER";
 };
 
-const EDITABLE_STATUSES = ["DRAFT", "RETURNED"];
+const EDITABLE_STATUSES = rules.EDITABLE_STATUSES;
 // Existing Timesheets UI identifies 40 hours as a standard week; expose this through the API.
 const STANDARD_WEEKLY_HOURS = 40;
 
@@ -75,12 +76,8 @@ export class TimesheetService {
   static async listAuditEvents(timesheetId: string, requesterId: string) {
     const timesheet = await prisma.timesheet.findUnique({ where: { id: timesheetId }, select: { id: true, userId: true } });
     if (!timesheet) throw Object.assign(new Error("Timesheet not found"), { statusCode: 404 });
-    if (timesheet.userId !== requesterId) {
-      const requester = await prisma.user.findUnique({ where: { id: requesterId }, include: { role: true } });
-      if (!requester || !userHasEffectivePermission(requester, "accounting.timesheets.manage")) {
-        throw Object.assign(new Error("Only the employee or an authorised timesheet approver can view this audit trail"), { statusCode: 403 });
-      }
-      await TimesheetService.assertApproverReach({ userId: timesheet.userId }, requesterId);
+    if (timesheet.userId !== requesterId && !(await TimesheetWorkspaceService.canDecide(requesterId, timesheet.userId)) && !(await TimesheetWorkspaceService.canReopen(requesterId, timesheet.userId))) {
+      throw Object.assign(new Error("Only the employee or an authorised timesheet approver can view this audit trail"), { statusCode: 403 });
     }
     return prisma.timesheetAuditEvent.findMany({ where: { timesheetId }, orderBy: { createdAt: "asc" },
       select: { id: true, actorId: true, actorName: true, action: true, description: true, details: true, createdAt: true } });
@@ -117,17 +114,30 @@ export class TimesheetService {
     return TimesheetService.withSummary(timesheet);
   }
 
+  /** Time recorded against Performance tasks (manually or with the task timer) in the week: shown read-only beside the timesheet, never written into it. */
+  static async taskTimeForWeek(userId: string, start: Date, end: Date) {
+    try {
+      const day = (d: Date) => d.toISOString().slice(0, 10);
+      const rows: any[] = await prisma.$queryRawUnsafe(
+        "SELECT e.entry_date, e.task_id, e.minutes, e.note, t.title FROM perf_task_time_entries e LEFT JOIN tasks t ON t.id = e.task_id WHERE e.user_id=? AND e.entry_date>=? AND e.entry_date<=? ORDER BY e.entry_date ASC, e.created_at ASC",
+        userId, day(start), day(end));
+      return rows.map((r) => ({ date: new Date(r.entry_date).toISOString().slice(0, 10), taskId: r.task_id, taskTitle: r.title || "Task", minutes: Number(r.minutes), note: r.note || null }));
+    } catch { return []; }
+  }
+
   static async getWeekSummary(userId: string, weekEndingInput: string | Date) {
     const bounds = weekBounds(weekEndingInput);
+    const taskTime = await TimesheetService.taskTimeForWeek(userId, bounds.start, bounds.end);
+    const taskTimeMinutes = taskTime.reduce((sum, e) => sum + e.minutes, 0);
     const timesheet = await prisma.timesheet.findUnique({
       where: { userId_weekEnding: { userId, weekEnding: bounds.end } },
       include: { entries: { include: { project: true }, orderBy: [{ date: "asc" }, { createdAt: "asc" }] },
         approvedBy: { select: { id: true, firstName: true, lastName: true } } },
     });
-    if (timesheet) return TimesheetService.withSummary(timesheet);
+    if (timesheet) return { ...(await TimesheetService.withSummary(timesheet)), taskTime, taskTimeMinutes };
     return { id: null, userId, weekEnding: bounds.end, periodStart: bounds.start, periodEnd: bounds.end,
       status: "NOT_STARTED", entries: [], totalHours: 0, billableHours: 0, expectedHours: STANDARD_WEEKLY_HOURS,
-      overtimeHours: 0, utilizationPercent: 0, submittedAt: null, approvedAt: null, approvedBy: null };
+      overtimeHours: 0, utilizationPercent: 0, submittedAt: null, approvedAt: null, approvedBy: null, taskTime, taskTimeMinutes };
   }
 
   static async listTimesheetsForUser(userId: string) {
@@ -156,73 +166,32 @@ export class TimesheetService {
     return { all: false, departments: [...new Set(names)], departmentId: u.departmentId || null };
   }
 
-  private static async assertApproverReach(timesheet: any, approverId: string) {
-    const reach = await TimesheetService.approverReach(approverId);
-    if (reach.all) return;
-    const owner: any = await prisma.user.findUnique({ where: { id: timesheet.userId }, select: { userDepartment: true, departmentId: true } });
-    const same = (!!reach.departmentId && owner?.departmentId === reach.departmentId) || (!!owner?.userDepartment && reach.departments.includes(owner.userDepartment));
-    if (!same) throw Object.assign(new Error("You can only approve timesheets from your own department"), { statusCode: 403 });
-  }
-
   static async sendMessageToApprover(timesheetId: string, senderId: string, recipientId: string, message: string) {
-    const body = String(message || "").trim();
-    if (!recipientId || !body) throw Object.assign(new Error("Choose an approver and enter a message"), { statusCode: 400 });
-    if (body.length > 2000) throw Object.assign(new Error("Message must be 2,000 characters or fewer"), { statusCode: 400 });
-    const timesheet = await prisma.timesheet.findUnique({
-      where: { id: timesheetId }, include: { user: { select: { id: true, firstName: true, lastName: true, departmentId: true, userDepartment: true } } },
-    });
-    if (!timesheet) throw Object.assign(new Error("Timesheet not found"), { statusCode: 404 });
-    if (timesheet.userId !== senderId) throw Object.assign(new Error("You can only message an approver about your own timesheet"), { statusCode: 403 });
-    const recipient = await prisma.user.findUnique({ where: { id: recipientId }, include: { role: true, department: { select: { name: true } } } });
-    if (!recipient || recipient.status !== "ACTIVE") throw Object.assign(new Error("The selected approver is unavailable"), { statusCode: 404 });
-    if (!userHasEffectivePermission(recipient, "accounting.timesheets.manage")) throw Object.assign(new Error("The selected user cannot approve timesheets"), { statusCode: 403 });
-    await this.assertApproverReach(timesheet, recipientId);
-    const sender = timesheet.user;
-    const notification = await prisma.notification.create({ data: {
-      userId: recipientId,
-      title: `Message about ${sender.firstName} ${sender.lastName}'s timesheet`,
-      message: body,
-      type: "TIMESHEET_MESSAGE",
-      relatedEntity: "TIMESHEET",
-      relatedEntityId: timesheetId,
-      data: { senderId, senderName: `${sender.firstName} ${sender.lastName}`, timesheetId },
-    } });
-    await TimesheetService.audit(timesheetId, senderId, "MESSAGE_SENT", `Sent message to ${recipient.firstName} ${recipient.lastName}`, { recipientId, message: body });
-    return notification;
+    return TimesheetWorkspaceService.message(senderId, timesheetId, recipientId || null, message);
   }
 
   static async listPendingApproval(approverId?: string) {
-    const reach = approverId ? await TimesheetService.approverReach(approverId) : { all: true, departments: [], departmentId: null };
-    const scope = reach.all ? {} : { user: { OR: [...(reach.departmentId ? [{ departmentId: reach.departmentId }] : []), ...(reach.departments.length ? [{ userDepartment: { in: reach.departments } }] : []), { id: "__none__" }] } };
     const rows = await prisma.timesheet.findMany({
-      where: { status: "SUBMITTED", ...scope, ...(approverId ? { userId: { not: approverId } } : {}) },
+      where: { status: "SUBMITTED", ...(approverId ? { userId: { not: approverId } } : {}) },
       orderBy: { submittedAt: "asc" },
       include: {
         user: { select: { id: true, firstName: true, lastName: true, email: true } },
         entries: { include: { project: true }, orderBy: { date: "asc" } },
       },
     });
-    return Promise.all(rows.map((row) => TimesheetService.withSummary(row)));
+    return Promise.all((await TimesheetService.decidable(rows, approverId)).map((row) => TimesheetService.withSummary(row)));
   }
 
-  /**
-   * A manager's team, every status, not just SUBMITTED.
-   *
-   * `listPendingApproval()` only ever showed items awaiting a decision — a manager could
-   * approve a pending timesheet but had no way to see a report's DRAFT, APPROVED or RETURNED
-   * weeks, despite the UI having a full approval-workflow panel. Scoped by department because
-   * `Timesheet` carries no manager/report-line relation; `User.userDepartment` is the only
-   * grouping that exists today. A manager with no department set (some exec roles) sees the
-   * organisation-wide list, since the guard on this route is already an org-level "manage"
-   * permission, not a department-scoped one.
-   */
-  static async listForManager(managerUserId: string) {
-    // the same reach as approving: the whole organisation for an organisation-wide approver, otherwise one's department
-    const reach = await TimesheetService.approverReach(managerUserId);
-    const where = reach.all ? {} : { user: { OR: [...(reach.departmentId ? [{ departmentId: reach.departmentId }] : []), ...(reach.departments.length ? [{ userDepartment: { in: reach.departments } }] : []), { id: managerUserId }] } };
+  private static async decidable(rows: any[], approverId?: string, includeOwn = false) {
+    if (!approverId) return rows;
+    const may = new Map<string, boolean>();
+    for (const id of new Set<string>(rows.map((r) => r.userId))) may.set(id, id === approverId ? includeOwn : await TimesheetWorkspaceService.canDecide(approverId, id));
+    return rows.filter((r) => may.get(r.userId));
+  }
 
+  /** A manager's team, every status (their own weeks included), scoped by the same rule as approving. */
+  static async listForManager(managerUserId: string) {
     const rows = await prisma.timesheet.findMany({
-      where,
       orderBy: [{ weekEnding: "desc" }, { user: { firstName: "asc" } }],
       include: {
         user: { select: { id: true, firstName: true, lastName: true, email: true, userDepartment: true } },
@@ -230,7 +199,7 @@ export class TimesheetService {
         entries: { include: { project: true }, orderBy: { date: "asc" } },
       },
     });
-    return Promise.all(rows.map((row) => TimesheetService.withSummary(row)));
+    return Promise.all((await TimesheetService.decidable(rows, managerUserId, true)).map((row) => TimesheetService.withSummary(row)));
   }
 
   /**
@@ -260,6 +229,11 @@ export class TimesheetService {
       throw new Error("hours must be greater than 0 and no more than 24");
     }
     const entryDate = asDateOnly(input.date);
+    TimesheetWorkspaceService.assertNotFuture(entryDate.toISOString().slice(0, 10));
+    if ((input.source || "MANUAL") === "MANUAL") {
+      const problem = rules.manualHoursProblem(input.hours);
+      if (problem) throw new Error(problem);
+    }
     const { start: weekStart, end: weekEnd } = weekBounds(timesheet.weekEnding);
     if (entryDate < weekStart || entryDate > weekEnd) throw new Error("Entry date must be within the selected timesheet week");
 
@@ -271,8 +245,7 @@ export class TimesheetService {
     });
 
     // One day cannot hold more than 24 hours across all lines.
-    const sameDay = await prisma.timesheetEntry.findMany({ where: { timesheetId, date: entryDate }, select: { id: true, hours: true } });
-    const others = sameDay.filter((e) => !existing || e.id !== existing.id).reduce((a, e) => a + Number(e.hours), 0);
+    const others = await TimesheetWorkspaceService.dayTotal(timesheet.userId, entryDate.toISOString().slice(0, 10), existing ? [existing.id] : []);
     if (others + Number(hoursDec) > 24) throw new Error(`That day would total ${others + Number(hoursDec)} hours. A day holds at most 24.`);
 
     if (existing) {
@@ -320,10 +293,14 @@ export class TimesheetService {
     const hours = new Decimal(input.hours);
     if (hours.lessThanOrEqualTo(0) || hours.greaterThan(24)) throw new Error("hours must be greater than 0 and no more than 24");
     const date = asDateOnly(input.date);
+    TimesheetWorkspaceService.assertNotFuture(date.toISOString().slice(0, 10));
+    if ((input.source || entry.entrySource) === "MANUAL") {
+      const problem = rules.manualHoursProblem(input.hours);
+      if (problem) throw new Error(problem);
+    }
     const bounds = weekBounds(entry.timesheet.weekEnding);
     if (date < bounds.start || date > bounds.end) throw new Error("Entry date must be within the selected timesheet week");
-    const sameDay = await prisma.timesheetEntry.findMany({ where: { timesheetId: entry.timesheetId, date }, select: { id: true, hours: true } });
-    const otherHours = numericHours(sameDay.filter((row) => row.id !== entryId));
+    const otherHours = await TimesheetWorkspaceService.dayTotal(userId, date.toISOString().slice(0, 10), [entryId]);
     if (otherHours + Number(hours) > 24) throw new Error(`That day would total ${otherHours + Number(hours)} hours. A day holds at most 24.`);
     const saved = await prisma.timesheetEntry.update({ where: { id: entryId }, data: {
       projectId: input.projectId, date, hours, billable: input.billable ?? entry.billable,
@@ -346,70 +323,19 @@ export class TimesheetService {
     return { id: entryId };
   }
 
-  /** DRAFT|RETURNED -> SUBMITTED. */
-  static async submitTimesheet(timesheetId: string, actorId?: string) {
-    const timesheet = await prisma.timesheet.findUnique({
-      where: { id: timesheetId },
-      include: { entries: true },
-    });
-    if (!timesheet) {
-      throw new Error("Timesheet not found");
-    }
-    if (!EDITABLE_STATUSES.includes(timesheet.status)) {
-      throw new Error(`Only DRAFT or RETURNED timesheets can be submitted (current status: ${timesheet.status})`);
-    }
-    if (!timesheet.entries.length) {
-      throw new Error("Cannot submit a timesheet with no entries");
-    }
-    const updated = await prisma.timesheet.update({
-      where: { id: timesheetId },
-      data: { status: "SUBMITTED", submittedAt: new Date(), returnReason: null },
-    });
-    await TimesheetService.audit(timesheetId, actorId || timesheet.userId, "SUBMITTED", "Submitted timesheet for manager approval", { entryCount: timesheet.entries.length, totalHours: numericHours(timesheet.entries) });
-    return updated;
+  /** DRAFT | RETURNED | CLARIFICATION -> SUBMITTED, and the decisions on it: see TimesheetWorkspaceService. */
+  static async submitTimesheet(timesheetId: string, actorId?: string, reason?: string) {
+    const timesheet = await prisma.timesheet.findUnique({ where: { id: timesheetId }, select: { userId: true } });
+    if (!timesheet) throw new Error("Timesheet not found");
+    return TimesheetWorkspaceService.submit(actorId || timesheet.userId, timesheetId, reason);
   }
 
-  /** SUBMITTED -> APPROVED. approvedById/approvedAt double as the "resolved by/at" pair for return too. */
-  static async approveTimesheet(timesheetId: string, approvedById: string) {
-    const timesheet = await prisma.timesheet.findUnique({ where: { id: timesheetId } });
-    if (!timesheet) {
-      throw new Error("Timesheet not found");
-    }
-    if (timesheet.status !== "SUBMITTED") {
-      throw new Error(`Only SUBMITTED timesheets can be approved (current status: ${timesheet.status})`);
-    }
-    if (timesheet.userId === approvedById) {
-      throw new Error("You cannot approve your own timesheet");
-    }
-    await TimesheetService.assertApproverReach(timesheet, approvedById);
-    const updated = await prisma.timesheet.update({
-      where: { id: timesheetId },
-      data: { status: "APPROVED", approvedById, approvedAt: new Date() },
-    });
-    await TimesheetService.audit(timesheetId, approvedById, "APPROVED", "Approved timesheet", { employeeId: timesheet.userId });
-    return updated;
+  static async approveTimesheet(timesheetId: string, approvedById: string, comment?: string) {
+    return TimesheetWorkspaceService.decide(approvedById, timesheetId, "APPROVED", comment);
   }
 
-  /** SUBMITTED -> RETURNED (sent back to the employee for correction). */
+  /** Rejected: the week unlocks for the employee to correct. */
   static async returnTimesheet(timesheetId: string, approvedById: string, reason?: string) {
-    const timesheet = await prisma.timesheet.findUnique({ where: { id: timesheetId } });
-    if (!timesheet) {
-      throw new Error("Timesheet not found");
-    }
-    if (timesheet.status !== "SUBMITTED") {
-      throw new Error(`Only SUBMITTED timesheets can be returned (current status: ${timesheet.status})`);
-    }
-    if (timesheet.userId === approvedById) {
-      throw new Error("You cannot return your own timesheet");
-    }
-    await TimesheetService.assertApproverReach(timesheet, approvedById);
-    const why = String(reason || "").trim();
-    if (!why) throw new Error("Say what needs to be corrected before returning the timesheet");
-    const updated = await prisma.timesheet.update({
-      where: { id: timesheetId },
-      data: { status: "RETURNED", approvedById, approvedAt: new Date(), returnReason: why.slice(0, 500) },
-    });
-    await TimesheetService.audit(timesheetId, approvedById, "RETURNED", "Returned timesheet for correction", { reason: why.slice(0, 500) });
-    return updated;
+    return TimesheetWorkspaceService.decide(approvedById, timesheetId, "RETURNED", reason);
   }
 }

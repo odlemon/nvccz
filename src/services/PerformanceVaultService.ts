@@ -1,8 +1,11 @@
 // @ts-nocheck
+import { orgDay } from "./timesheetRules";
 import { prisma } from "../utils/database";
 import AuditService from "./AuditService";
-import { PerformanceDocumentService } from "./PerformanceDocumentService";
-import { remoteUploadService } from "./RemoteUploadService";
+import { loadRatingScale, ratingScalePayload } from "./performanceScorecardSupport";
+import { companyGoalsForFy } from "./PerformanceContractWorkspaceService";
+import { createHash } from "crypto";
+import { sanitizeHtml, checkUpload, templateHtml, TEMPLATES } from "./PerformanceVaultContent";
 
 export const VAULT_FOLDERS = ["Strategy", "Performance Contracts", "Reviews", "KPI Evidence", "Corrective Actions", "Performance Reports", "Compliance Reports", "Templates"];
 export const RETENTION_CLASSES: Record<string, { label: string; years: number | null }> = {
@@ -61,7 +64,7 @@ function retentionUntilFor(cls: string | null, from: Date) {
 
 export class PerformanceVaultService {
   static meta() {
-    return { folders: VAULT_FOLDERS, retentionClasses: Object.entries(RETENTION_CLASSES).map(([value, v]) => ({ value, label: v.label })), audiences: AUDIENCES };
+    return { folders: VAULT_FOLDERS, retentionClasses: Object.entries(RETENTION_CLASSES).map(([value, v]) => ({ value, label: v.label })), audiences: AUDIENCES, templates: TEMPLATES };
   }
 
   static async list(scope: any = {}) {
@@ -111,10 +114,17 @@ export class PerformanceVaultService {
   /** Create a controlled document written in the vault itself (no file). */
   static async createAuthored(input: any, actor: any) {
     const meta = PerformanceVaultService.validateMeta(input, true);
-    const content = txt(input.content, 500000, "Content", true);
+    let owner: any = null;
     if (meta.ownerId) {
-      if (!(await prisma.user.findUnique({ where: { id: meta.ownerId }, select: { id: true } }))) throw new VaultError("The chosen owner does not exist.");
+      owner = await prisma.user.findUnique({ where: { id: meta.ownerId }, select: { ...USER_SELECT, userDepartment: true } });
+      if (!owner) throw new VaultError("The chosen owner does not exist.");
     }
+    let raw = input.content;
+    if (!raw && input.template) {
+      if (!TEMPLATES.some((t) => t.value === input.template)) throw new VaultError("Unknown template.");
+      raw = templateHtml(input.template, await PerformanceVaultService.templateFacts(input.template, meta.name, owner || actor));
+    }
+    const content = sanitizeHtml(txt(raw, 500000, "Content", true));
     const doc = await prisma.performanceDocument.create({
       data: { ...meta, ownerId: meta.ownerId || actor.id, audience: meta.audience || "All staff", version: "v1", currentVersionNo: 1, status: "draft", fileUrl: "inline:v1", mimeType: "text/html", fileSizeBytes: Buffer.byteLength(content), uploadedById: actor.id }
     });
@@ -124,19 +134,42 @@ export class PerformanceVaultService {
     return PerformanceVaultService.get(doc.id);
   }
 
+  /** What a template starts from: the owner, the rating scale, this year's company goals and the open control items. */
+  private static async templateFacts(key: string, title: string, owner: any) {
+    const facts: any = { title, owner: nameOf(owner) || "—", department: owner?.userDepartment || "", date: orgDay() };
+    try {
+      if (key === "review") facts.ratingLevels = (ratingScalePayload(await loadRatingScale()) as any).levels.map((l) => [String(l.value), l.description]);
+      if (key === "contract") facts.companyGoals = (await companyGoalsForFy(new Date().getUTCFullYear())).map((g: any) => [g.title, g.scorecardPillar]);
+      if (key === "compliance") facts.controls = [
+        ["Open corrective actions", String(await prisma.performanceCorrectiveAction.count({ where: { status: { not: "closed" } } }))],
+        ["Overdue corrective actions", String(await prisma.performanceCorrectiveAction.count({ where: { status: { not: "closed" }, targetDate: { lt: new Date() } } }))],
+        ["Reviews not completed", String(await prisma.performanceReview.count({ where: { isLocked: false } }))]
+      ];
+    } catch (e: any) { console.warn("[vault] template figures unavailable:", e?.message); }
+    return facts;
+  }
+
+  private static async storeFile(documentId: string, versionNo: number, file: any, checked: { name: string; mime: string }) {
+    const sha = createHash("sha256").update(file.buffer).digest("hex");
+    await prisma.$executeRawUnsafe("INSERT INTO performance_document_files (document_id, version_no, file_name, mime, size_bytes, sha256, content) VALUES (?,?,?,?,?,?,?)", documentId, versionNo, checked.name, checked.mime, file.buffer.length, sha, file.buffer);
+    return sha;
+  }
+
   /** Upload a file as a new document. */
   static async upload(file: any, input: any, actor: any) {
-    if (!file?.buffer?.length) throw new VaultError("Choose a file to upload.");
-    const meta = PerformanceVaultService.validateMeta({ ...input, name: input.name || file.originalname }, true);
+    const checked = checkUpload(file);
+    if (checked.error) throw new VaultError(checked.error);
+    const meta = PerformanceVaultService.validateMeta({ ...input, name: input.name || checked.name }, true);
     if (meta.ownerId) {
       if (!(await prisma.user.findUnique({ where: { id: meta.ownerId }, select: { id: true } }))) throw new VaultError("The chosen owner does not exist.");
     }
-    const { filePath, downloadURL } = await PerformanceDocumentService.uploadPerformanceDocumentFile({ buffer: file.buffer, fileName: file.originalname, mimeType: file.mimetype });
     const doc = await prisma.performanceDocument.create({
-      data: { ...meta, ownerId: meta.ownerId || actor.id, audience: meta.audience || "All staff", version: "v1", currentVersionNo: 1, status: "draft", fileUrl: downloadURL, storagePath: filePath, mimeType: file.mimetype, fileSizeBytes: file.size, uploadedById: actor.id }
+      data: { ...meta, ownerId: meta.ownerId || actor.id, audience: meta.audience || "All staff", version: "v1", currentVersionNo: 1, status: "draft", fileUrl: "db:v1", mimeType: checked.mime, fileSizeBytes: file.buffer.length, uploadedById: actor.id }
     });
-    await prisma.performanceDocumentVersion.create({ data: { documentId: doc.id, versionNo: 1, fileUrl: downloadURL, storagePath: filePath, mimeType: file.mimetype, fileSizeBytes: file.size, changeNote: "Uploaded", uploadedById: actor.id } });
-    await PerformanceVaultService.event(doc.id, "created", `Uploaded ${file.originalname}`, actor.id);
+    let sha: string;
+    try { sha = await PerformanceVaultService.storeFile(doc.id, 1, file, checked); } catch (e) { await prisma.performanceDocument.delete({ where: { id: doc.id } }); throw e; }
+    await prisma.performanceDocumentVersion.create({ data: { documentId: doc.id, versionNo: 1, fileUrl: "db:v1", mimeType: checked.mime, fileSizeBytes: file.buffer.length, changeNote: "Uploaded", uploadedById: actor.id } });
+    await PerformanceVaultService.event(doc.id, "created", `Uploaded ${checked.name} (sha256 ${sha.slice(0, 16)})`, actor.id);
     await AuditService.log({ userId: actor.id, action: "CREATE", entityType: "PerformanceDocument", entityId: doc.id, newValues: doc });
     return PerformanceVaultService.get(doc.id);
   }
@@ -144,7 +177,8 @@ export class PerformanceVaultService {
   static async updateMeta(id: string, input: any, actor: any) {
     const cur = await prisma.performanceDocument.findUnique({ where: { id } });
     if (!cur) throw new VaultError("Document not found.", 404);
-    if (["in_review", "archived"].includes(cur.status)) throw new VaultError(`A document that is ${cur.status.replace("_", " ")} cannot be edited.`);
+    // an approved document is changed only by a new version, which sends it back to draft
+    if (cur.status !== "draft") throw new VaultError(`A document that is ${cur.status.replace("_", " ")} cannot be edited.`);
     const data = PerformanceVaultService.validateMeta(input, false);
     if (!Object.keys(data).length) throw new VaultError("Nothing to update.");
     const row = await prisma.performanceDocument.update({ where: { id }, data });
@@ -163,18 +197,24 @@ export class PerformanceVaultService {
     const no = (cur.currentVersionNo || 1) + 1;
     let fileUrl, storagePath = null, mimeType, size, content = null;
     if (authored) {
-      content = txt(input.content, 500000, "Content", true);
+      content = sanitizeHtml(txt(input.content, 500000, "Content", true));
       fileUrl = `inline:v${no}`; mimeType = "text/html"; size = Buffer.byteLength(content);
     } else {
-      if (!file?.buffer?.length) throw new VaultError("Choose the file for the new version.");
-      const up = await PerformanceDocumentService.uploadPerformanceDocumentFile({ buffer: file.buffer, fileName: file.originalname, mimeType: file.mimetype });
-      fileUrl = up.downloadURL; storagePath = up.filePath; mimeType = file.mimetype; size = file.size;
+      const checked = checkUpload(file);
+      if (checked.error) throw new VaultError(checked.error);
+      await PerformanceVaultService.storeFile(id, no, file, checked);
+      fileUrl = `db:v${no}`; mimeType = checked.mime; size = file.buffer.length;
     }
     await prisma.performanceDocumentVersion.create({ data: { documentId: id, versionNo: no, fileUrl, storagePath, mimeType, fileSizeBytes: size, content, changeNote: note, uploadedById: actor.id } });
     await prisma.performanceDocument.update({ where: { id }, data: { version: `v${no}`, currentVersionNo: no, fileUrl, storagePath, mimeType, fileSizeBytes: size, status: "draft", approvedById: null, approvedAt: null, retentionUntil: null } });
     await PerformanceVaultService.event(id, "version", `v${no}: ${note}${cur.status === "approved" ? " (returned to draft for re-approval)" : ""}`, actor.id);
     await AuditService.log({ userId: actor.id, action: "VERSION", entityType: "PerformanceDocument", entityId: id, newValues: { version: no } });
     return PerformanceVaultService.get(id);
+  }
+
+  static async lastSubmitter(id: string): Promise<string | null> {
+    const ev = await prisma.performanceDocumentEvent.findFirst({ where: { documentId: id, event: "submitted" }, orderBy: { createdAt: "desc" }, select: { actorId: true } });
+    return ev?.actorId || null;
   }
 
   static async transition(id: string, to: string, note: any, actor: any, isAdmin: boolean) {
@@ -189,7 +229,9 @@ export class PerformanceVaultService {
       event = "submitted";
     }
     if (to === "approved") {
-      if (!isAdmin && (cur.uploadedById === actor.id || cur.ownerId === actor.id)) throw new VaultError("You cannot approve a document you own or uploaded. Another approver is needed.");
+      // Separation of duties (D61): nobody approves a document they own, uploaded or submitted, administrators included.
+      const submitter = await PerformanceVaultService.lastSubmitter(id);
+      if (cur.uploadedById === actor.id || cur.ownerId === actor.id || submitter === actor.id) throw new VaultError("You cannot approve a document you own, uploaded or submitted for review. Another approver is needed.", 403);
       data.approvedById = actor.id; data.approvedAt = new Date(); data.retentionUntil = retentionUntilFor(cur.retentionClass, new Date());
     }
     if (to === "draft") {
@@ -209,9 +251,11 @@ export class PerformanceVaultService {
     const cur = await prisma.performanceDocument.findUnique({ where: { id } });
     if (!cur) throw new VaultError("Document not found.", 404);
     if (cur.status !== "draft") throw new VaultError("Only a draft can be deleted. Approved documents are archived, not deleted.");
+    if (await prisma.performanceDocumentEvent.findFirst({ where: { documentId: id, event: "approved" }, select: { id: true } })) throw new VaultError("A version of this document was approved, so it is kept under retention and cannot be deleted.");
     if (cur.retentionUntil && +new Date(cur.retentionUntil) > Date.now()) throw new VaultError("This document is under retention and cannot be deleted.");
     await prisma.performanceDocumentVersion.deleteMany({ where: { documentId: id } });
     await prisma.performanceDocumentEvent.deleteMany({ where: { documentId: id } });
+    await prisma.$executeRawUnsafe("DELETE FROM performance_document_files WHERE document_id = ?", id);
     await prisma.performanceDocument.delete({ where: { id } });
     await AuditService.log({ userId: actor.id, action: "DELETE", entityType: "PerformanceDocument", entityId: id, oldValues: cur });
     return { id };
@@ -224,5 +268,17 @@ export class PerformanceVaultService {
     const v = await prisma.performanceDocumentVersion.findFirst({ where: { documentId: id, versionNo: versionNo || doc.currentVersionNo || 1 } });
     if (!v) throw new VaultError("Version not found.", 404);
     return { name: doc.name, versionNo: v.versionNo, mimeType: v.mimeType, content: v.content, fileUrl: v.fileUrl };
+  }
+
+  /** G3-30: the stored file's address is handed out only after the caller's audience check has passed (route docRule), and every hand-out is written to the document history. */
+  static async downloadLink(id: string, versionNo: number | undefined, actorId: string) {
+    const doc = await prisma.performanceDocument.findUnique({ where: { id } });
+    if (!doc) throw new VaultError("Document not found.", 404);
+    const v = await prisma.performanceDocumentVersion.findFirst({ where: { documentId: id, versionNo: versionNo || doc.currentVersionNo || 1 } });
+    if (!v) throw new VaultError("Version not found.", 404);
+    if (!v.fileUrl || String(v.fileUrl).startsWith("inline:")) throw new VaultError("This document is authored in the vault; use Preview.", 400);
+    if (String(v.fileUrl).startsWith("db:")) throw new VaultError("Download this file from the vault preview.", 400);
+    await PerformanceVaultService.event(id, "downloaded", `Version ${v.versionNo}`, actorId);
+    return { name: doc.name, versionNo: v.versionNo, url: v.fileUrl, mimeType: v.mimeType };
   }
 }

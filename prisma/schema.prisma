@@ -9,6 +9,7 @@ datasource db {
 }
 
 model User {
+  perfTenantId String @default("QA-01") @map("perf_tenant_id") @db.VarChar(32)
   id                                    String                          @id @default(cuid())
   firstName                             String
   lastName                              String
@@ -19,6 +20,7 @@ model User {
   updatedAt                             DateTime                        @updatedAt
   lastSeen                              DateTime                        @default(now())
   backgroundImage                       String?
+  photoUrl                              String?                         @map("photo_url") @db.VarChar(255)
   departmentId                          String?
   departmentRole                        String?
   userDepartment                        String?
@@ -64,6 +66,9 @@ model User {
   approvalLimit                         Decimal?                        @map("approval_limit") @db.Decimal(15, 2)
   role                                  Role                            @relation(fields: [roleId], references: [id])
   portfolioRoleAssignment               PortfolioRoleAssignment?
+  investeeTeamMemberships               InvesteeCompanyTeamMember[] @relation("InvesteeCompanyTeamUser")
+  investeeTeamInvitationsSent            InvesteeCompanyTeamMember[] @relation("InvesteeCompanyTeamInviter")
+  procurementRoleAssignment              ProcurementRoleAssignment?
   posts                                 Post[]
   replies                               Reply[]
   newsletters                           Newsletter[]
@@ -94,6 +99,7 @@ model User {
   termSheets                            TermSheet[]
   termSheetsSignedAsApplicant           TermSheet[]                     @relation("TermSheetApplicantSignedBy")
   termSheetsSignedAsInvestor            TermSheet[]                     @relation("TermSheetInvestorSignedBy")
+  portfolioDocumentSignatures           PortfolioDocumentSignature[]
   investmentImplementations             InvestmentImplementation[]
   fundDisbursementsApproved             FundDisbursement[]              @relation("FundDisbursementApprovedBy")
   fundDisbursementsDisbursed            FundDisbursement[]              @relation("FundDisbursementDisbursedBy")
@@ -125,6 +131,8 @@ model User {
   performanceReviewNominationsDecided    PerformanceReviewNomination[]   @relation("PerformanceReviewNominationDecider")
   reportTemplatesCreated                ReportTemplate[]                @relation("ReportTemplateCreator")
   clientPortalProfile                   Client?                         @relation("ClientPortalUser")
+  managedLpClients                      Client[]                        @relation("ClientRelationshipOwner")
+  ownedLpRelationshipInteractions       LpRelationshipInteraction[]     @relation("LpRelationshipInteractionOwner")
   lpUserRelations                       LpUserRelation[]                @relation("LpUserRelationUser")
   lpUserRelationsInvited                LpUserRelation[]                @relation("LpUserRelationInvitedBy")
   lpPortalDocumentsPublished            LpPortalDocument[]              @relation("LpPortalDocumentPublisher")
@@ -186,6 +194,11 @@ model User {
   procurementInvoicesCreated            ProcurementInvoice[]            @relation("InvoiceCreatedBy")
   procurementInvoicesApproved           ProcurementInvoice[]            @relation("InvoiceApprovedBy")
   purchaseInvoicesCreated               PurchaseInvoice[]               @relation("PurchaseInvoiceCreatedBy")
+  purchaseInvoicePaymentRequestsRequested PurchaseInvoicePaymentRequest[] @relation("PurchaseInvoicePaymentRequestRequester")
+  purchaseInvoicePaymentRequestsDecided   PurchaseInvoicePaymentRequest[] @relation("PurchaseInvoicePaymentRequestDecider")
+  recurringPurchaseInvoiceSchedulesCreated RecurringPurchaseInvoiceSchedule[] @relation("RecurringPurchaseInvoiceScheduleCreator")
+  recurringExpenseSchedulesCreated         RecurringExpenseSchedule[]         @relation("RecurringExpenseScheduleCreator")
+  recurringCashbookBatchSchedulesCreated   RecurringCashbookBatchSchedule[]   @relation("RecurringCashbookBatchScheduleCreator")
   purchaseInvoicePaymentsRecorded       PurchaseInvoicePayment[]        @relation("PurchaseInvoicePaymentCreatedBy")
   vendorInvoiceIntakesCreated           VendorInvoiceIntake[]           @relation("VendorInvoiceIntakeCreatedBy")
   vendorInvoiceFieldCorrections         VendorInvoiceFieldCorrection[]  @relation("VendorInvoiceFieldCorrectionCreatedBy")
@@ -277,6 +290,7 @@ model User {
   payrollAccessRoleAssignment           PayrollAccessRoleAssignment?
   portfolioCompanyDocumentsUploaded     PortfolioCompanyDocument[] @relation("PortfolioCompanyDocumentUploader")
   portfolioCompanyDocumentRequests      PortfolioCompanyDocumentRequest[] @relation("PortfolioCompanyDocumentRequester")
+  eventSeatingAudits                    EventSeatingAudit[]               @relation("EventSeatingAuditActor")
 
   @@index([status], map: "users_status_idx")
   @@map("users")
@@ -494,6 +508,60 @@ model PortfolioRoleAssignment {
   @@map("portfolio_role_assignments")
 }
 
+/// Procurement's module-scoped role policy. It never changes the user's platform role.
+model ProcurementAccessRole {
+  id              String                         @id @default(cuid())
+  name            String                         @unique @db.VarChar(80)
+  description     String?                        @db.VarChar(191)
+  isSystem        Boolean                        @default(false) @map("is_system")
+  activeVersionId String?                        @unique @map("active_version_id")
+  draftVersionId  String?                        @unique @map("draft_version_id")
+  revision        Int                            @default(0)
+  status          String                         @default("enabled") @db.VarChar(24)
+  createdById     String                         @map("created_by_id") @db.VarChar(191)
+  createdAt       DateTime                       @default(now()) @map("created_at")
+  updatedAt       DateTime                       @updatedAt @map("updated_at")
+  activeVersion   ProcurementPolicyVersion?      @relation("ProcurementActiveVersion", fields: [activeVersionId], references: [id], onDelete: SetNull, onUpdate: NoAction)
+  draftVersion    ProcurementPolicyVersion?      @relation("ProcurementDraftVersion", fields: [draftVersionId], references: [id], onDelete: SetNull, onUpdate: NoAction)
+  versions        ProcurementPolicyVersion[]     @relation("ProcurementPolicyVersions")
+  assignments     ProcurementRoleAssignment[]
+
+  @@map("procurement_access_roles")
+}
+
+model ProcurementPolicyVersion {
+  id               String                   @id @default(cuid())
+  subjectId        String                   @map("subject_id") @db.VarChar(191)
+  version          Int
+  catalogueVersion String                   @map("catalogue_version") @db.VarChar(32)
+  permissions      Json
+  state            String                   @default("draft") @db.VarChar(24)
+  createdById      String                   @map("created_by_id") @db.VarChar(191)
+  createdAt        DateTime                 @default(now()) @map("created_at")
+  subject          ProcurementAccessRole    @relation("ProcurementPolicyVersions", fields: [subjectId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  activeFor        ProcurementAccessRole?   @relation("ProcurementActiveVersion")
+  draftFor         ProcurementAccessRole?   @relation("ProcurementDraftVersion")
+
+  @@unique([subjectId, version])
+  @@index([subjectId, state])
+  @@map("procurement_policy_versions")
+}
+
+model ProcurementRoleAssignment {
+  id         String                @id @default(cuid())
+  userId     String                @unique @map("user_id") @db.VarChar(191)
+  subjectId  String                @map("subject_id") @db.VarChar(191)
+  revision   Int                   @default(0)
+  assignedById String              @map("assigned_by_id") @db.VarChar(191)
+  createdAt  DateTime              @default(now()) @map("created_at")
+  updatedAt  DateTime              @updatedAt @map("updated_at")
+  user       User                  @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  subject    ProcurementAccessRole @relation(fields: [subjectId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@index([subjectId])
+  @@map("procurement_role_assignments")
+}
+
 /// Shared by the Home hub's News feed and Forums: `category` null = a News/company post,
 /// a real category = a Forum discussion filed under it. `isSolved` is Forums-only (a News
 /// post never sets it).
@@ -588,85 +656,151 @@ model NewsletterAudienceConfig {
 }
 
 model Event {
-  id                    String            @id @default(cuid())
-  title                 String
-  description           String            @db.Text
-  startDate             DateTime
-  endDate               DateTime
-  location              String?
-  authorId              String
-  isActive              Boolean           @default(true)
-  createdAt             DateTime          @default(now())
-  updatedAt             DateTime          @updatedAt
-  approvedBudget        Decimal?          @db.Decimal(15, 2)
-  budgetApprovedAt      DateTime?
-  budgetApprovedBy      String?
-  budgetStatus          BudgetStatus      @default(DRAFT)
-  checkInRequired       Boolean           @default(false)
-  estimatedBudget       Decimal?          @db.Decimal(15, 2)
-  eventType             String?
-  feedbackRequired      Boolean           @default(false)
-  googleCalendarEventId String?
-  googleCalendarLink    String?
-  isPublic              Boolean           @default(false)
-  maxAttendees          Int?
-  requiresRSVP          Boolean           @default(true)
-  rsvpDeadline          DateTime?
-  status                EventStatus       @default(PLANNING)
-  author                User              @relation(fields: [authorId], references: [id], onDelete: Cascade)
-  budgetApprover        User?             @relation("EventBudgetApprover", fields: [budgetApprovedBy], references: [id])
-  guests                EventGuest[]
-  budgetItems           EventBudgetItem[]
-  expenses              EventExpense[]
-  feedback              EventFeedback[]
-  checkIns              EventCheckIn[]
-  reports               EventReport[]
+  id                            String                              @id @default(cuid())
+  title                         String
+  description                   String                              @db.Text
+  startDate                     DateTime
+  endDate                       DateTime
+  location                      String?
+  authorId                      String
+  isActive                      Boolean                             @default(true)
+  createdAt                     DateTime                            @default(now())
+  updatedAt                     DateTime                            @updatedAt
+  approvedBudget                Decimal?                            @db.Decimal(15, 2)
+  budgetApprovedAt              DateTime?
+  budgetApprovedBy              String?
+  budgetStatus                  BudgetStatus                        @default(DRAFT)
+  checkInRequired               Boolean                             @default(false)
+  estimatedBudget               Decimal?                            @db.Decimal(15, 2)
+  eventType                     String?
+  feedbackRequired              Boolean                             @default(false)
+  googleCalendarEventId         String?
+  googleCalendarLink            String?
+  isPublic                      Boolean                             @default(false)
+  maxAttendees                  Int?
+  requiresRSVP                  Boolean                             @default(true)
+  rsvpDeadline                  DateTime?
+  status                        EventStatus                         @default(PLANNING)
+  author                        User                                @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  budgetApprover                User?                               @relation("EventBudgetApprover", fields: [budgetApprovedBy], references: [id])
+  guests                        EventGuest[]
+  budgetItems                   EventBudgetItem[]
+  expenses                      EventExpense[]
+  feedback                      EventFeedback[]
+  checkIns                      EventCheckIn[]
+  reports                       EventReport[]
+  seatingTables                 EventTable[]
+  seats                         EventSeat[]
+  tableSurprises                EventTableSurprise[]
+  seatingAudits                 EventSeatingAudit[]
+  seatingMessageQueue           EventSeatingMessageQueue[]
+  guestConsentHistory           EventGuestConsent[]
+  programmeItems                EventProgrammeItem[]
+  communicationTemplates        EventCommunicationTemplate[]
+  communicationCampaigns        EventCommunicationCampaign[]
+  communicationLibraryTemplates EventCommunicationLibraryTemplate[]
+  communicationSettings         EventCommunicationSettings?
+  triviaQuestions               EventTriviaQuestion[]
+  triviaSessions                EventTriviaSession[]
+  wheelPrizes                   EventWheelPrize[]
+  wheelSessions                 EventWheelSession[]
+  wheelDraws                    EventWheelDraw[]
+  tableSurpriseClaims           EventTableSurpriseClaim[]
+  tableSurpriseScans            EventTableSurpriseScan[]
+  photoReferences               EventGuestPhotoReference[]
+  photoAssets                   EventPhotoAsset[]
+  photoMatches                  EventPhotoMatch[]
+  photoGalleries                EventPhotoGallery[]
+  photoAiAttempts               EventPhotoAiAttempt[]
+  procurementOrderLinks         EventPurchaseOrderLink[]
+  taskLinks                     EventTaskLink[]
+  openInvitationLinks           EventOpenInvitationLink[]
+  guestSessions                 EventGuestSession[]
 
   @@map("events")
 }
 
 model EventGuest {
-  id                         String          @id @default(cuid())
-  eventId                    String
-  email                      String
-  name                       String
-  salutation                 String?
-  phone                      String?
-  company                    String?
-  title                      String?
-  invitationToken            String          @unique
-  announcementSentAt         DateTime?
-  announcementDeliveryStatus String          @default("PENDING")
-  announcementDeliveryError  String?         @db.Text
-  anniversaryVideoUrl        String?         @db.Text
-  videoConsentAt             DateTime?
-  invitationSentAt           DateTime?
-  deliveryStatus             String          @default("PENDING")
-  deliveryError              String?         @db.Text
-  openedAt                   DateTime?
-  lastOpenedAt               DateTime?
-  openCount                  Int             @default(0)
-  clickedAt                  DateTime?
-  lastClickedAt              DateTime?
-  clickCount                 Int             @default(0)
-  rsvpStatus                 RSVPStatus      @default(PENDING)
-  rsvpRespondedAt            DateTime?
-  rsvpNotes                  String?         @db.Text
-  checkedIn                  Boolean         @default(false)
-  checkedInAt                DateTime?
-  checkedInBy                String?
-  dietaryRequirements        String?         @db.Text
-  accessibilityNeeds         String?         @db.Text
-  emergencyContact           String?
-  emergencyPhone             String?
-  createdAt                  DateTime        @default(now())
-  updatedAt                  DateTime        @updatedAt
-  event                      Event           @relation(fields: [eventId], references: [id], onDelete: Cascade)
-  checkedInUser              User?           @relation("EventGuestCheckIn", fields: [checkedInBy], references: [id])
-  feedback                   EventFeedback[]
-  checkIns                   EventCheckIn[]
+  id                              String                       @id @default(cuid())
+  eventId                         String
+  email                           String?
+  name                            String
+  salutation                      String?
+  phone                           String?
+  company                         String?
+  title                           String?
+  invitationToken                 String                       @unique
+  announcementSentAt              DateTime?
+  announcementDeliveryStatus      String                       @default("PENDING")
+  announcementDeliveryError       String?                      @db.Text
+  anniversaryVideoUrl             String?                      @db.Text
+  videoConsentAt                  DateTime?
+  invitationSentAt                DateTime?
+  deliveryStatus                  String                       @default("PENDING")
+  deliveryError                   String?                      @db.Text
+  openedAt                        DateTime?
+  lastOpenedAt                    DateTime?
+  openCount                       Int                          @default(0)
+  clickedAt                       DateTime?
+  lastClickedAt                   DateTime?
+  clickCount                      Int                          @default(0)
+  rsvpStatus                      RSVPStatus                   @default(PENDING)
+  rsvpRespondedAt                 DateTime?
+  rsvpNotes                       String?                      @db.Text
+  checkedIn                       Boolean                      @default(false)
+  checkedInAt                     DateTime?
+  checkedInBy                     String?
+  dietaryRequirements             String?                      @db.Text
+  accessibilityNeeds              String?                      @db.Text
+  emergencyContact                String?
+  emergencyPhone                  String?
+  createdAt                       DateTime                     @default(now())
+  updatedAt                       DateTime                     @updatedAt
+  event                           Event                        @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  checkedInUser                   User?                        @relation("EventGuestCheckIn", fields: [checkedInBy], references: [id])
+  feedback                        EventFeedback[]
+  checkIns                        EventCheckIn[]
+  partyName                       String?
+  isVip                           Boolean                      @default(false)
+  isWalkIn                        Boolean                      @default(false)
+  communicationConsent            Boolean                      @default(false)
+  communicationConsentAt          DateTime?
+  communicationConsentWithdrawnAt DateTime?
+  preferredContactChannel         String?                      @db.VarChar(32)
+  photoConsent                    Boolean                      @default(false)
+  photoConsentAt                  DateTime?
+  photoConsentWithdrawnAt         DateTime?
+  faceMatchingConsent             Boolean                      @default(false)
+  faceMatchingConsentAt           DateTime?
+  faceMatchingConsentWithdrawnAt  DateTime?
+  source                          String                       @default("EMAIL_INVITE") @db.VarChar(32)
+  guestNumber                     String?                      @db.VarChar(16)
+  category                        String?                      @db.VarChar(64)
+  approvalStatus                  String                       @default("APPROVED") @db.VarChar(24)
+  openInvitationLinkId            String?
+  openRegistrationKey             String?                      @unique @db.VarChar(80)
+  seat                            EventSeat?
+  seatingAudits                   EventSeatingAudit[]
+  seatingMessageQueue             EventSeatingMessageQueue[]
+  consentHistory                  EventGuestConsent[]
+  communicationDeliveries         EventCommunicationDelivery[]
+  triviaAnswers                   EventTriviaAnswer[]
+  triviaCategoryVotes             EventTriviaCategoryVote[]
+  wheelDraws                      EventWheelDraw[]
+  tableSurpriseClaims             EventTableSurpriseClaim[]
+  tableSurpriseScans              EventTableSurpriseScan[]
+  photoReference                  EventGuestPhotoReference?
+  photoMatches                    EventPhotoMatch[]
+  photoGalleries                  EventPhotoGallery[]
+  photoAiAttempts                 EventPhotoAiAttempt[]
+  openInvitationLink              EventOpenInvitationLink?     @relation(fields: [openInvitationLinkId], references: [id], onDelete: SetNull)
+  guestSessions                   EventGuestSession[]
 
   @@unique([eventId, email])
+  @@unique([eventId, guestNumber])
+  @@index([eventId, source])
+  @@index([eventId, phone])
+  @@index([openInvitationLinkId])
   @@map("event_guests")
 }
 
@@ -803,6 +937,8 @@ model Notification {
   relatedEntityId String?
   user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 
+  @@index([userId, createdAt], map: "notifications_user_created_idx")
+  @@index([userId, isRead], map: "notifications_user_read_idx")
   @@map("notifications")
 }
 
@@ -828,6 +964,7 @@ model Currency {
   createdAt                                   DateTime                        @default(now())
   updatedAt                                   DateTime                        @updatedAt
   expenses                                    Expense[]
+  recurringExpenseSchedules                  RecurringExpenseSchedule[]
   journalEntries                              JournalEntry[]
   invoices                                    Invoice[]
   paymentInvoices                             Invoice[]                       @relation("PaymentCurrency")
@@ -899,6 +1036,9 @@ model ChartOfAccounts {
   accumulatedDepreciationAssets Asset[]                         @relation("AccumulatedDepreciationAccount")
   depreciationExpenseAssets     Asset[]                         @relation("DepreciationExpenseAccount")
   bankGLAccounts                Bank[]                          @relation("BankGLAccount")
+  expenseCategories             ExpenseCategory[]                @relation("ExpenseCategoryGLAccount")
+  recurringExpenseSchedules     RecurringExpenseSchedule[]       @relation("RecurringExpenseScheduleGLAccount")
+  recurringPurchaseInvoiceSchedules RecurringPurchaseInvoiceSchedule[] @relation("RecurringPurchaseInvoiceScheduleExpenseAccount")
   cashbookGLCounterparties      CashbookEntry[]                 @relation("CashbookGLCounterparty")
   templates                     CashbookTemplate[]              @relation("TemplateGLAccount")
   contraEntryConfigs            ContraEntryConfig[]             @relation("ContraEntryGLAccount")
@@ -980,6 +1120,7 @@ model Vendor {
   createdAt                      DateTime                       @default(now())
   updatedAt                      DateTime                       @updatedAt
   expenses                       Expense[]
+  recurringExpenseSchedules      RecurringExpenseSchedule[]
   purchaseOrders                 PurchaseOrder[]                @relation("POVendor")
   procurementInvoices            ProcurementInvoice[]           @relation("InvoiceVendor")
   purchaseInvoices               PurchaseInvoice[]              @relation("PurchaseInvoiceVendor")
@@ -1065,13 +1206,17 @@ model ExpenseCategory {
   name        String            @unique
   description String?
   parentId    String?
+  glAccountId String?           @map("gl_account_id") @db.VarChar(191)
   isActive    Boolean           @default(true)
   createdAt   DateTime          @default(now())
   updatedAt   DateTime          @updatedAt
   parent      ExpenseCategory?  @relation("CategoryHierarchy", fields: [parentId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   children    ExpenseCategory[] @relation("CategoryHierarchy")
+  glAccount   ChartOfAccounts?  @relation("ExpenseCategoryGLAccount", fields: [glAccountId], references: [id], onDelete: SetNull, onUpdate: Cascade)
   expenses    Expense[]
+  recurringSchedules RecurringExpenseSchedule[]
 
+  @@index([glAccountId], map: "expense_categories_gl_account_id_idx")
   @@map("expense_categories")
 }
 
@@ -1081,6 +1226,20 @@ model AuditTrailSequence {
   updatedAt DateTime @updatedAt
 
   @@map("audit_trail_sequences")
+}
+
+/// Journal-number gaps a finance approver has reviewed and documented (Accounting > Audit trail > Check integrity).
+model AuditTrailAcknowledgedGap {
+  id               String   @id @default(cuid())
+  sequenceName     String   @default("journal_entry") @map("sequence_name")
+  fromNumber       Int      @map("from_number")
+  toNumber         Int      @map("to_number")
+  reason           String   @db.Text
+  acknowledgedById String   @map("acknowledged_by_id")
+  acknowledgedAt   DateTime @default(now()) @map("acknowledged_at")
+
+  @@index([sequenceName, fromNumber])
+  @@map("audit_trail_acknowledged_gaps")
 }
 
 model JournalEntry {
@@ -1212,9 +1371,50 @@ model Expense {
   journalEntry       JournalEntry?        @relation(fields: [journalEntryId], references: [id])
   createdBy          User                 @relation(fields: [createdById], references: [id])
   usdZwgRateSnapshot Decimal?             @map("usd_zwg_rate_snapshot") @db.Decimal(18, 6)
+  recurringScheduleId String?             @map("recurring_schedule_id") @db.VarChar(191)
+  recurrenceDate      DateTime?           @map("recurrence_date") @db.Date
+  recurringSchedule   RecurringExpenseSchedule? @relation(fields: [recurringScheduleId], references: [id], onDelete: SetNull)
   attachments        AccountingDocument[] @relation("ExpenseAttachments")
 
+  @@unique([recurringScheduleId, recurrenceDate], map: "expenses_schedule_date_uq")
+  @@index([recurringScheduleId])
   @@map("expenses")
+}
+
+/// Recurring expense template. Due occurrences enter the ordinary SUBMITTED expense workflow
+/// with a PENDING journal; approval/posting and payment remain separate manual controls.
+model RecurringExpenseSchedule {
+  id              String          @id @default(cuid()) @db.VarChar(191)
+  name            String          @db.VarChar(191)
+  frequency       String          @db.VarChar(16) // MONTHLY | QUARTERLY | YEARLY
+  nextRunDate     DateTime        @map("next_run_date") @db.Date
+  anchorDay       Int             @map("anchor_day")
+  endDate         DateTime?       @map("end_date") @db.Date
+  vendorId        String          @map("vendor_id") @db.VarChar(191)
+  categoryId      String          @map("category_id") @db.VarChar(191)
+  expenseAccountId String         @map("expense_account_id") @db.VarChar(191)
+  amount          Decimal         @db.Decimal(15, 2)
+  currencyId      String          @map("currency_id") @db.VarChar(191)
+  description     String          @db.Text
+  isTaxable       Boolean         @default(false) @map("is_taxable")
+  isActive        Boolean         @default(true) @map("is_active")
+  createdById     String          @map("created_by_id") @db.VarChar(191)
+  createdAt       DateTime        @default(now()) @map("created_at") @db.DateTime(3)
+  updatedAt       DateTime        @updatedAt @map("updated_at") @db.DateTime(3)
+  vendor          Vendor          @relation(fields: [vendorId], references: [id], onDelete: NoAction, onUpdate: Cascade)
+  category        ExpenseCategory @relation(fields: [categoryId], references: [id], onDelete: NoAction, onUpdate: Cascade)
+  expenseAccount  ChartOfAccounts @relation("RecurringExpenseScheduleGLAccount", fields: [expenseAccountId], references: [id], onDelete: NoAction, onUpdate: Cascade)
+  currency        Currency        @relation(fields: [currencyId], references: [id], onDelete: NoAction, onUpdate: Cascade)
+  createdBy       User            @relation("RecurringExpenseScheduleCreator", fields: [createdById], references: [id], onDelete: NoAction, onUpdate: Cascade)
+  expenses        Expense[]
+
+  @@index([isActive, nextRunDate])
+  @@index([createdById])
+  @@index([vendorId])
+  @@index([categoryId])
+  @@index([expenseAccountId])
+  @@index([currencyId])
+  @@map("recurring_expense_schedules")
 }
 
 model Customer {
@@ -1226,7 +1426,21 @@ model Customer {
   phone           String?
   address         String?
   paymentTerms    String?
+  /// Unique customer ID shown to users (CUS-0001...), assigned on create.
+  customerCode    String?              @unique @db.VarChar(20)
+  /// Credit limit in `currencyCode` (null = no limit set).
+  creditLimit     Decimal?             @db.Decimal(18, 2)
+  /// Default invoicing currency (ISO code, e.g. USD).
+  currencyCode    String?              @db.VarChar(10)
   isActive        Boolean              @default(true)
+  /// APPROVED | PENDING_APPROVAL | REJECTED. Customers entered by someone who cannot approve wait for a Finance Manager.
+  approvalStatus  String               @default("APPROVED")
+  submittedById   String?
+  submittedAt     DateTime?
+  decidedById     String?
+  decidedAt       DateTime?
+  decisionReason  String?              @db.Text
+  quickAdded      Boolean              @default(false)
   createdAt       DateTime             @default(now())
   updatedAt       DateTime             @updatedAt
   invoices        Invoice[]
@@ -1235,6 +1449,7 @@ model Customer {
   cashbookEntries CashbookEntry[]
   discountConfigs DiscountConfig[]     @relation("CustomerDiscountConfig")
 
+  @@index([approvalStatus, createdAt], map: "customers_approval_created_idx")
   @@map("customers")
 }
 
@@ -1427,7 +1642,12 @@ model Invoice {
   paymentSettlementSnapshot    Json?               @map("payment_settlement_snapshot")
   /// Path-specific breakdown (e.g. USD_ZWL_ZAR) for API parity with mark-as-paid
   crossCurrencyPaymentSnapshot Json?               @map("cross_currency_payment_snapshot")
+  /// Preparer asked for approval of this draft (no journal exists yet); cleared on submit or return
+  approvalRequestedAt          DateTime?
+  approvalRequestedById        String?             @db.VarChar(191)
+  approvalRejectedNote         String?             @db.Text
 
+  @@index([approvalRequestedAt], map: "invoices_approval_requested_idx")
   @@map("invoices")
 }
 
@@ -1608,6 +1828,8 @@ model PortfolioCompany {
   distributionsSourced           Distribution[]                  @relation("PortfolioDistributionSource")
   forecastEntities               ForecastEntity[]                @relation("EntityPortfolioCompany")
   capTableRegistry               CapTableRegistry?
+  investeeForecasts              InvesteeForecast[]
+  teamMembers                    InvesteeCompanyTeamMember[]
   dealExecutionPacks             DealExecutionPack[]
   documents                      PortfolioCompanyDocument[]
   documentRequests               PortfolioCompanyDocumentRequest[]
@@ -1615,6 +1837,46 @@ model PortfolioCompany {
   @@map("portfolio_companies")
 }
 
+model InvesteeForecast {
+  id                 String           @id @default(cuid()) @db.VarChar(191)
+  portfolioCompanyId String           @map("portfolio_company_id") @db.VarChar(191)
+  title              String           @db.VarChar(120)
+  scenario           String           @db.VarChar(32)
+  currency           String           @default("USD") @db.VarChar(8)
+  periodStart        DateTime         @map("period_start") @db.Date
+  horizonMonths      Int              @default(12) @map("horizon_months")
+  data               Json
+  createdById        String           @map("created_by_id") @db.VarChar(191)
+  createdAt          DateTime         @default(now()) @map("created_at")
+  updatedAt          DateTime         @updatedAt @map("updated_at")
+  portfolioCompany   PortfolioCompany @relation(fields: [portfolioCompanyId], references: [id], onDelete: Cascade)
+
+  @@unique([portfolioCompanyId, scenario, title], map: "investee_forecasts_company_scenario_title_key")
+  @@index([portfolioCompanyId, updatedAt], map: "investee_forecasts_company_updated_idx")
+  @@map("investee_forecasts")
+}
+
+model InvesteeCompanyTeamMember {
+  id                 String           @id @default(cuid()) @db.VarChar(191)
+  portfolioCompanyId String           @map("portfolio_company_id") @db.VarChar(191)
+  userId             String?          @map("user_id") @db.VarChar(191)
+  invitedEmail       String           @map("invited_email") @db.VarChar(191)
+  invitedName        String           @map("invited_name") @db.VarChar(191)
+  invitedById        String           @map("invited_by_id") @db.VarChar(191)
+  tokenHash          String?          @unique(map: "investee_company_team_token_hash_key") @map("token_hash") @db.Char(64)
+  status             String           @default("INVITED") @db.VarChar(24)
+  expiresAt          DateTime?        @map("expires_at")
+  acceptedAt         DateTime?        @map("accepted_at")
+  createdAt          DateTime         @default(now()) @map("created_at")
+  updatedAt          DateTime         @updatedAt @map("updated_at")
+  portfolioCompany   PortfolioCompany @relation(fields: [portfolioCompanyId], references: [id], onDelete: Cascade)
+  user               User?            @relation("InvesteeCompanyTeamUser", fields: [userId], references: [id], onDelete: SetNull)
+  invitedBy          User             @relation("InvesteeCompanyTeamInviter", fields: [invitedById], references: [id], onDelete: Restrict)
+
+  @@unique([portfolioCompanyId, invitedEmail], map: "investee_company_team_company_email_key")
+  @@index([portfolioCompanyId, status], map: "investee_company_team_company_status_idx")
+  @@map("investee_company_team_members")
+}
 model PortfolioCompanyDocument {
   id                 String           @id @default(cuid())
   portfolioCompanyId String           @map("portfolio_company_id") @db.VarChar(191)
@@ -1627,11 +1889,10 @@ model PortfolioCompanyDocument {
   url                String           @db.VarChar(2048)
   uploadedById       String           @map("uploaded_by_id") @db.VarChar(191)
   createdAt          DateTime         @default(now()) @map("created_at")
-  portfolioCompany   PortfolioCompany @relation(fields: [portfolioCompanyId], references: [id], onDelete: Cascade, onUpdate: Cascade, map: "portfolio_company_documents_company_fk")
-  uploadedBy         User             @relation("PortfolioCompanyDocumentUploader", fields: [uploadedById], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "portfolio_company_documents_uploader_fk")
+  portfolioCompany   PortfolioCompany @relation(fields: [portfolioCompanyId], references: [id], onDelete: Cascade)
+  uploadedBy         User             @relation("PortfolioCompanyDocumentUploader", fields: [uploadedById], references: [id])
 
-  @@index([portfolioCompanyId, folder, createdAt], map: "portfolio_company_documents_company_folder_created_idx")
-  @@index([uploadedById], map: "portfolio_company_documents_uploaded_by_idx")
+  @@index([portfolioCompanyId, folder, createdAt])
   @@map("portfolio_company_documents")
 }
 
@@ -1645,11 +1906,10 @@ model PortfolioCompanyDocumentRequest {
   requestedById      String           @map("requested_by_id") @db.VarChar(191)
   createdAt          DateTime         @default(now()) @map("created_at")
   completedAt        DateTime?        @map("completed_at")
-  portfolioCompany   PortfolioCompany @relation(fields: [portfolioCompanyId], references: [id], onDelete: Cascade, onUpdate: Cascade, map: "portfolio_company_document_requests_company_fk")
-  requestedBy        User             @relation("PortfolioCompanyDocumentRequester", fields: [requestedById], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "portfolio_company_document_requests_requester_fk")
+  portfolioCompany   PortfolioCompany @relation(fields: [portfolioCompanyId], references: [id], onDelete: Cascade)
+  requestedBy        User             @relation("PortfolioCompanyDocumentRequester", fields: [requestedById], references: [id])
 
-  @@index([portfolioCompanyId, status, createdAt], map: "portfolio_company_document_requests_company_status_created_idx")
-  @@index([requestedById], map: "portfolio_company_document_requests_requested_by_idx")
+  @@index([portfolioCompanyId, status, createdAt])
   @@map("portfolio_company_document_requests")
 }
 
@@ -1743,6 +2003,12 @@ model Fund {
   currencyCode                   String?                         @map("currency_code") @db.VarChar(8)
   /// Primary operating/investment geography (e.g. "Zimbabwe", "Pan-African").
   geography                      String?                         @map("geography") @db.VarChar(191)
+  /// Stage A: fund strategy (e.g. Growth Equity); previously mis-stored in description.
+  strategy                       String?                         @map("strategy") @db.VarChar(120)
+  /// Stage A: per-fund IC quorum = number of APPROVE votes that auto-finalise (null = env BOARD_VOTE_QUORUM_YES_COUNT).
+  icQuorumYesCount               Int?                            @map("ic_quorum_yes_count")
+  /// Stage A: per-fund IC approval threshold percent 50..100 (null = 50).
+  icApprovalThresholdPct         Decimal?                        @map("ic_approval_threshold_pct") @db.Decimal(5, 2)
   createdBy                      User                            @relation(fields: [createdById], references: [id])
   applications                   Application[]
   fundManagers                   FundManager[]
@@ -1820,14 +2086,18 @@ model Client {
   taxId                             String?
   status                            String                             @default("ACTIVE")
   userId                            String?                            @unique @map("user_id")
+  relationshipOwnerId               String?                            @map("relationship_owner_id") @db.VarChar(191)
+  relationshipNotes                 String?                            @map("relationship_notes") @db.Text
   createdAt                         DateTime                           @default(now())
   updatedAt                         DateTime                           @updatedAt
   user                              User?                              @relation("ClientPortalUser", fields: [userId], references: [id], onDelete: SetNull)
+  relationshipOwner                 User?                              @relation("ClientRelationshipOwner", fields: [relationshipOwnerId], references: [id], onDelete: SetNull)
   investmentCommitments             InvestmentCommitment[]
   capitalCallAllocations            CapitalCallAllocation[]
   managementFeeAllocations          ManagementFeeAllocation[]
   distributionAllocations           DistributionAllocation[]
   fundReportRecipientJobs           FundReportRecipientJob[]
+  fundReportDistributionSubscriptions FundReportDistributionSubscription[]
   lpUserRelations                   LpUserRelation[]
   lpPortalDocuments                 LpPortalDocument[]
   lpPortalMetricSnapshots           LpPortalMetricSnapshot[]
@@ -1844,8 +2114,10 @@ model Client {
   lpNoticeReceipts                  LpNoticeReceipt[]
   lpServiceRequests                 LpServiceRequest[]
   lpMessageThreads                  LpMessageThread[]
+  lpRelationshipInteractions        LpRelationshipInteraction[]
   lpPortalJobs                      LpPortalJob[]
 
+  @@index([relationshipOwnerId], map: "clients_relationship_owner_idx")
   @@map("clients")
 }
 
@@ -2171,12 +2443,15 @@ model Application {
   /// Human-readable sequential deal id: `{PREFIX}-{year}-{6-digit-seq}`; PREFIX from env `DEAL_REFERENCE_PREFIX` (default VST).
   dealReference            String?                   @unique
   assignedAnalystId        String?
+  /// Stage A: deal lead (users.id). Raw-SQL accessed until client regeneration.
+  dealLeadId               String?                   @map("deal_lead_id") @db.VarChar(191)
   assignedAnalyst          User?                     @relation("ApplicationAssignedAnalyst", fields: [assignedAnalystId], references: [id], onDelete: SetNull, onUpdate: NoAction)
   /// Statutory guardrail (RBZ Exchange Control + KYC): fund disbursement APIs require this true.
   complianceCleared        Boolean                   @default(false)
   kycVerified              Boolean                   @default(false)
   fund                     Fund?                     @relation(fields: [fundId], references: [id])
   documents                ApplicationDocument[]
+  portfolioDocumentSignatures PortfolioDocumentSignature[]
   notifications            ApplicationNotification[]
   dueDiligenceReview       DueDiligenceReview?
   boardReview              BoardReview?
@@ -2212,8 +2487,32 @@ model ApplicationDocument {
   isSubmitted   Boolean     @default(false)
   createdAt     DateTime    @default(now())
   application   Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  portfolioSignatures PortfolioDocumentSignature[]
 
   @@map("application_documents")
+}
+
+/// Immutable investor/investee signature images for generated Portfolio documents.
+model PortfolioDocumentSignature {
+  id                   String            @id @default(cuid())
+  applicationId        String            @map("application_id")
+  applicationDocumentId String           @map("application_document_id")
+  signerParty          String            @map("signer_party") @db.VarChar(16)
+  signerName           String            @map("signer_name") @db.VarChar(255)
+  signerEmail          String            @map("signer_email") @db.VarChar(255)
+  signatureUrl         String            @map("signature_url") @db.Text
+  signatureFileName    String            @map("signature_file_name") @db.VarChar(255)
+  signedById           String            @map("signed_by_id")
+  consentedAt          DateTime          @map("consented_at")
+  signedAt             DateTime          @default(now()) @map("signed_at")
+  createdAt            DateTime          @default(now()) @map("created_at")
+  application          Application       @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  applicationDocument  ApplicationDocument @relation(fields: [applicationDocumentId], references: [id], onDelete: Cascade)
+  signedBy             User              @relation(fields: [signedById], references: [id])
+
+  @@unique([applicationDocumentId, signerParty], map: "portfolio_document_signatures_doc_party_key")
+  @@index([applicationId, signedAt], map: "portfolio_document_signatures_app_signed_idx")
+  @@map("portfolio_document_signatures")
 }
 
 model ApplicationNotification {
@@ -2596,6 +2895,7 @@ model Task {
   creator               User             @relation("TaskCreator", fields: [createdBy], references: [id])
   application           Application?     @relation(fields: [applicationId], references: [id])
   activityLogs          ActivityLog[]
+  eventLinks            EventTaskLink[]
 
   @@map("tasks")
 }
@@ -2774,6 +3074,7 @@ model Department {
   description          String?                       @db.Text
   branch               String?
   isActive             Boolean                       @default(true)
+  parentId             String?                       @map("parent_id")
   createdAt            DateTime                      @default(now())
   updatedAt            DateTime                      @updatedAt
   users                User[]                        @relation("UserDepartment")
@@ -2825,6 +3126,10 @@ model PerformanceGoal {
   trackingFrequency        String?
   scorecardWeight          Decimal?                       @db.Decimal(7, 4)
   allowableVariance        Decimal?                       @default(0.1000) @db.Decimal(7, 4)
+  /// 'percent' (default) or 'absolute' (migration 20261205090000_perf_rating_scale_variance_unit).
+  allowableVarianceUnit    String?                        @map("allowable_variance_unit") @db.VarChar(16)
+  /// 'both' (default), 'above' or 'below'.
+  allowableVarianceSide    String?                        @map("allowable_variance_side") @db.VarChar(16)
   isReverseKpi             Boolean                        @default(false)
   isPendingApproval        Boolean                        @default(false)
   requiresManagerApproval  Boolean                        @default(false)
@@ -2849,6 +3154,11 @@ model PerformanceGoal {
   targetChangeReason       String?                        @db.Text
   weightChangeReason       String?                        @db.Text
   displayOrder             Int                            @default(0)
+  /// 7.S3 template fields (migration 20261130000000_perf_scorecard_template_fields).
+  ownerTag                 String?                        @map("owner_tag") @db.VarChar(64)
+  strategicInitiatives     String?                        @map("strategic_initiatives") @db.Text
+  evidenceOfResults        String?                        @map("evidence_of_results") @db.Text
+  subProgrammeOutput       String?                        @map("sub_programme_output") @db.VarChar(255)
   /**
    * GREEN / AMBER / RED / AMBER ZONE / RED ZONE — see `resolveGoalEscalationStatus`.
    */
@@ -2871,6 +3181,8 @@ model PerformanceGoal {
   @@index([type, assignedToId], map: "performance_goals_type_assigned_to_idx")
   @@index([type, departmentName], map: "performance_goals_type_department_name_idx")
   @@map("performance_goals")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_goals_tenant")
 }
 
 /// Auditable progress amounts per goal (manual, task, activity, gl_sync).
@@ -2893,6 +3205,8 @@ model PerformanceGoalProgressEvent {
   @@index([goalId, source], map: "perf_goal_progress_events_goal_source_idx")
   @@index([goalId, recordedAt], map: "perf_goal_progress_events_goal_recorded_idx")
   @@map("performance_goal_progress_events")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_goal_progress_events_tenant")
 }
 
 /// Singleton login-sync throttle for performance↔accounting GL merge.
@@ -2903,6 +3217,8 @@ model PerformanceSyncSettings {
   updatedAt       DateTime  @updatedAt @map("updated_at")
 
   @@map("performance_sync_settings")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_sync_settings_tenant")
 }
 
 /// SRD Flow 6: Finance manager narrative after strategic allocation overspend (links to BSC budget goal).
@@ -2981,6 +3297,8 @@ model PerformanceContract {
   scorecards            PerformanceScorecard[]
 
   @@map("performance_contracts")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_contracts_tenant")
 }
 
 model PerformanceScorecard {
@@ -3017,6 +3335,8 @@ model PerformanceScorecard {
 
   @@index([scorecardType, periodStart, periodEnd], map: "performance_scorecards_type_period_idx")
   @@map("performance_scorecards")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_scorecards_tenant")
 }
 
 model PerformanceStrategy {
@@ -3036,6 +3356,8 @@ model PerformanceStrategy {
   updatedAt           DateTime  @updatedAt
 
   @@map("performance_strategies")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_strategies_tenant")
 }
 
 model PerformanceTheme {
@@ -3046,12 +3368,16 @@ model PerformanceTheme {
   status           String            @default("ACTIVE")
   ownerId          String?
   perspective      String?
+  /// Strategy cycle this theme was created for; null = a tenant-wide theme (shown in a cycle only when its goals are).
+  strategyId       String?           @map("strategy_id") @db.VarChar(191)
   createdById      String
   createdAt        DateTime          @default(now())
   updatedAt        DateTime          @updatedAt
   performanceGoals PerformanceGoal[]
 
   @@map("performance_themes")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_themes_tenant")
 }
 
 model PerformanceSyncJob {
@@ -3078,6 +3404,8 @@ model PerformanceSyncJob {
   updatedAt       DateTime  @updatedAt
 
   @@map("performance_sync_jobs")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_sync_jobs_tenant")
 }
 
 model ActivityLog {
@@ -3178,6 +3506,8 @@ model PerformanceFpaTargetMapping {
   @@index([kpiId], map: "performance_fpa_target_mappings_kpi_idx")
   @@index([modelId], map: "performance_fpa_target_mappings_model_idx")
   @@map("performance_fpa_target_mappings")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_fpa_target_mappings_tenant")
 }
 
 /// Maps a KPI to an FP&A driver (line item) so a KPI threshold breach can
@@ -3199,6 +3529,8 @@ model PerformanceFpaDriverMapping {
 
   @@index([kpiId], map: "performance_fpa_driver_mappings_kpi_idx")
   @@map("performance_fpa_driver_mappings")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_fpa_driver_mappings_tenant")
 }
 
 /// A KPI underperformance event that needs human FP&A review — created by
@@ -3232,6 +3564,8 @@ model PerformanceForecastReviewTrigger {
   @@index([kpiId], map: "performance_forecast_review_triggers_kpi_idx")
   @@index([status], map: "performance_forecast_review_triggers_status_idx")
   @@map("performance_forecast_review_triggers")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_forecast_review_triggers_tenant")
 }
 
 /// Immutable snapshot of a target value read from a locked FP&A version.
@@ -3249,6 +3583,8 @@ model PerformanceFinancialTargetSnapshot {
 
   @@index([targetMappingId], map: "performance_financial_target_snapshots_mapping_idx")
   @@map("performance_financial_target_snapshots")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_financial_target_snapshots_tenant")
 }
 
 /// Informational forecast snapshot shown alongside (never instead of) the
@@ -3266,6 +3602,8 @@ model PerformanceForecastSnapshot {
 
   @@index([kpiId], map: "performance_forecast_snapshots_kpi_idx")
   @@map("performance_forecast_snapshots")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_forecast_snapshots_tenant")
 }
 
 /// Balanced Scorecard pillar configuration (DB-backed, editable labels/descriptions).
@@ -3442,6 +3780,7 @@ model PurchaseOrder {
   /// NOT_REQUIRED | PENDING | APPROVED | REJECTED
   approvalStatus              String                @default("NOT_REQUIRED") @map("approval_status") @db.VarChar(24)
   approvalRequestId           String?               @map("approval_request_id") @db.VarChar(191)
+  eventLink                   EventPurchaseOrderLink?
 
   @@index([portfolioCompanyId])
   @@index([fundId])
@@ -3604,12 +3943,42 @@ model RfqVendorInvitation {
   deliveryStatus        String?        @default("PENDING") @map("delivery_status") @db.VarChar(32)
   deliveryError         String?        @map("delivery_error") @db.Text
   lastDeliveryAttemptAt DateTime?      @map("last_delivery_attempt_at")
+  trackingToken         String?        @unique @map("tracking_token") @db.VarChar(64)
+  emailOpenedAt         DateTime?      @map("email_opened_at")
+  emailLastOpenedAt     DateTime?      @map("email_last_opened_at")
+  emailOpenCount        Int            @default(0) @map("email_open_count")
   createdAt             DateTime       @default(now()) @map("created_at")
   procurementRfq        ProcurementRfq @relation(fields: [procurementRfqId], references: [id], onDelete: Cascade)
   vendor                Vendor         @relation(fields: [vendorId], references: [id], onDelete: Cascade)
 
   @@unique([procurementRfqId, vendorId])
   @@map("rfq_vendor_invitations")
+}
+
+/// Tracked Procurement emails for registration invitations and unsuccessful tender notices.
+model ProcurementEmailTracking {
+  id             String    @id @default(cuid())
+  trackingToken  String    @unique @map("tracking_token") @db.VarChar(64)
+  inviteToken    String?   @unique @map("invite_token") @db.VarChar(64)
+  kind           String    @db.VarChar(48)
+  recipientEmail String    @map("recipient_email") @db.VarChar(254)
+  subject        String    @db.VarChar(255)
+  status         String    @default("PENDING") @db.VarChar(24)
+  sentAt         DateTime? @map("sent_at")
+  deliveryError  String?   @map("delivery_error") @db.Text
+  openedAt       DateTime? @map("opened_at")
+  lastOpenedAt   DateTime? @map("last_opened_at")
+  openCount      Int       @default(0) @map("open_count")
+  relatedEntityType String? @map("related_entity_type") @db.VarChar(48)
+  relatedEntityId   String? @map("related_entity_id") @db.VarChar(191)
+  vendorId       String?   @map("vendor_id") @db.VarChar(191)
+  createdById    String?   @map("created_by_id") @db.VarChar(191)
+  createdAt      DateTime  @default(now()) @map("created_at")
+  updatedAt      DateTime  @updatedAt @map("updated_at")
+
+  @@index([kind, createdAt], map: "proc_email_track_kind_created_idx")
+  @@index([relatedEntityType, relatedEntityId], map: "proc_email_track_related_entity_idx")
+  @@map("procurement_email_tracking")
 }
 
 model RfqClarification {
@@ -3680,6 +4049,11 @@ model ProcurementSettings {
   aiMonthlyCallLimit          Int?     @map("ai_monthly_call_limit")
   aiAllowedRoleCodes          Json?    @map("ai_allowed_role_codes")
   aiAllowedDocumentTypes      Json?    @map("ai_allowed_document_types")
+  /// Existing database flag stores an explicit manual close; false preserves open-by-default behavior.
+  vendorRegistrationManualClosed Boolean @default(false) @map("vendor_registration_manual_closed")
+  vendorRegistrationStartsAt  DateTime? @map("vendor_registration_starts_at")
+  vendorRegistrationEndsAt    DateTime? @map("vendor_registration_ends_at")
+  unsuccessfulVendorNoticeTemplate String? @map("unsuccessful_vendor_notice_template") @db.Text
 
   @@map("procurement_settings")
 }
@@ -4093,10 +4467,43 @@ model PurchaseInvoice {
   items                     PurchaseInvoiceItem[]
   /// Batch vendor payments: one `CashbookEntry`, many rows here. Single-invoice pay uses `cashbookEntryId` on the bill only.
   vendorBillPayments        PurchaseInvoicePayment[] @relation("VendorBillPayment")
+  paymentRequests           PurchaseInvoicePaymentRequest[] @relation("PurchaseInvoicePaymentRequestInvoice")
   usdZwgRateSnapshot        Decimal?                 @map("usd_zwg_rate_snapshot") @db.Decimal(18, 6)
+  recurringScheduleId       String?                  @map("recurring_schedule_id") @db.VarChar(191)
+  recurrenceDate            DateTime?                @map("recurrence_date") @db.Date
+  expenseAccountId          String?                  @map("expense_account_id") @db.VarChar(191)
+  recurringSchedule         RecurringPurchaseInvoiceSchedule? @relation(fields: [recurringScheduleId], references: [id], onDelete: SetNull)
 
   @@unique([vendorId, vendorInvoiceReference], map: "purchase_invoices_vendor_vendor_invoice_ref_key")
+  @@unique([recurringScheduleId, recurrenceDate], map: "purchase_invoices_schedule_date_uq")
+  @@index([recurringScheduleId])
   @@map("purchase_invoices")
+}
+
+/// Recurring vendor bill template. The scheduler creates DRAFT invoices only;
+/// each occurrence follows the normal review, submit, approval, and payment workflow.
+model RecurringPurchaseInvoiceSchedule {
+  id            String          @id @default(cuid()) @db.VarChar(191)
+  name          String          @db.VarChar(191)
+  frequency     String          @db.VarChar(16) // MONTHLY | QUARTERLY | YEARLY
+  nextRunDate   DateTime        @map("next_run_date") @db.Date
+  anchorDay     Int             @map("anchor_day")
+  endDate       DateTime?       @map("end_date") @db.Date
+  dueOffsetDays Int             @default(30) @map("due_offset_days")
+  expenseAccountId String       @map("expense_account_id") @db.VarChar(191)
+  templateJson  Json            @map("template_json")
+  isActive      Boolean         @default(true) @map("is_active")
+  createdById   String          @map("created_by_id") @db.VarChar(191)
+  createdAt     DateTime        @default(now()) @map("created_at") @db.DateTime(3)
+  updatedAt     DateTime        @updatedAt @map("updated_at") @db.DateTime(3)
+  createdBy     User            @relation("RecurringPurchaseInvoiceScheduleCreator", fields: [createdById], references: [id])
+  expenseAccount ChartOfAccounts @relation("RecurringPurchaseInvoiceScheduleExpenseAccount", fields: [expenseAccountId], references: [id], onDelete: NoAction, onUpdate: Cascade)
+  invoices      PurchaseInvoice[]
+
+  @@index([isActive, nextRunDate])
+  @@index([createdById])
+  @@index([expenseAccountId])
+  @@map("recurring_purchase_invoice_schedules")
 }
 
 /// Allocation line for vendor bill batch pay: many rows → one `CashbookEntry` (one bank movement).
@@ -4108,6 +4515,8 @@ model PurchaseInvoicePayment {
   paymentDate       DateTime        @map("payment_date")
   paymentReference  String?         @map("payment_reference")
   notes             String?         @db.Text
+  /// Client-supplied key: replaying the same key returns the first payment instead of paying again.
+  idempotencyKey    String?         @unique @map("idempotency_key") @db.VarChar(120)
   createdById       String          @map("created_by_id")
   createdAt         DateTime        @default(now()) @map("created_at")
   updatedAt         DateTime        @updatedAt @map("updated_at")
@@ -4120,6 +4529,64 @@ model PurchaseInvoicePayment {
   @@map("purchase_invoice_payments")
 }
 
+/// Maker-checker request to pay a supplier bill. Created instead of moving money when the payer lacks `manage_ledger`;
+/// an approver (never the requester) approves it, which runs the normal payment posting. At most one PENDING row per invoice.
+model PurchaseInvoicePaymentRequest {
+  id                       String          @id @default(cuid())
+  invoiceId                String          @map("invoice_id")
+  amount                   Decimal         @db.Decimal(15, 2)
+  currencyId               String          @map("currency_id")
+  method                   String          @db.VarChar(16) // BANK | CASH
+  bankId                   String?         @map("bank_id")
+  paymentDate              DateTime        @map("payment_date")
+  reference                String?
+  notes                    String?         @db.Text
+  source                   String          @db.VarChar(16) // SUBMIT | PAY
+  status                   String          @default("PENDING") @db.VarChar(16) // PENDING | APPROVED | REJECTED | CANCELLED
+  /// Equals invoiceId while PENDING and NULL after a decision; unique => one open request per invoice.
+  openInvoiceKey           String?         @unique @map("open_invoice_key")
+  /// The preparer asked for the early-payment policy discount; `amount` is then the part of the bill to settle and the discount is computed when an approver posts it.
+  applySettlementPolicy    Boolean         @default(false) @map("apply_settlement_policy")
+  requestedById            String          @map("requested_by_id")
+  requestedAt              DateTime        @default(now()) @map("requested_at")
+  decidedById              String?         @map("decided_by_id")
+  decidedAt                DateTime?       @map("decided_at")
+  decisionNote             String?         @map("decision_note") @db.Text
+  resultingCashbookEntryId String?         @map("resulting_cashbook_entry_id")
+  resultingJournalEntryId  String?         @map("resulting_journal_entry_id")
+  createdAt                DateTime        @default(now()) @map("created_at")
+  updatedAt                DateTime        @updatedAt @map("updated_at")
+  invoice                  PurchaseInvoice @relation("PurchaseInvoicePaymentRequestInvoice", fields: [invoiceId], references: [id], onDelete: Cascade)
+  requestedBy              User            @relation("PurchaseInvoicePaymentRequestRequester", fields: [requestedById], references: [id])
+  decidedBy                User?           @relation("PurchaseInvoicePaymentRequestDecider", fields: [decidedById], references: [id])
+
+  @@index([invoiceId])
+  @@index([status, requestedAt])
+  @@index([requestedById])
+  @@map("purchase_invoice_payment_requests")
+}
+
+/// Idempotency/audit record for emailing a supplier receipt after a posted vendor payment allocation.
+/// Intentionally has no foreign keys so the delivery evidence survives invoice/vendor cleanup.
+model VendorPaymentReceiptDelivery {
+  id                String    @id @db.VarChar(191)
+  deliveryKey       String    @unique(map: "vendor_payment_receipt_delivery_key_uq") @map("delivery_key") @db.VarChar(191)
+  vendorId          String    @map("vendor_id") @db.VarChar(191)
+  purchaseInvoiceId String    @map("purchase_invoice_id") @db.VarChar(191)
+  cashbookEntryId   String    @map("cashbook_entry_id") @db.VarChar(191)
+  recipientEmail    String?   @map("recipient_email") @db.VarChar(320)
+  receiptNumber     String    @map("receipt_number") @db.VarChar(191)
+  status            String    @default("PENDING") @db.VarChar(16)
+  deliveryError     String?   @map("delivery_error") @db.Text
+  sentAt            DateTime? @map("sent_at")
+  createdAt         DateTime  @default(now()) @map("created_at") @db.DateTime(3)
+  updatedAt         DateTime  @updatedAt @map("updated_at") @db.DateTime(3)
+
+  @@index([purchaseInvoiceId], map: "vendor_payment_receipt_invoice_idx")
+  @@index([cashbookEntryId], map: "vendor_payment_receipt_cashbook_idx")
+  @@map("vendor_payment_receipt_deliveries")
+}
+
 model PurchaseInvoiceItem {
   id          String          @id @default(cuid())
   invoiceId   String          @map("invoice_id")
@@ -4129,7 +4596,7 @@ model PurchaseInvoiceItem {
   unitPrice   Decimal         @map("unit_price") @db.Decimal(15, 2)
   totalPrice  Decimal         @map("total_price") @db.Decimal(15, 2)
   unit        String?
-  vatRate     Decimal         @default(0.00) @map("vat_rate") @db.Decimal(5, 2)
+  vatRate     Decimal         @default(0.0000) @map("vat_rate") @db.Decimal(7, 4)
   createdAt   DateTime        @default(now()) @map("created_at")
   updatedAt   DateTime        @updatedAt @map("updated_at")
   invoice     PurchaseInvoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
@@ -4430,6 +4897,8 @@ model PerformanceMetricSnapshot {
   updatedAt  DateTime @updatedAt
 
   @@map("performance_metric_snapshots")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_metric_snapshots_tenant")
 }
 
 model CreditNote {
@@ -4456,8 +4925,166 @@ model CreditNote {
   journalEntry       JournalEntry? @relation("CreditNoteJournal", fields: [journalEntryId], references: [id])
   createdBy          User          @relation("CreditNoteCreatedBy", fields: [createdById], references: [id])
   usdZwgRateSnapshot Decimal?      @map("usd_zwg_rate_snapshot") @db.Decimal(18, 6)
+  items              Json?
+  isTaxable          Boolean       @default(false)
+  creditDate         DateTime?
+  reasonCode         String?       @db.VarChar(64)
+  refundedAmount     Decimal       @default(0.00) @db.Decimal(15, 2)
+  voidedAt           DateTime?
+  voidedById         String?
+  voidReason         String?       @db.Text
+  settlements        CreditNoteSettlement[]
+  /// Preparer asked for approval of this draft (no journal exists yet); cleared on post or return
+  approvalRequestedAt   DateTime?
+  approvalRequestedById String?    @db.VarChar(191)
+  approvalRejectedNote  String?    @db.Text
 
+  @@index([approvalRequestedAt], map: "credit_notes_approval_requested_idx")
   @@map("credit_notes")
+}
+
+/// One application of a credit note to an invoice, or one refund paid to the customer.
+model CreditNoteSettlement {
+  id              String     @id @default(cuid())
+  creditNoteId    String
+  kind            String     @db.VarChar(16)
+  invoiceId       String?
+  cashbookEntryId String?
+  journalEntryId  String?
+  amount          Decimal    @db.Decimal(15, 2)
+  reference       String?
+  notes           String?    @db.Text
+  createdById     String
+  createdAt       DateTime   @default(now())
+  reversedAt      DateTime?
+  creditNote      CreditNote @relation(fields: [creditNoteId], references: [id])
+
+  @@index([creditNoteId])
+  @@index([invoiceId])
+  @@map("credit_note_settlements")
+}
+
+/// A credit note issued BY a supplier against one of our bills (Accounts Payable). Posting reduces the bill's outstanding balance.
+/// Journal: Dr Accounts Payable 2000 (total) / Cr the bill's expense account (net) / Cr VAT Input 1101 (VAT).
+model SupplierCreditNote {
+  id                    String    @id @default(cuid())
+  creditNoteNumber      String    @unique
+  supplierReference     String?
+  vendorId              String
+  purchaseInvoiceId     String?
+  currencyId            String
+  amount                Decimal   @db.Decimal(15, 2)
+  vatAmount             Decimal   @default(0.00) @db.Decimal(15, 2)
+  totalAmount           Decimal   @db.Decimal(15, 2)
+  appliedAmount         Decimal   @default(0.00) @db.Decimal(15, 2)
+  refundedAmount        Decimal   @default(0.00) @db.Decimal(15, 2)
+  remainingAmount       Decimal   @db.Decimal(15, 2)
+  reason                String?   @db.Text
+  status                String    @default("DRAFT") @db.VarChar(24)
+  creditDate            DateTime
+  isActive              Boolean   @default(true)
+  journalEntryId        String?
+  createdById           String
+  approvalRequestedAt   DateTime?
+  approvalRequestedById String?
+  approvalRejectedNote  String?   @db.Text
+  voidedAt              DateTime?
+  voidedById            String?
+  voidReason            String?   @db.Text
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  @@index([vendorId])
+  @@index([purchaseInvoiceId])
+  @@index([approvalRequestedAt], map: "supplier_credit_notes_approval_idx")
+  @@map("supplier_credit_notes")
+}
+
+/// One application of a supplier credit note to a bill, or one refund received from the supplier.
+model SupplierCreditNoteSettlement {
+  id                   String    @id @default(cuid())
+  supplierCreditNoteId String
+  kind                 String    @db.VarChar(16)
+  purchaseInvoiceId    String?
+  cashbookEntryId      String?
+  journalEntryId       String?
+  amount               Decimal   @db.Decimal(15, 2)
+  reference            String?
+  notes                String?   @db.Text
+  createdById          String
+  createdAt            DateTime  @default(now())
+  reversedAt           DateTime?
+
+  @@index([supplierCreditNoteId], map: "supplier_cn_settlements_cn_idx")
+  @@index([purchaseInvoiceId], map: "supplier_cn_settlements_invoice_idx")
+  @@map("supplier_credit_note_settlements")
+}
+
+/// Settlement discount taken from a supplier when a bill is paid early (Dr 2000 / Cr 4140 Discount Received).
+model PurchaseInvoiceSettlementDiscount {
+  id                String    @id @default(cuid())
+  purchaseInvoiceId String
+  cashbookEntryId   String?
+  journalEntryId    String
+  amount            Decimal   @db.Decimal(15, 2)
+  cashPaid          Decimal   @db.Decimal(15, 2)
+  paymentDate       DateTime
+  notes             String?   @db.Text
+  createdById       String
+  createdAt         DateTime  @default(now())
+  reversedAt        DateTime?
+  /// MANUAL (typed by the approver) or POLICY (computed from the settlement discount policy).
+  source            String    @default("MANUAL") @db.VarChar(16)
+  /// Part of the discount that reverses input VAT (zero for a bill without VAT).
+  vatAmount         Decimal   @default(0.00) @db.Decimal(15, 2)
+  /// Terms in force when the discount was taken, e.g. "2/10 net 30".
+  termsLabel        String?   @db.VarChar(64)
+
+  @@index([purchaseInvoiceId], map: "pi_settlement_discounts_invoice_idx")
+  @@map("purchase_invoice_settlement_discounts")
+}
+
+/// Early-settlement discount allowed to a customer when a sales invoice is paid inside the policy window
+/// (Dr Settlement Discount Allowed / Dr Output VAT, Cr Accounts Receivable). One row per policy-mode receipt (amount may be 0 outside the window; the row also carries the idempotency key).
+model InvoiceSettlementDiscount {
+  id              String    @id @default(cuid())
+  invoiceId       String
+  cashbookEntryId String?
+  journalEntryId  String?
+  amount          Decimal   @default(0.00) @db.Decimal(15, 2)
+  vatAmount       Decimal   @default(0.00) @db.Decimal(15, 2)
+  cashReceived    Decimal   @default(0.00) @db.Decimal(15, 2)
+  paymentDate     DateTime
+  source          String    @default("POLICY") @db.VarChar(16)
+  termsLabel      String?   @db.VarChar(64)
+  idempotencyKey  String?   @unique @map("idempotency_key") @db.VarChar(120)
+  createdById     String
+  createdAt       DateTime  @default(now())
+  reversedAt      DateTime?
+
+  @@index([invoiceId], map: "invoice_settlement_discounts_invoice_idx")
+  @@index([cashbookEntryId], map: "invoice_settlement_discounts_cashbook_idx")
+  @@map("invoice_settlement_discounts")
+}
+
+/// Every statement-line match that was later reopened (unreconciled), kept for audit with who and why.
+model BankStatementMatchHistory {
+  id               String   @id @default(cuid())
+  itemId           String   @map("item_id")
+  sessionId        String?  @map("session_id")
+  cashbookEntryId  String   @map("cashbook_entry_id")
+  method           String?  @db.VarChar(20)
+  matchedById      String?  @map("matched_by_id")
+  matchedAt        DateTime? @map("matched_at")
+  unmatchedById    String   @map("unmatched_by_id")
+  unmatchedAt      DateTime @default(now()) @map("unmatched_at")
+  reason           String   @db.Text
+  reopenedSession  Boolean  @default(false) @map("reopened_session")
+
+  @@index([itemId], map: "bank_statement_match_history_item_idx")
+  @@index([cashbookEntryId], map: "bank_statement_match_history_entry_idx")
+  @@index([sessionId], map: "bank_statement_match_history_session_idx")
+  @@map("bank_statement_match_history")
 }
 
 model StatementOfAccount {
@@ -4625,6 +5252,22 @@ model StakeholderEngagement {
   @@map("stakeholder_engagement")
 }
 
+model PerformanceReviewCompetency {
+  id            String            @id @db.VarChar(36)
+  reviewId      String            @map("review_id") @db.VarChar(191)
+  competencyKey String            @map("competency_key") @db.VarChar(100)
+  name          String            @db.VarChar(255)
+  rating        Int               @db.UnsignedTinyInt
+  evidence      String            @db.Text
+  updatedById   String            @map("updated_by_id") @db.VarChar(191)
+  createdAt     DateTime          @default(now()) @map("created_at") @db.DateTime(3)
+  updatedAt     DateTime          @default(now()) @updatedAt @map("updated_at") @db.DateTime(3)
+  review        PerformanceReview @relation(fields: [reviewId], references: [id], onDelete: Cascade)
+
+  @@unique([reviewId, competencyKey], map: "perf_review_competency_unique")
+  @@index([reviewId], map: "perf_review_competency_review_idx")
+  @@map("perf_review_competencies")
+}
 model PerformanceReview {
   id                   String                      @id @default(cuid())
   reviewType           String
@@ -4684,8 +5327,11 @@ model PerformanceReview {
   stakeholder          Stakeholder?                @relation(fields: [stakeholderId], references: [id])
   reviewFeedback       PerformanceReviewFeedback[]
   peerNominations      PerformanceReviewNomination[]
+  competencies         PerformanceReviewCompetency[]
 
   @@map("performance_reviews")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_reviews_tenant")
 }
 
 model ExternalData {
@@ -4722,6 +5368,10 @@ model PerformanceReviewCycle {
   reviews                PerformanceReview[]
 
   @@map("performance_review_cycles")
+  periodCode             String?             @map("period_code") @db.VarChar(40)
+  parentId               String?             @map("parent_id") @db.VarChar(191)
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_review_cycles_tenant")
 }
 
 /// Password reset tokens for forgot-password flow
@@ -4756,6 +5406,8 @@ model PerformanceReviewFeedback {
   feedbackProvider     User              @relation("PerformanceReviewFeedbackProvider", fields: [feedbackProviderId], references: [id])
 
   @@map("performance_review_feedback")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_review_feedback_tenant")
 }
 
 model PerformanceReviewNomination {
@@ -4776,6 +5428,8 @@ model PerformanceReviewNomination {
   @@unique([reviewId, nomineeUserId])
   @@index([nomineeUserId, status])
   @@map("performance_review_nominations")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_review_nominations_tenant")
 }
 
 model ReportTemplate {
@@ -4878,9 +5532,26 @@ model FundReportDistributionList {
   updatedAt    DateTime             @updatedAt @map("updated_at")
   fund         Fund                 @relation(fields: [fundId], references: [id], onDelete: Cascade)
   schedules    FundReportSchedule[]
+  subscriptions FundReportDistributionSubscription[]
 
   @@index([fundId], map: "fund_report_distribution_lists_fund_idx")
   @@map("fund_report_distribution_lists")
+}
+
+model FundReportDistributionSubscription {
+  id                 String                   @id @default(cuid())
+  distributionListId String                   @map("distribution_list_id")
+  clientId           String                   @map("client_id")
+  isSubscribed       Boolean                  @default(true) @map("is_subscribed")
+  updatedById        String                   @map("updated_by_id")
+  createdAt          DateTime                 @default(now()) @map("created_at")
+  updatedAt          DateTime                 @updatedAt @map("updated_at")
+  distributionList   FundReportDistributionList @relation(fields: [distributionListId], references: [id], onDelete: Cascade)
+  client             Client                   @relation(fields: [clientId], references: [id], onDelete: Cascade)
+
+  @@unique([distributionListId, clientId], map: "fund_report_distribution_subscriptions_list_client_key")
+  @@index([clientId], map: "fund_report_distribution_subscriptions_client_idx")
+  @@map("fund_report_distribution_subscriptions")
 }
 
 model FundReportRun {
@@ -5399,11 +6070,39 @@ model LpMessage {
   authorId   String?         @map("author_id")
   body       String          @db.Text
   readAt     DateTime?       @map("read_at")
+  deliveredAt DateTime?      @map("delivered_at") @db.DateTime(3)
   createdAt  DateTime        @default(now()) @map("created_at")
   thread     LpMessageThread @relation(fields: [threadId], references: [id], onDelete: Cascade)
 
   @@index([threadId], map: "lp_messages_thread_idx")
   @@map("lp_messages")
+}
+
+/// Staff-side relationship activity for a specific limited-partner client.
+model LpRelationshipInteraction {
+  id              String    @id @default(cuid()) @db.VarChar(191)
+  clientId        String    @map("client_id") @db.VarChar(191)
+  interactionType String    @map("interaction_type") @db.VarChar(64)
+  subject         String?   @db.VarChar(512)
+  summary         String?   @db.Text
+  outcome         String?   @db.VarChar(128)
+  sentiment       String?   @db.VarChar(32)
+  confidentiality String    @default("INTERNAL") @db.VarChar(32)
+  nextAction      String?   @map("next_action") @db.VarChar(512)
+  dueDate         DateTime? @map("due_date") @db.Date
+  ownerId         String?   @map("owner_id") @db.VarChar(191)
+  participants    Json?
+  attachments     Json?
+  occurredAt      DateTime  @map("occurred_at") @db.DateTime(3)
+  createdById     String    @map("created_by_id") @db.VarChar(191)
+  createdAt       DateTime  @default(now()) @map("created_at") @db.DateTime(3)
+  updatedAt       DateTime  @updatedAt @map("updated_at") @db.DateTime(3)
+  client          Client    @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  owner           User?     @relation("LpRelationshipInteractionOwner", fields: [ownerId], references: [id], onDelete: SetNull)
+
+  @@index([clientId, occurredAt], map: "lp_rel_interactions_client_occurred_idx")
+  @@index([ownerId, dueDate], map: "lp_rel_interactions_owner_due_idx")
+  @@map("lp_relationship_interactions")
 }
 
 model LpNotificationPrefs {
@@ -5911,6 +6610,11 @@ model Employee {
   lifecycleStatus              String                  @default("ACTIVE") @map("lifecycle_status")
   departmentCode               String?                 @map("department_code")
   zimraBpNumber                String?                 @map("zimra_bp_number")
+  employmentType               String?                 @map("employment_type") @db.VarChar(64)
+  grade                        String?                 @db.VarChar(128)
+  nssaNumber                   String?                 @map("nssa_number") @db.VarChar(64)
+  taxResidence                 String?                 @map("tax_residence") @db.VarChar(128)
+  payGroupId                   String?                 @map("pay_group_id") @db.VarChar(191)
   salarySplitUsdPct            Decimal                 @default(1.0) @map("salary_split_usd_pct") @db.Decimal(8, 6)
   salarySplitZigPct            Decimal                 @default(0.0) @map("salary_split_zig_pct") @db.Decimal(8, 6)
   /// UAT PAY-SAL-009 / PAY-FX-002: NULL or USD = basic salary in USD; ZIG = basic salary in ZiG. Read and written through raw SQL.
@@ -5921,6 +6625,7 @@ model Employee {
   lineManager                  User?                   @relation("EmployeeLineManager", fields: [lineManagerUserId], references: [id])
   currency                     Currency?               @relation(fields: [currencyId], references: [id])
   reimbursementVendor          Vendor?                 @relation("EmployeeReimbursementVendor", fields: [reimbursementVendorId], references: [id], onDelete: SetNull)
+  payGroup                     PayrollPayGroup?        @relation(fields: [payGroupId], references: [id], onDelete: SetNull)
   salaryStructures             SalaryStructure[]
   leaveBalances                LeaveBalance[]
   payslips                     Payslip[]
@@ -5929,6 +6634,7 @@ model Employee {
   changeRequests               EmployeeChangeRequest[]
   certifications               EmployeeCertification[]
 
+  @@index([payGroupId])
   @@map("employees")
 }
 
@@ -5995,6 +6701,7 @@ model PayrollPayGroup {
   updatedAt     DateTime                  @updatedAt @map("updated_at")
   periods       PayrollCalendarPeriod[]
   currencies    PayrollPayGroupCurrency[]
+  employees     Employee[]
 
   @@map("payroll_pay_groups")
 }
@@ -6026,6 +6733,7 @@ model PayrollCalendarPeriod {
   createdAt   DateTime        @default(now()) @map("created_at")
   updatedAt   DateTime        @updatedAt @map("updated_at")
   payGroup    PayrollPayGroup @relation(fields: [payGroupId], references: [id], onDelete: Cascade)
+  payrollRuns PayrollRun[]
 
   @@unique([payGroupId, periodLabel])
   @@index([status])
@@ -6111,6 +6819,7 @@ model PayrollRun {
   totalNetPay            Decimal           @default(0.000000000000000000000000000000)
   currencyId             String?
   journalEntryId         String?           @map("journal_entry_id")
+  calendarPeriodId       String?           @unique @map("calendar_period_id") @db.VarChar(191)
   fxRateUsdZig           Decimal?          @map("fx_rate_usd_zig") @db.Decimal(18, 8)
   dualCurrency           Boolean           @default(false) @map("dual_currency")
   approvalStatus         String            @default("NONE") @map("approval_status")
@@ -6127,6 +6836,7 @@ model PayrollRun {
   approvedBy             User?             @relation("PayrollRunApprovedBy", fields: [approvedById], references: [id])
   submittedBy            User?             @relation("PayrollRunSubmittedBy", fields: [submittedById], references: [id])
   journalEntry           JournalEntry?     @relation(fields: [journalEntryId], references: [id])
+  calendarPeriod         PayrollCalendarPeriod? @relation(fields: [calendarPeriodId], references: [id], onDelete: SetNull)
   employeePayrolls       EmployeePayroll[]
   payslips               Payslip[]
   documents              PayrollDocument[]
@@ -6558,6 +7268,8 @@ model PayrollDocument {
   reference      String?  @db.VarChar(64)
   periodLabel    String?  @map("period_label") @db.VarChar(64)
   payrollRunId   String?  @map("payroll_run_id")
+  employeeNumber String?  @map("employee_number") @db.VarChar(64)
+  documentType   String?  @map("document_type") @db.VarChar(64)
   fileUrl        String   @map("file_url") @db.Text
   storagePath    String?  @map("storage_path") @db.VarChar(512)
   mimeType       String?  @map("mime_type") @db.VarChar(128)
@@ -6571,6 +7283,7 @@ model PayrollDocument {
 
   @@index([category], map: "payroll_documents_category_idx")
   @@index([payrollRunId], map: "payroll_documents_payroll_run_id_idx")
+  @@index([employeeNumber], map: "payroll_documents_employee_number_idx")
   @@map("payroll_documents")
 }
 
@@ -6752,6 +7465,8 @@ model CashbookEntry {
   createdAt                       DateTime                            @default(now())
   updatedAt                       DateTime                            @updatedAt
   vendorId                        String?
+  projectCode                     String?                             @map("project_code") @db.VarChar(128)
+  vatCode                         String?                             @map("vat_code") @db.VarChar(16)
   batchId                         String?
   entryTypeId                     String?
   originalTransactionId           String?
@@ -6762,6 +7477,10 @@ model CashbookEntry {
   reversedAt                      DateTime?
   reversedById                    String?
   transferId                      String?
+  /// Preparer asked for approval (no journal exists yet); cleared on approval or return
+  approvalRequestedAt   DateTime?
+  approvalRequestedById String?   @db.VarChar(191)
+  approvalRejectedNote  String?   @db.Text
   bank                            Bank                                @relation(fields: [bankId], references: [id])
   glAccount                       ChartOfAccounts?                    @relation("CashbookGLCounterparty", fields: [glAccountId], references: [id])
   customer                        Customer?                           @relation(fields: [customerId], references: [id])
@@ -6795,6 +7514,7 @@ model CashbookEntry {
   cashbookReconciliationSession   CashbookReconciliationSession?      @relation("CashbookEntryReconciliationSession", fields: [cashbookReconciliationSessionId], references: [id], onDelete: SetNull)
   reconciliationSessionLines      CashbookReconciliationSessionLine[]
 
+  @@index([approvalRequestedAt], map: "cashbook_entries_approval_requested_idx")
   @@index([cashbookReconciliationSessionId], map: "cashbook_entries_recon_session_id")
   @@map("cashbook_entries")
 }
@@ -6814,6 +7534,25 @@ model PaymentAllocation {
   createdBy       User          @relation(fields: [createdById], references: [id])
 
   @@map("payment_allocations")
+}
+
+/// One allocation line of a split payment / receipt: the header CashbookEntry is ONE bank movement; its amount equals the sum of these lines.
+model CashbookEntrySplit {
+  id               String   @id @default(cuid())
+  cashbookEntryId  String   @map("cashbook_entry_id")
+  lineNo           Int      @map("line_no")
+  counterpartyType String   @map("counterparty_type") @db.VarChar(16)
+  glAccountId      String?  @map("gl_account_id")
+  customerId       String?  @map("customer_id")
+  vendorId         String?  @map("vendor_id")
+  vatCode          String?  @map("vat_code") @db.VarChar(16)
+  projectCode      String?  @map("project_code") @db.VarChar(128)
+  amount           Decimal  @db.Decimal(18, 2)
+  description      String?  @db.VarChar(255)
+  createdAt        DateTime @default(now()) @map("created_at")
+
+  @@index([cashbookEntryId, lineNo], map: "cashbook_entry_splits_entry_idx")
+  @@map("cashbook_entry_splits")
 }
 
 model CashbookEntryTypeConfig {
@@ -6862,7 +7601,12 @@ model CashbookTransfer {
   createdBy    User            @relation("TransferCreatedBy", fields: [createdById], references: [id])
   postedBy     User?           @relation("TransferPostedBy", fields: [postedById], references: [id])
   transactions CashbookEntry[]
+  /// Preparer asked for approval (no journal exists yet); cleared on approval or return
+  approvalRequestedAt   DateTime?
+  approvalRequestedById String?   @db.VarChar(191)
+  approvalRejectedNote  String?   @db.Text
 
+  @@index([approvalRequestedAt], map: "cashbook_transfers_approval_requested_idx")
   @@map("cashbook_transfers")
 }
 
@@ -7052,15 +7796,49 @@ model CashbookBatch {
   name          String
   description   String?
   status        String          @default("DRAFT")
+  batchType     String          @default("NORMAL") @map("batch_type") @db.VarChar(16)
+  recurringScheduleId String?   @map("recurring_schedule_id") @db.VarChar(191)
+  recurrenceDate DateTime?      @map("recurrence_date") @db.Date
   totalAmount   Decimal         @default(0.000000000000000000000000000000)
   importFileUrl String?
   createdById   String
   createdAt     DateTime        @default(now())
   updatedAt     DateTime        @updatedAt
   createdBy     User            @relation("CashbookBatchCreatedBy", fields: [createdById], references: [id])
+  recurringSchedule RecurringCashbookBatchSchedule? @relation(fields: [recurringScheduleId], references: [id], onDelete: SetNull)
   transactions  CashbookEntry[]
+  /// Preparer asked for approval (no journal exists yet); cleared on approval or return
+  approvalRequestedAt   DateTime?
+  approvalRequestedById String?   @db.VarChar(191)
+  approvalRejectedNote  String?   @db.Text
+
+  @@index([approvalRequestedAt], map: "cashbook_batches_approval_requested_idx")
+  @@unique([recurringScheduleId, recurrenceDate], map: "cashbook_batches_schedule_date_uq")
+  @@index([recurringScheduleId], map: "cashbook_batches_recurring_schedule_id_idx")
 
   @@map("cashbook_batches")
+}
+
+/// Recurring cashbook batch template. Due occurrences create DRAFT batches with
+/// PENDING entries; posting remains a separate, explicit cashbook action.
+model RecurringCashbookBatchSchedule {
+  id          String    @id @default(cuid()) @db.VarChar(191)
+  name        String    @db.VarChar(191)
+  frequency   String    @db.VarChar(16) // MONTHLY | QUARTERLY | YEARLY
+  nextRunDate DateTime  @map("next_run_date") @db.Date
+  anchorDay   Int       @map("anchor_day")
+  endDate     DateTime? @map("end_date") @db.Date
+  linesJson   Json      @map("lines_json")
+  isActive    Boolean   @default(true) @map("is_active")
+  createdById String    @map("created_by_id") @db.VarChar(191)
+  createdAt   DateTime  @default(now()) @map("created_at") @db.DateTime(3)
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.DateTime(3)
+  createdBy   User      @relation("RecurringCashbookBatchScheduleCreator", fields: [createdById], references: [id])
+  batches     CashbookBatch[]
+
+  @@index([isActive, nextRunDate], map: "recurring_cashbook_batch_schedules_active_next_idx")
+  @@index([createdById], map: "recurring_cashbook_batch_schedules_created_by_id_idx")
+  @@map("recurring_cashbook_batch_schedules")
 }
 
 model CashbookExport {
@@ -9912,6 +10690,39 @@ model InvestmentDocumentLink {
   @@map("investment_document_links")
 }
 
+/// Staff Documents Vault folders. Documents are associated through InvestmentDocumentLink with DOCUMENT_FOLDER.
+model PortfolioDocumentVaultFolder {
+  id          String   @id @default(cuid())
+  name        String   @db.VarChar(191)
+  access      String   @default("Internal") @db.VarChar(32)
+  ownerUserId String   @map("owner_user_id") @db.VarChar(191)
+  createdById String   @map("created_by_id") @db.VarChar(191)
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  @@index([ownerUserId, createdAt], map: "portfolio_document_vault_folders_owner_created_idx")
+  @@map("portfolio_document_vault_folders")
+}
+
+/// Staff document request. OPEN requests are fulfilled by linking an InvestmentDocument and setting completedAt.
+model PortfolioDocumentVaultRequest {
+  id                  String    @id @default(cuid())
+  title               String    @db.VarChar(512)
+  ownerUserId         String    @map("owner_user_id") @db.VarChar(191)
+  dueDate             DateTime? @map("due_date") @db.Date
+  instructions        String?   @db.Text
+  status              String    @default("OPEN") @db.VarChar(24)
+  requestedById       String    @map("requested_by_id") @db.VarChar(191)
+  fulfilledDocumentId String?   @map("fulfilled_document_id") @db.VarChar(191)
+  createdAt           DateTime  @default(now()) @map("created_at")
+  completedAt         DateTime? @map("completed_at")
+
+  @@index([status, dueDate], map: "portfolio_document_vault_requests_status_due_idx")
+  @@index([ownerUserId, status], map: "portfolio_document_vault_requests_owner_status_idx")
+  @@index([fulfilledDocumentId], map: "portfolio_document_vault_requests_document_idx")
+  @@map("portfolio_document_vault_requests")
+}
+
 model InvestmentJob {
   id             String    @id @default(cuid())
   jobType        String    @map("job_type") @db.VarChar(64)
@@ -12434,6 +13245,7 @@ model SpCashMatchWeightPolicy {
 
 model SpCashClientAccount {
   id                          String    @id @default(cuid())
+  moduleContext               String    @default("SHARED") @map("module_context") @db.VarChar(32)
   tenantId                    String    @map("tenant_id")
   legalEntityId               String    @map("legal_entity_id")
   clientOrVehicleId           String    @map("client_or_vehicle_id")
@@ -12468,6 +13280,7 @@ model SpCashClientAccount {
   @@index([status], map: "sp_cash_client_accounts_status_idx")
   @@index([clientOrVehicleId], map: "sp_cash_client_accounts_client_vehicle_idx")
   @@index([tenantId], map: "sp_cash_client_accounts_tenant_idx")
+  @@index([moduleContext, portfolioId, status], map: "sp_cash_client_accounts_context_scope_idx")
   @@map("sp_cash_client_accounts")
 }
 
@@ -12543,6 +13356,7 @@ model SpCashReservation {
   requiredDate    DateTime? @map("required_date") @db.Date
   expiryDate      DateTime? @map("expiry_date") @db.Date
   purpose         String?   @db.VarChar(128)
+  beneficiary     String?   @db.VarChar(255)
   status          String    @default("OPEN") @db.VarChar(32)
   makerId         String?   @map("maker_id")
   checkerId       String?   @map("checker_id")
@@ -12968,6 +13782,8 @@ model SpCashBreakComment {
 /// (e.g. "Corporate Close", "Workshop ERP"), so this is its own catalog, not fund-domain data.
 model Project {
   id             String    @id @default(cuid())
+  /// Stable human-readable reference (PRJ-0001). Cashbook entries store this value in project_code.
+  code           String?   @unique @db.VarChar(32)
   name           String    @db.VarChar(255)
   clientName     String?   @map("client_name") @db.VarChar(255)
   projectType    String?   @map("project_type") @db.VarChar(64)
@@ -13092,6 +13908,8 @@ model PerformanceCorrectiveAction {
   /// relation scalar. The migration creates it.
   @@index([createdById], map: "performance_corrective_actions_created_by_idx")
   @@map("performance_corrective_actions")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_corrective_actions_tenant")
 }
 
 /// Status / progress history for a corrective action (created by run-performance-sweep-migration.ts).
@@ -13109,6 +13927,8 @@ model PerformanceCorrectiveActionEvent {
   @@index([actionId], map: "pca_events_action_idx")
   @@index([createdAt], map: "pca_events_created_idx")
   @@map("performance_corrective_action_events")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_corrective_action_events_tenant")
 }
 
 /// Performance module alert register. Table created by scripts/run-performance-alerts-migration.ts.
@@ -13145,6 +13965,8 @@ model PerformanceAlert {
   @@index([departmentId], map: "performance_alerts_department_idx")
   @@index([createdById], map: "performance_alerts_created_by_idx")
   @@map("performance_alerts")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_alerts_tenant")
 }
 
 /// Employee Scorecard workspace apparatus (notes / evidence / update history / publish events).
@@ -13178,6 +14000,8 @@ model PerformanceScorecardEntry {
   @@index([kind], map: "performance_scorecard_entries_kind_idx")
   @@index([actorId], map: "performance_scorecard_entries_actor_idx")
   @@map("performance_scorecard_entries")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_scorecard_entries_tenant")
 }
 
 /// Performance Document Vault (performance module "Documents"). Company-wide store - not scoped to
@@ -13218,6 +14042,8 @@ model PerformanceDocument {
   @@index([departmentId], map: "performance_documents_department_id_idx")
   @@index([uploadedById], map: "performance_documents_uploaded_by_id_idx")
   @@map("performance_documents")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_documents_tenant")
 }
 
 /// Performance module settings - organisation-wide key/value store. See
@@ -13236,6 +14062,8 @@ model PerformanceSetting {
 
   @@index([updatedById], map: "performance_settings_updated_by_idx")
   @@map("performance_settings")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_settings_tenant")
 }
 
 /// Every formal reopen of a sourcing event after its deadline (SRD §9 submission lock). Never deleted.
@@ -13333,6 +14161,21 @@ model RfqBidOpening {
   createdAt             DateTime @default(now()) @map("created_at")
 
   @@map("rfq_bid_openings")
+}
+
+/// Short-lived, single-use challenge for the controlled sealed-bid opening process.
+model RfqBidOpeningOtp {
+  id             String    @id @default(cuid())
+  rfqId          String    @map("rfq_id") @db.VarChar(191)
+  userId         String    @map("user_id") @db.VarChar(191)
+  codeSha256     String    @map("code_sha256") @db.Char(64)
+  expiresAt      DateTime  @map("expires_at")
+  failedAttempts Int       @default(0) @map("failed_attempts")
+  consumedAt     DateTime? @map("consumed_at")
+  createdAt      DateTime  @default(now()) @map("created_at")
+
+  @@index([rfqId, userId, createdAt], map: "rfq_bid_opening_otps_rfq_user_created_idx")
+  @@map("rfq_bid_opening_otps")
 }
 
 model RfqBidOpeningAttendee {
@@ -13518,6 +14361,7 @@ model PerformanceRisk {
   reviewFrequencyDays Int       @default(90) @map("review_frequency_days")
   nextReviewDate      DateTime? @map("next_review_date")
   lastReviewedAt      DateTime? @map("last_reviewed_at")
+  strategicThemeId    String?   @map("strategic_theme_id") @db.VarChar(191)
   createdById         String    @map("created_by_id")
   createdAt           DateTime  @default(now()) @map("created_at")
   updatedAt           DateTime  @updatedAt @map("updated_at")
@@ -13525,6 +14369,8 @@ model PerformanceRisk {
   @@index([status], map: "performance_risks_status_idx")
   @@index([ownerId], map: "performance_risks_owner_idx")
   @@map("performance_risks")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_risks_tenant")
 }
 
 model PerformanceRiskTreatment {
@@ -13543,6 +14389,8 @@ model PerformanceRiskTreatment {
   @@index([riskId], map: "performance_risk_treatments_risk_idx")
   @@index([status], map: "performance_risk_treatments_status_idx")
   @@map("performance_risk_treatments")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_risk_treatments_tenant")
 }
 
 model PerformanceRiskHistory {
@@ -13558,6 +14406,8 @@ model PerformanceRiskHistory {
 
   @@index([riskId], map: "performance_risk_history_risk_idx")
   @@map("performance_risk_history")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_risk_history_tenant")
 }
 
 /// Alert rules (created by run-performance-sweep-migration.ts, step S4).
@@ -13580,6 +14430,8 @@ model PerformanceAlertRule {
   updatedAt            DateTime @updatedAt @map("updated_at")
 
   @@map("performance_alert_rules")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_alert_rules_tenant")
 }
 
 model PerformanceAlertEvent {
@@ -13592,6 +14444,8 @@ model PerformanceAlertEvent {
 
   @@index([alertId], map: "performance_alert_events_alert_idx")
   @@map("performance_alert_events")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_alert_events_tenant")
 }
 
 /// Vault version history and event log (created by run-performance-sweep-migration.ts, step S5).
@@ -13610,6 +14464,8 @@ model PerformanceDocumentVersion {
 
   @@unique([documentId, versionNo], map: "performance_document_versions_doc_no_key")
   @@map("performance_document_versions")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_document_versions_tenant")
 }
 
 model PerformanceDocumentEvent {
@@ -13622,6 +14478,8 @@ model PerformanceDocumentEvent {
 
   @@index([documentId], map: "performance_document_events_doc_idx")
   @@map("performance_document_events")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_document_events_tenant")
 }
 
 /// Weight change proposals for the four BSC perspectives (created by run-performance-sweep-migration.ts, step S8).
@@ -13640,6 +14498,8 @@ model PerformancePillarProposal {
 
   @@index([status], map: "performance_pillar_proposals_status_idx")
   @@map("performance_pillar_proposals")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_pillar_proposals_tenant")
 }
 
 /// Contract sign-off per version and event log (created by run-performance-sweep-migration.ts, step S9).
@@ -13654,6 +14514,8 @@ model PerformanceContractSignature {
 
   @@index([contractId], map: "performance_contract_signatures_contract_idx")
   @@map("performance_contract_signatures")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_contract_signatures_tenant")
 }
 
 model PerformanceContractEvent {
@@ -13666,6 +14528,8 @@ model PerformanceContractEvent {
 
   @@index([contractId], map: "performance_contract_events_contract_idx")
   @@map("performance_contract_events")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_contract_events_tenant")
 }
 
 /// Reports, runs, schedules and compliance controls (created by run-performance-sweep-migration.ts, step S12).
@@ -13685,6 +14549,8 @@ model PerformanceReportDefinition {
   updatedAt   DateTime @updatedAt @map("updated_at")
 
   @@map("performance_report_definitions")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_report_definitions_tenant")
 }
 
 model PerformanceReportRun {
@@ -13706,6 +14572,8 @@ model PerformanceReportRun {
   @@index([definitionId], map: "performance_report_runs_definition_idx")
   @@index([generatedAt], map: "performance_report_runs_generated_idx")
   @@map("performance_report_runs")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_report_runs_tenant")
 }
 
 model PerformanceReportSchedule {
@@ -13721,6 +14589,8 @@ model PerformanceReportSchedule {
 
   @@index([isActive, nextRunAt], map: "performance_report_schedules_due_idx")
   @@map("performance_report_schedules")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_report_schedules_tenant")
 }
 
 model PerformanceComplianceControl {
@@ -13735,6 +14605,8 @@ model PerformanceComplianceControl {
   createdAt   DateTime @default(now()) @map("created_at")
 
   @@map("performance_compliance_controls")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_compliance_controls_tenant")
 }
 
 model PerformanceComplianceTest {
@@ -13748,6 +14620,8 @@ model PerformanceComplianceTest {
 
   @@index([controlId], map: "performance_compliance_tests_control_idx")
   @@map("performance_compliance_tests")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_compliance_tests_tenant")
 }
 
 /// Strategy hub records (created by run-performance-sweep-migration.ts, step S13).
@@ -13764,6 +14638,8 @@ model PerformanceStrategyReview {
   createdAt    DateTime  @default(now()) @map("created_at")
 
   @@map("performance_strategy_reviews")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_strategy_reviews_tenant")
 }
 
 model PerformanceStrategyDecision {
@@ -13780,9 +14656,12 @@ model PerformanceStrategyDecision {
   decidedAt    DateTime? @map("decided_at")
   decisionNote String?   @map("decision_note") @db.Text
   createdAt    DateTime  @default(now()) @map("created_at")
+  strategyId   String?   @map("strategy_id") @db.VarChar(191)
 
   @@index([status], map: "performance_strategy_decisions_status_idx")
   @@map("performance_strategy_decisions")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_strategy_decisions_tenant")
 }
 
 model PerformanceStrategyAssumption {
@@ -13794,8 +14673,45 @@ model PerformanceStrategyAssumption {
   evidence    String?   @db.VarChar(1000)
   createdById String?   @map("created_by_id")
   createdAt   DateTime  @default(now()) @map("created_at")
+  strategyId  String?   @map("strategy_id") @db.VarChar(191)
 
   @@map("performance_strategy_assumptions")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_strategy_assumptions_tenant")
+}
+
+/// Per-user restriction of Accounting data to specific entities. No rows for a user = unrestricted (today's behaviour).
+model AccountingEntityAccess {
+  id               String   @id @default(cuid())
+  userId           String   @map("user_id") @db.VarChar(191)
+  forecastEntityId String   @map("forecast_entity_id") @db.VarChar(191)
+  grantedById      String?  @map("granted_by_id") @db.VarChar(191)
+  createdAt        DateTime @default(now()) @map("created_at")
+
+  @@unique([userId, forecastEntityId], map: "accounting_entity_access_user_entity_key")
+  @@index([forecastEntityId], map: "accounting_entity_access_entity_idx")
+  @@map("accounting_entity_access")
+}
+
+
+/// Early-payment (settlement) discount terms for supplier bills, e.g. 2/10 net 30. One row per scope.
+model SettlementDiscountPolicy {
+  id                String   @id @default(cuid())
+  /// SUPPLIER_BILL (discount received) or SALES_INVOICE (discount allowed to customers).
+  scope             String   @unique @db.VarChar(32)
+  enabled           Boolean  @default(false)
+  discountPercent   Decimal  @default(0.0000) @map("discount_percent") @db.Decimal(7, 4)
+  discountDays      Int      @default(10) @map("discount_days")
+  netDays           Int      @default(30) @map("net_days")
+  /// Income (Discount Received) account the net discount is credited to.
+  discountAccountId String?  @map("discount_account_id") @db.VarChar(191)
+  /// When the bill carries VAT, the VAT share of the discount reverses input VAT instead of being income.
+  vatAdjust         Boolean  @default(true) @map("vat_adjust")
+  updatedById       String?  @map("updated_by_id") @db.VarChar(191)
+  createdAt         DateTime @default(now()) @map("created_at")
+  updatedAt         DateTime @updatedAt @map("updated_at")
+
+  @@map("settlement_discount_policies")
 }
 
 /// UAT PM-09-003/004: employee dispute of a finalised rating. Accessed through raw SQL in PerformanceReviewDisputeService.
@@ -13813,12 +14729,16 @@ model PerformanceReviewDispute {
   decisionNote   String?   @db.Text
   decidedById    String?
   decidedAt      DateTime?
+  assignedHrId   String?
   createdAt      DateTime  @default(now())
   updatedAt      DateTime  @updatedAt
 
   @@index([reviewId])
   @@index([status])
+  @@index([assignedHrId], map: "idx_performance_review_disputes_assigned_hr")
   @@map("performance_review_disputes")
+  tenantId String @default("QA-01") @map("tenant_id") @db.VarChar(32)
+  @@index([tenantId], map: "idx_performance_review_disputes_tenant")
 }
 
 /// UAT PAY-RPT-007: departments a user may see in generated Payroll reports. Accessed through raw SQL.
@@ -13832,4 +14752,1218 @@ model PayrollReportDepartmentScope {
   @@unique([userId, departmentName], map: "payroll_report_department_scopes_user_dept")
   @@index([userId], map: "payroll_report_department_scopes_user")
   @@map("payroll_report_department_scopes")
+}
+
+model EventOpenInvitationLink {
+  id                  String                        @id @default(cuid())
+  eventId             String
+  tokenHash           String                        @unique @db.VarChar(64)
+  tokenCiphertext     String                        @db.Text
+  label               String                        @db.VarChar(120)
+  maxRegistrations    Int?
+  expiresAt           DateTime?
+  requireHostApproval Boolean                       @default(false)
+  defaultCategory     String?                       @db.VarChar(64)
+  status              String                        @default("ACTIVE") @db.VarChar(16)
+  opens               Int                           @default(0)
+  createdBy           String?
+  createdAt           DateTime                      @default(now())
+  updatedAt           DateTime                      @updatedAt
+  event               Event                         @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  guests              EventGuest[]
+  sessions            EventGuestSession[]
+  responses           EventOpenInvitationResponse[]
+
+  @@index([eventId, status])
+  @@index([expiresAt])
+  @@map("event_open_invitation_links")
+}
+
+model EventGuestSession {
+  id         String                  @id @default(cuid())
+  eventId    String
+  guestId    String
+  openLinkId String
+  tokenHash  String                  @unique @db.VarChar(64)
+  issuedAt   DateTime                @default(now())
+  expiresAt  DateTime
+  lastUsedAt DateTime?
+  revokedAt  DateTime?
+  event      Event                   @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  guest      EventGuest              @relation(fields: [guestId], references: [id], onDelete: Cascade)
+  openLink   EventOpenInvitationLink @relation(fields: [openLinkId], references: [id], onDelete: Cascade)
+
+  @@index([eventId, guestId, expiresAt])
+  @@index([openLinkId])
+  @@map("event_guest_sessions")
+}
+
+model EventOpenInvitationResponse {
+  id          String                  @id @default(cuid())
+  openLinkId  String
+  visitorHash String                  @db.VarChar(64)
+  status      String                  @default("DECLINED") @db.VarChar(16)
+  reason      String?                 @db.VarChar(500)
+  createdAt   DateTime                @default(now())
+  updatedAt   DateTime                @updatedAt
+  openLink    EventOpenInvitationLink @relation(fields: [openLinkId], references: [id], onDelete: Cascade)
+
+  @@unique([openLinkId, visitorHash])
+  @@index([openLinkId, status])
+  @@map("event_open_invitation_responses")
+}
+
+model EventGuestConsent {
+  id                      String     @id @default(cuid())
+  eventId                 String
+  guestId                 String
+  communicationConsent    Boolean
+  photoConsent            Boolean
+  faceMatchingConsent     Boolean    @default(false)
+  preferredContactChannel String?    @db.VarChar(32)
+  source                  String     @default("GUEST_PORTAL") @db.VarChar(32)
+  wordingVersion          String     @default("events-privacy-v1") @db.VarChar(64)
+  createdAt               DateTime   @default(now())
+  event                   Event      @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  guest                   EventGuest @relation(fields: [guestId], references: [id], onDelete: Cascade)
+
+  @@index([eventId, createdAt])
+  @@index([guestId, createdAt])
+  @@map("event_guest_consents")
+}
+
+model EventTable {
+  id               String              @id @default(cuid())
+  eventId          String
+  name             String
+  section          String?
+  capacity         Int
+  vipOnly          Boolean             @default(false)
+  reservedForGroup String?
+  isAccessible     Boolean             @default(false)
+  createdAt        DateTime            @default(now())
+  updatedAt        DateTime            @updatedAt
+  event            Event               @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  seats            EventSeat[]
+  surprise         EventTableSurprise?
+
+  @@unique([eventId, name])
+  @@index([eventId])
+  @@map("event_tables")
+}
+
+model EventSeat {
+  id         String      @id @default(cuid())
+  eventId    String
+  tableId    String
+  seatNumber Int
+  guestId    String?     @unique
+  assignedAt DateTime?
+  createdAt  DateTime    @default(now())
+  updatedAt  DateTime    @updatedAt
+  event      Event       @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  table      EventTable  @relation(fields: [tableId], references: [id], onDelete: Cascade)
+  guest      EventGuest? @relation(fields: [guestId], references: [id], onDelete: SetNull)
+
+  @@unique([tableId, seatNumber])
+  @@index([eventId, tableId])
+  @@map("event_seats")
+}
+
+model EventSeatingAudit {
+  id         String                     @id @default(cuid())
+  eventId    String
+  guestId    String
+  action     String
+  fromSeatId String?
+  toSeatId   String?
+  reason     String?                    @db.Text
+  actorId    String
+  createdAt  DateTime                   @default(now())
+  event      Event                      @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  guest      EventGuest                 @relation(fields: [guestId], references: [id], onDelete: Cascade)
+  actor      User                       @relation("EventSeatingAuditActor", fields: [actorId], references: [id])
+  messages   EventSeatingMessageQueue[]
+
+  @@index([eventId, createdAt])
+  @@index([guestId, createdAt])
+  @@map("event_seating_audits")
+}
+
+model EventSeatingMessageQueue {
+  id             String            @id @default(cuid())
+  eventId        String
+  guestId        String
+  seatingAuditId String            @unique
+  messageType    String            @default("SEATING_CONFIRMATION") @db.VarChar(48)
+  channel        String?           @db.VarChar(32)
+  status         String            @db.VarChar(32)
+  provider       String?           @db.VarChar(32)
+  statusReason   String?           @db.Text
+  createdAt      DateTime          @default(now())
+  updatedAt      DateTime          @updatedAt
+  event          Event             @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  guest          EventGuest        @relation(fields: [guestId], references: [id], onDelete: Cascade)
+  seatingAudit   EventSeatingAudit @relation(fields: [seatingAuditId], references: [id], onDelete: Cascade)
+
+  @@index([eventId, status, createdAt])
+  @@index([guestId, createdAt])
+  @@map("event_seating_message_queue")
+}
+
+model EventProgrammeItem {
+  id          String    @id @default(cuid())
+  eventId     String
+  title       String    @db.VarChar(150)
+  description String?   @db.Text
+  category    String    @default("SESSION") @db.VarChar(32)
+  speaker     String?   @db.VarChar(150)
+  startsAt    DateTime
+  endsAt      DateTime?
+  location    String?   @db.VarChar(255)
+  sortOrder   Int       @default(0)
+  isPublished Boolean   @default(false)
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  event       Event     @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  @@index([eventId, isPublished, startsAt])
+  @@map("event_programme_items")
+}
+
+model EventCommunicationTemplate {
+  id              String                       @id @default(cuid())
+  eventId         String
+  messageType     String                       @db.VarChar(48)
+  channel         String                       @db.VarChar(32)
+  subject         String                       @db.VarChar(255)
+  body            String                       @db.Text
+  imageData       String?                      @map("image_data") @db.LongText
+  imageType       String?                      @map("image_type") @db.VarChar(32)
+  imageName       String?                      @map("image_name") @db.VarChar(255)
+  useCustomImage  Boolean                      @default(false) @map("use_custom_image")
+  approvalStatus  String                       @default("APPROVED") @db.VarChar(32)
+  approvedById    String?
+  approvedAt      DateTime?
+  rejectionReason String?                      @db.Text
+  updatedById     String
+  createdAt       DateTime                     @default(now())
+  updatedAt       DateTime                     @updatedAt
+  event           Event                        @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  campaigns       EventCommunicationCampaign[]
+
+  @@unique([eventId, messageType, channel])
+  @@index([eventId, updatedAt])
+  @@map("event_communication_templates")
+}
+
+/// Independent reusable templates shown in the Communications Centre library.
+/// Legacy message-type defaults remain in EventCommunicationTemplate.
+model EventCommunicationLibraryTemplate {
+  id              String                       @id @default(cuid())
+  eventId         String
+  name            String                       @db.VarChar(191)
+  messageType     String                       @db.VarChar(48)
+  channel         String                       @db.VarChar(32)
+  subject         String                       @db.VarChar(255)
+  body            String                       @db.Text
+  status          String                       @default("DRAFT") @db.VarChar(32)
+  createdById     String
+  updatedById     String
+  submittedAt     DateTime?
+  approvedById    String?
+  approvedAt      DateTime?
+  rejectionReason String?                      @db.Text
+  createdAt       DateTime                     @default(now())
+  updatedAt       DateTime                     @updatedAt
+  event           Event                        @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  campaigns       EventCommunicationCampaign[]
+
+  @@index([eventId, status, updatedAt], map: "eclt_event_status_updated_idx")
+  @@index([eventId, channel, status], map: "eclt_event_channel_status_idx")
+  @@map("event_communication_library_templates")
+}
+
+/// Per-event operational communication settings. Consent and approval must stay enabled.
+model EventCommunicationSettings {
+  id                     String   @id @default(cuid())
+  eventId                String   @unique
+  guestChannelPreference Boolean  @default(true)
+  optInVerification      Boolean  @default(true)
+  retryOnDeliveryFailure Boolean  @default(true)
+  templateApproval       Boolean  @default(true)
+  updatedById            String?
+  createdAt              DateTime @default(now())
+  updatedAt              DateTime @updatedAt
+  event                  Event    @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  @@map("event_communication_settings")
+}
+
+model EventCommunicationCampaign {
+  id                String                             @id @default(cuid())
+  eventId           String
+  templateId        String?
+  libraryTemplateId String?
+  campaignGroupId   String?                            @db.VarChar(191)
+  name              String?                            @db.VarChar(255)
+  audienceCode      String?                            @db.VarChar(32)
+  audienceGuestIds  Json?
+  approvalStatus    String                             @default("NOT_REQUIRED") @db.VarChar(32)
+  approvedById      String?
+  approvedAt        DateTime?
+  rejectionReason   String?                            @db.Text
+  messageType       String                             @db.VarChar(48)
+  channel           String                             @db.VarChar(32)
+  subject           String                             @db.VarChar(255)
+  body              String                             @db.Text
+  imageData         String?                            @map("image_data") @db.LongText
+  imageType         String?                            @map("image_type") @db.VarChar(32)
+  imageName         String?                            @map("image_name") @db.VarChar(255)
+  scheduledAt       DateTime
+  status            String                             @db.VarChar(32)
+  provider          String?                            @db.VarChar(32)
+  statusReason      String?                            @db.Text
+  createdById       String
+  createdAt         DateTime                           @default(now())
+  updatedAt         DateTime                           @updatedAt
+  event             Event                              @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  template          EventCommunicationTemplate?        @relation(fields: [templateId], references: [id], onDelete: SetNull)
+  libraryTemplate   EventCommunicationLibraryTemplate? @relation(fields: [libraryTemplateId], references: [id], onDelete: SetNull)
+  deliveries        EventCommunicationDelivery[]
+
+  @@index([eventId, status, scheduledAt])
+  @@index([templateId])
+  @@index([libraryTemplateId])
+  @@index([campaignGroupId, createdAt])
+  @@index([eventId, approvalStatus, createdAt], map: "ecc_event_approval_created_idx")
+  @@map("event_communication_campaigns")
+}
+
+model EventCommunicationDelivery {
+  id             String                     @id @default(cuid())
+  campaignId     String
+  guestId        String
+  channel        String                     @db.VarChar(32)
+  recipientEmail String?                    @db.VarChar(255)
+  recipientPhone String?                    @db.VarChar(40)
+  status         String                     @db.VarChar(32)
+  provider       String?                    @db.VarChar(32)
+  statusReason   String?                    @db.Text
+  error          String?                    @db.Text
+  attemptCount   Int                        @default(0) @map("attempt_count")
+  nextAttemptAt  DateTime?                  @map("next_attempt_at")
+  scheduledAt    DateTime
+  sentAt         DateTime?
+  deliveredAt    DateTime?
+  failedAt       DateTime?
+  openedAt       DateTime?
+  clickedAt      DateTime?
+  createdAt      DateTime                   @default(now())
+  updatedAt      DateTime                   @updatedAt
+  campaign       EventCommunicationCampaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  guest          EventGuest                 @relation(fields: [guestId], references: [id], onDelete: Cascade)
+
+  @@unique([campaignId, guestId])
+  @@index([campaignId, status])
+  @@index([status, nextAttemptAt])
+  @@index([guestId, createdAt])
+  @@map("event_communication_deliveries")
+}
+
+model EventTriviaQuestion {
+  id              String              @id @default(cuid())
+  eventId         String
+  gameType        String              @default("TRIVIA") @db.VarChar(24)
+  category        String              @db.VarChar(24)
+  prompt          String              @db.Text
+  choices         Json
+  correctChoice   Int
+  difficulty      String              @default("MEDIUM") @db.VarChar(16)
+  points          Int                 @default(100)
+  durationSeconds Int                 @default(20)
+  sortOrder       Int                 @default(0)
+  isActive        Boolean             @default(true)
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
+  event           Event               @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  answers         EventTriviaAnswer[]
+
+  @@index([eventId, gameType, isActive, category, sortOrder])
+  @@map("event_trivia_questions")
+}
+
+model EventTriviaSession {
+  id                   String                    @id @default(cuid())
+  eventId              String
+  gameType             String                    @default("TRIVIA") @db.VarChar(24)
+  mode                 String                    @default("PHONE") @db.VarChar(24)
+  eligibleRule         String                    @default("ACCEPTED") @db.VarChar(24)
+  displayToken         String                    @unique
+  status               String                    @default("LOBBY") @db.VarChar(24)
+  category             String?                   @db.VarChar(24)
+  currentQuestionId    String?
+  questionStartedAt    DateTime?
+  questionEndsAt       DateTime?
+  autoAdvance          Boolean                   @default(false)
+  revealEndsAt         DateTime?
+  pausedPhase          String?                   @db.VarChar(24)
+  presentedQuestionIds Json?
+  createdById          String
+  createdAt            DateTime                  @default(now())
+  updatedAt            DateTime                  @updatedAt
+  event                Event                     @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  answers              EventTriviaAnswer[]
+  categoryVotes        EventTriviaCategoryVote[]
+
+  @@index([eventId, status, createdAt])
+  @@index([autoAdvance, status])
+  @@map("event_trivia_sessions")
+}
+
+model EventTriviaCategoryVote {
+  id         String             @id @default(cuid())
+  sessionId  String
+  guestId    String
+  category   String             @db.VarChar(24)
+  selectedAt DateTime           @default(now())
+  session    EventTriviaSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  guest      EventGuest         @relation(fields: [guestId], references: [id], onDelete: Cascade)
+
+  @@unique([sessionId, guestId])
+  @@index([sessionId, category, selectedAt])
+  @@map("event_trivia_category_votes")
+}
+
+model EventTriviaAnswer {
+  id          String              @id @default(cuid())
+  sessionId   String
+  questionId  String
+  guestId     String
+  choiceIndex Int
+  isCorrect   Boolean             @default(false)
+  points      Int                 @default(0)
+  answeredAt  DateTime            @default(now())
+  session     EventTriviaSession  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  question    EventTriviaQuestion @relation(fields: [questionId], references: [id], onDelete: Cascade)
+  guest       EventGuest          @relation(fields: [guestId], references: [id], onDelete: Cascade)
+
+  @@unique([sessionId, questionId, guestId])
+  @@index([sessionId, questionId, answeredAt])
+  @@index([guestId, answeredAt])
+  @@map("event_trivia_answers")
+}
+
+model EventWheelPrize {
+  id                String           @id @default(cuid())
+  eventId           String
+  name              String           @db.VarChar(120)
+  description       String?          @db.Text
+  quantity          Int
+  remainingQuantity Int
+  isActive          Boolean          @default(true)
+  createdById       String
+  createdAt         DateTime         @default(now())
+  updatedAt         DateTime         @updatedAt
+  event             Event            @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  draws             EventWheelDraw[]
+
+  @@index([eventId, isActive, remainingQuantity])
+  @@map("event_wheel_prizes")
+}
+
+model EventWheelSession {
+  id               String              @id @default(cuid())
+  eventId          String
+  activeEventId    String?             @unique
+  displayToken     String              @unique
+  status           String              @default("OPEN") @db.VarChar(16)
+  drawCount        Int                 @default(0)
+  serverSeed       String              @db.VarChar(64)
+  seedCommitment   String              @db.VarChar(64)
+  eligibleRule     String              @default("CHECKED_IN") @db.VarChar(24)
+  repeatWinnerRule String              @default("ONCE_PER_SESSION") @db.VarChar(24)
+  tableSurpriseId  String?
+  createdById      String
+  createdAt        DateTime            @default(now())
+  completedAt      DateTime?
+  event            Event               @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  tableSurprise    EventTableSurprise? @relation(fields: [tableSurpriseId], references: [id], onDelete: SetNull)
+  draws            EventWheelDraw[]
+
+  @@index([eventId, status, createdAt])
+  @@map("event_wheel_sessions")
+}
+
+model EventWheelDraw {
+  id                String                @id @default(cuid())
+  eventId           String
+  sessionId         String
+  prizeId           String
+  guestId           String
+  winnerName        String                @db.VarChar(255)
+  prizeName         String                @db.VarChar(120)
+  drawNumber        Int
+  eligibleGuestIds  Json
+  prizeSegments     Json
+  winnerIndex       Int
+  prizeSegmentIndex Int
+  prizeUnitIndex    Int
+  winnerCounter     Int
+  prizeCounter      Int
+  winnerDigest      String                @db.VarChar(64)
+  prizeDigest       String                @db.VarChar(64)
+  seedCommitment    String                @db.VarChar(64)
+  createdAt         DateTime              @default(now())
+  event             Event                 @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  session           EventWheelSession     @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  prize             EventWheelPrize       @relation(fields: [prizeId], references: [id], onDelete: Restrict)
+  guest             EventGuest            @relation(fields: [guestId], references: [id], onDelete: Cascade)
+  redemption        EventWheelRedemption?
+
+  @@unique([sessionId, drawNumber])
+  @@unique([sessionId, guestId])
+  @@index([eventId, createdAt])
+  @@index([guestId, createdAt])
+  @@index([prizeId, createdAt])
+  @@map("event_wheel_draws")
+}
+
+model EventWheelRedemption {
+  id           String         @id @default(cuid())
+  drawId       String         @unique
+  redeemedById String
+  redeemedAt   DateTime       @default(now())
+  draw         EventWheelDraw @relation(fields: [drawId], references: [id], onDelete: Cascade)
+
+  @@index([redeemedById, redeemedAt])
+  @@map("event_wheel_redemptions")
+}
+
+model EventTableSurprise {
+  id                String                    @id @default(cuid())
+  eventId           String
+  tableId           String                    @unique
+  qrToken           String                    @unique @db.VarChar(64)
+  title             String                    @db.VarChar(150)
+  surpriseType      String                    @db.VarChar(32)
+  audience          String                    @default("ALL") @db.VarChar(96)
+  message           String                    @db.Text
+  quantity          Int?
+  remainingQuantity Int?
+  isActive          Boolean                   @default(false)
+  createdById       String
+  createdAt         DateTime                  @default(now())
+  updatedAt         DateTime                  @updatedAt
+  event             Event                     @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  table             EventTable                @relation(fields: [tableId], references: [id], onDelete: Cascade)
+  scans             EventTableSurpriseScan[]
+  claims            EventTableSurpriseClaim[]
+  wheelSessions     EventWheelSession[]
+
+  @@index([eventId, isActive])
+  @@map("event_table_surprises")
+}
+
+model EventTableSurpriseScan {
+  id         String             @id @default(cuid())
+  eventId    String
+  surpriseId String
+  guestId    String?
+  scannedAt  DateTime           @default(now())
+  event      Event              @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  surprise   EventTableSurprise @relation(fields: [surpriseId], references: [id], onDelete: Cascade)
+  guest      EventGuest?        @relation(fields: [guestId], references: [id], onDelete: SetNull)
+
+  @@index([eventId, scannedAt])
+  @@index([surpriseId, scannedAt])
+  @@index([guestId, scannedAt])
+  @@map("event_table_surprise_scans")
+}
+
+model EventTableSurpriseClaim {
+  id             String             @id @default(cuid())
+  eventId        String
+  surpriseId     String
+  guestId        String
+  redemptionCode String?            @unique @db.VarChar(36)
+  status         String             @default("CLAIMED") @db.VarChar(24)
+  claimedAt      DateTime           @default(now())
+  redeemedAt     DateTime?
+  redeemedById   String?
+  event          Event              @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  surprise       EventTableSurprise @relation(fields: [surpriseId], references: [id], onDelete: Cascade)
+  guest          EventGuest         @relation(fields: [guestId], references: [id], onDelete: Cascade)
+
+  @@unique([surpriseId, guestId])
+  @@index([eventId, status, claimedAt])
+  @@index([surpriseId, status])
+  @@map("event_table_surprise_claims")
+}
+
+model EventPurchaseOrderLink {
+  id              String        @id @default(cuid())
+  eventId         String
+  purchaseOrderId String        @unique
+  linkedById      String
+  linkedAt        DateTime      @default(now())
+  event           Event         @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  purchaseOrder   PurchaseOrder @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
+
+  @@index([eventId, linkedAt], map: "event_po_links_event_time_idx")
+  @@map("event_purchase_order_links")
+}
+
+model EventTaskLink {
+  id         String   @id @default(cuid())
+  eventId    String
+  taskId     String
+  workstream String   @db.VarChar(24)
+  linkedById String
+  linkedAt   DateTime @default(now())
+  event      Event    @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  task       Task     @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@unique([eventId, taskId], map: "event_task_links_event_task_key")
+  @@index([eventId, workstream], map: "event_task_links_event_workstream_idx")
+  @@map("event_task_links")
+}
+
+model EventGuestPhotoReference {
+  id          String            @id @default(cuid())
+  eventId     String
+  guestId     String            @unique
+  storageKey  String            @unique @db.VarChar(255)
+  contentType String            @db.VarChar(64)
+  sha256      String            @db.Char(64)
+  sizeBytes   Int
+  uploadedAt  DateTime          @default(now())
+  event       Event             @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  guest       EventGuest        @relation(fields: [guestId], references: [id], onDelete: Cascade)
+  matches     EventPhotoMatch[]
+
+  @@index([eventId, uploadedAt])
+  @@map("event_guest_photo_references")
+}
+
+model EventPhotoAsset {
+  id                 String                @id @default(cuid())
+  eventId            String
+  storageKey         String                @unique @db.VarChar(255)
+  originalFileName   String                @db.VarChar(255)
+  contentType        String                @db.VarChar(64)
+  sha256             String                @db.Char(64)
+  sizeBytes          Int
+  uploadedById       String
+  isActive           Boolean               @default(true)
+  faceDetections     Json?                 @map("face_detections")
+  processingStatus   String                @default("COMPLETED") @map("processing_status") @db.VarChar(20)
+  processingAttempts Int                   @default(0) @map("processing_attempts")
+  processingError    String?               @map("processing_error") @db.VarChar(500)
+  processedAt        DateTime?             @map("processed_at")
+  uploadedAt         DateTime              @default(now())
+  event              Event                 @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  matches            EventPhotoMatch[]
+  aiAttempts         EventPhotoAiAttempt[]
+
+  @@index([eventId, isActive, uploadedAt])
+  @@index([processingStatus, uploadedAt], map: "event_photo_assets_processing_status_uploaded_at_idx")
+  @@map("event_photo_assets")
+}
+
+model EventPhotoAiAttempt {
+  id           String          @id @default(cuid())
+  eventId      String
+  guestId      String
+  photoAssetId String
+  model        String          @db.VarChar(80)
+  status       String          @default("STARTED") @db.VarChar(20)
+  attemptedAt  DateTime        @default(now())
+  completedAt  DateTime?
+  inputTokens  Int?
+  outputTokens Int?
+  event        Event           @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  guest        EventGuest      @relation(fields: [guestId], references: [id], onDelete: Cascade)
+  photoAsset   EventPhotoAsset @relation(fields: [photoAssetId], references: [id], onDelete: Cascade)
+
+  @@index([eventId, attemptedAt], map: "event_photo_ai_attempts_event_time_idx")
+  @@index([guestId, attemptedAt], map: "event_photo_ai_attempts_guest_time_idx")
+  @@map("event_photo_ai_attempts")
+}
+
+model EventPhotoMatch {
+  id           String                    @id @default(cuid())
+  eventId      String
+  guestId      String
+  referenceId  String?
+  photoAssetId String
+  matcherType  String                    @default("OPENAI_VISION") @db.VarChar(24)
+  matcherModel String?                   @db.VarChar(80)
+  score        Int?
+  rationale    String?                   @db.VarChar(500)
+  status       String                    @default("PENDING_REVIEW") @db.VarChar(24)
+  reviewedById String?
+  reviewedAt   DateTime?
+  createdAt    DateTime                  @default(now())
+  updatedAt    DateTime                  @updatedAt
+  event        Event                     @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  guest        EventGuest                @relation(fields: [guestId], references: [id], onDelete: Cascade)
+  reference    EventGuestPhotoReference? @relation(fields: [referenceId], references: [id], onDelete: SetNull)
+  photoAsset   EventPhotoAsset           @relation(fields: [photoAssetId], references: [id], onDelete: Cascade)
+  galleryItems EventPhotoGalleryItem[]
+
+  @@unique([guestId, photoAssetId])
+  @@index([eventId, status, createdAt])
+  @@index([guestId, status, createdAt])
+  @@map("event_photo_matches")
+}
+
+model EventPhotoGallery {
+  id          String                  @id @default(cuid())
+  eventId     String
+  guestId     String
+  tokenHash   String                  @unique @db.Char(64)
+  expiresAt   DateTime
+  revokedAt   DateTime?
+  grantedById String
+  createdAt   DateTime                @default(now())
+  event       Event                   @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  guest       EventGuest              @relation(fields: [guestId], references: [id], onDelete: Cascade)
+  items       EventPhotoGalleryItem[]
+
+  @@index([eventId, guestId, expiresAt])
+  @@map("event_photo_galleries")
+}
+
+model EventPhotoGalleryItem {
+  id        String            @id @default(cuid())
+  galleryId String
+  matchId   String
+  addedAt   DateTime          @default(now())
+  gallery   EventPhotoGallery @relation(fields: [galleryId], references: [id], onDelete: Cascade)
+  match     EventPhotoMatch   @relation(fields: [matchId], references: [id], onDelete: Cascade)
+
+  @@unique([galleryId, matchId])
+  @@index([matchId])
+  @@map("event_photo_gallery_items")
+}
+
+// Error log (platform-wide, first consumer: Events). One row per recorded occurrence, grouped by fingerprint.
+model AppErrorGroup {
+  fingerprint  String    @id @db.VarChar(40)
+  source       String    @db.VarChar(12)
+  module       String    @db.VarChar(40)
+  kind         String    @db.VarChar(24)
+  status       Int?
+  method       String?   @db.VarChar(10)
+  routePattern String?   @db.VarChar(255)
+  title        String    @db.VarChar(300)
+  firstSeenAt  DateTime  @default(now())
+  lastSeenAt   DateTime  @default(now())
+  occurrences  Int       @default(1)
+  suppressed   Int       @default(0)
+  lastLogId    String?   @db.VarChar(40)
+  lastUserId   String?   @db.VarChar(40)
+  lastEventId  String?   @db.VarChar(40)
+  lastRelease  String?   @db.VarChar(40)
+  resolvedAt   DateTime?
+  resolvedBy   String?   @db.VarChar(40)
+
+  @@index([lastSeenAt])
+  @@index([module, lastSeenAt])
+  @@index([source, lastSeenAt])
+  @@index([status, lastSeenAt])
+  @@map("app_error_groups")
+}
+
+model AppErrorLog {
+  id           String   @id @default(cuid())
+  fingerprint  String   @db.VarChar(40)
+  requestId    String?  @db.VarChar(64)
+  source       String   @db.VarChar(12)
+  level        String   @db.VarChar(8)
+  module       String   @db.VarChar(40)
+  kind         String   @db.VarChar(24)
+  eventId      String?  @db.VarChar(40)
+  userId       String?  @db.VarChar(40)
+  userKind     String   @db.VarChar(8)
+  guestRef     String?  @db.VarChar(40)
+  method       String?  @db.VarChar(10)
+  path         String?  @db.VarChar(500)
+  routePattern String?  @db.VarChar(255)
+  pageUrl      String?  @db.VarChar(500)
+  status       Int?
+  durationMs   Int?
+  action       String?  @db.VarChar(300)
+  message      String   @db.VarChar(1000)
+  errorName    String?  @db.VarChar(120)
+  stack        String?  @db.Text
+  request      Json?
+  response     Json?
+  breadcrumbs  Json?
+  device       Json?
+  userAgent    String?  @db.VarChar(300)
+  release      String?  @db.VarChar(40)
+  ipHash       String?  @db.VarChar(16)
+  createdAt    DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([fingerprint, createdAt])
+  @@index([source, createdAt])
+  @@index([module, createdAt])
+  @@index([status, createdAt])
+  @@index([userId, createdAt])
+  @@index([eventId, createdAt])
+  @@index([requestId])
+  @@map("app_error_logs")
+}
+
+// Event Planning workspace: budget, suppliers, approvals and collaborative action cards
+// (SRD Addendum 1.2, COL-01..30). Every row carries eventId and every query is scoped by it.
+model EventPlanMember {
+  id          String    @id @default(cuid())
+  eventId     String
+  userId      String?
+  displayName String    @db.VarChar(120)
+  initials    String    @db.VarChar(4)
+  role        String    @db.VarChar(60)
+  isOwner     Boolean   @default(false)
+  isSample    Boolean   @default(false)
+  createdAt   DateTime  @default(now())
+  removedAt   DateTime? @db.DateTime(3)
+  removedById String?
+
+  @@unique([eventId, userId], map: "event_plan_members_event_user_key")
+  @@index([eventId])
+  @@map("event_plan_members")
+}
+
+model EventPlanTask {
+  id                 String   @id @default(cuid())
+  eventId            String
+  number             Int
+  title              String   @db.VarChar(130)
+  ownerMemberId      String
+  assignedById       String
+  status             String   @default("To do") @db.VarChar(16)
+  priority           String   @default("Medium") @db.VarChar(10)
+  dueDate            DateTime @db.Date
+  workstream         String   @db.VarChar(40)
+  relatedCategory    String?  @db.VarChar(40)
+  note               String   @db.Text
+  manualProgress     Int      @default(0)
+  progress           Int      @default(0)
+  lastActiveProgress Int?
+  preDoneSnapshot    Json?
+  version            Int      @default(1)
+  createdById        String?
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  @@unique([eventId, number], map: "event_plan_tasks_event_number_key")
+  @@index([eventId, status])
+  @@map("event_plan_tasks")
+}
+
+model EventPlanTaskChecklistItem {
+  id        String    @id @default(cuid())
+  eventId   String
+  taskId    String
+  text      String    @db.VarChar(220)
+  done      Boolean   @default(false)
+  /// Progress weight 1-5 (default 1). Only the event owner changes it; every change is audited.
+  weight    Int       @default(1)
+  position  Int       @default(0)
+  removedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([eventId, taskId])
+  @@map("event_plan_task_checklist_items")
+}
+
+model EventPlanTaskComment {
+  id           String    @id @default(cuid())
+  eventId      String
+  taskId       String
+  authorId     String
+  authorName   String    @db.VarChar(120)
+  body         String    @db.Text
+  createdAt    DateTime  @default(now())
+  /// Moderation: the original body is kept; serialisers show "Comment hidden by X" instead.
+  hiddenAt     DateTime?
+  hiddenById   String?
+  hiddenByName String?   @db.VarChar(120)
+  hiddenReason String?   @db.VarChar(500)
+
+  @@index([eventId, taskId, createdAt])
+  @@map("event_plan_task_comments")
+}
+
+model EventPlanAuditMarker {
+  name      String   @id @db.VarChar(60)
+  value     String   @db.MediumText
+  createdAt DateTime @default(now())
+
+  @@map("event_plan_audit_markers")
+}
+
+model EventPlanAuditCheckpoint {
+  id        String   @id @default(cuid())
+  eventId   String
+  taskId    String
+  headSeq   Int
+  headHash  String   @db.Char(64)
+  rowCount  Int
+  mac       String   @db.Char(64)
+  createdAt DateTime @default(now())
+
+  @@index([eventId, taskId, headSeq])
+  @@map("event_plan_audit_checkpoints")
+}
+
+model EventPlanSettings {
+  eventId             String   @id
+  notifyPreviousOwner Boolean  @default(true)
+  updatedById         String?
+  updatedAt           DateTime @default(now()) @updatedAt
+
+  @@map("event_plan_settings")
+}
+
+model EventPlanTaskAttachment {
+  id              String    @id @default(cuid())
+  eventId         String
+  taskId          String
+  status          String    @default("PENDING") @db.VarChar(12)
+  fileName        String    @db.VarChar(180)
+  declaredType    String    @db.VarChar(120)
+  contentType     String?   @db.VarChar(120)
+  sizeBytes       Int
+  sha256          String?   @db.Char(64)
+  storageKey      String?   @unique @db.VarChar(80)
+  uploadedById    String
+  uploadedByName  String    @db.VarChar(120)
+  /// Restricted files are visible only to the uploader, task owner, assigner, event owner and administrators.
+  restricted      Boolean   @default(false)
+  intentExpiresAt DateTime?
+  createdAt       DateTime  @default(now())
+  committedAt     DateTime?
+  removedAt       DateTime?
+  removedById     String?
+
+  @@index([eventId, taskId, status])
+  @@map("event_plan_task_attachments")
+}
+
+model EventPlanTaskActivity {
+  id        String   @id @default(cuid())
+  eventId   String
+  taskId    String
+  actorId   String
+  actorName String   @db.VarChar(120)
+  type      String   @db.VarChar(20)
+  message   String   @db.Text
+  details   Json?
+  prevHash  String?  @db.Char(64)
+  hash      String   @db.Char(64)
+  /// Insertion order. The chain is verified in this order; it is not derived from createdAt (COL-24).
+  seq       Int      @unique(map: "event_plan_activity_seq_key") @default(autoincrement())
+  createdAt DateTime @default(now())
+
+  @@index([eventId, taskId, seq])
+  @@index([eventId, taskId, createdAt])
+  @@index([eventId, type, createdAt])
+  @@index([eventId, actorId, createdAt])
+  @@map("event_plan_task_activity")
+}
+
+model EventPlanTaskAssignmentHistory {
+  id              String   @id @default(cuid())
+  eventId         String
+  taskId          String
+  previousOwnerId String
+  newOwnerId      String
+  actorId         String
+  reason          String   @db.VarChar(500)
+  createdAt       DateTime @default(now())
+
+  @@index([eventId, taskId, createdAt])
+  @@map("event_plan_task_assignment_history")
+}
+
+model EventPlanTaskRevision {
+  id        String   @id @default(cuid())
+  eventId   String
+  taskId    String
+  version   Int
+  actorId   String
+  snapshot  Json
+  createdAt DateTime @default(now())
+
+  @@unique([taskId, version], map: "event_plan_task_revisions_task_version_key")
+  @@index([eventId, taskId])
+  @@map("event_plan_task_revisions")
+}
+
+model EventPlanNotificationOutbox {
+  id                String    @id @default(cuid())
+  eventId           String
+  taskId            String?
+  kind              String    @db.VarChar(40)
+  recipientMemberId String
+  payload           Json
+  status            String    @default("PENDING") @db.VarChar(12)
+  attempts          Int       @default(0)
+  lastError         String?   @db.VarChar(500)
+  createdAt         DateTime  @default(now())
+  deliveredAt       DateTime?
+  claimedAt         DateTime?
+
+  @@index([status, createdAt])
+  @@index([eventId])
+  @@map("event_plan_notification_outbox")
+}
+
+model EventPlanBudgetCategory {
+  id        String   @id @default(cuid())
+  eventId   String
+  key       String   @db.VarChar(40)
+  name      String   @db.VarChar(80)
+  color     String   @db.VarChar(9)
+  approved  Decimal  @default(0) @db.Decimal(14, 2)
+  paid      Decimal  @default(0) @db.Decimal(14, 2)
+  open      Decimal  @default(0) @db.Decimal(14, 2)
+  forecast  Decimal  @default(0) @db.Decimal(14, 2)
+  position  Int      @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([eventId, key], map: "event_plan_budget_categories_event_key_key")
+  @@map("event_plan_budget_categories")
+}
+
+model EventPlanBudgetLine {
+  id          String    @id @default(cuid())
+  eventId     String
+  categoryKey String    @db.VarChar(40)
+  reference   String    @db.VarChar(20)
+  description String    @db.VarChar(160)
+  supplier    String    @db.VarChar(120)
+  dueDate     DateTime  @db.Date
+  paidDate    DateTime? @db.Date
+  approved    Decimal   @default(0) @db.Decimal(14, 2)
+  paid        Decimal   @default(0) @db.Decimal(14, 2)
+  open        Decimal   @default(0) @db.Decimal(14, 2)
+  forecast    Decimal   @default(0) @db.Decimal(14, 2)
+  createdAt   DateTime  @default(now())
+
+  @@index([eventId, categoryKey])
+  @@map("event_plan_budget_lines")
+}
+
+model EventPlanSupplier {
+  id          String   @id @default(cuid())
+  eventId     String
+  name        String   @db.VarChar(100)
+  shortName   String   @db.VarChar(4)
+  category    String   @db.VarChar(80)
+  value       Decimal  @db.Decimal(14, 2)
+  stage       String   @default("Quotation review") @db.VarChar(30)
+  ownerName   String   @db.VarChar(120)
+  createdById String?
+  createdAt   DateTime @default(now())
+
+  @@index([eventId])
+  @@map("event_plan_suppliers")
+}
+
+model EventPlanBudgetRequest {
+  id          String    @id @default(cuid())
+  eventId     String
+  number      Int
+  title       String    @db.VarChar(100)
+  amount      Decimal   @db.Decimal(14, 2)
+  categoryKey String    @db.VarChar(40)
+  requester   String    @db.VarChar(60)
+  reason      String    @db.Text
+  status      String    @default("Pending") @db.VarChar(10)
+  createdById String?
+  decidedById String?
+  decidedAt   DateTime?
+  createdAt   DateTime  @default(now())
+
+  @@unique([eventId, number], map: "event_plan_budget_requests_event_number_key")
+  @@index([eventId, status])
+  @@map("event_plan_budget_requests")
+}
+
+model EventPlanMilestone {
+  id       String   @id @default(cuid())
+  eventId  String
+  title    String   @db.VarChar(120)
+  dueDate  DateTime @db.Date
+  done     Boolean  @default(false)
+  position Int      @default(0)
+
+  @@index([eventId])
+  @@map("event_plan_milestones")
+}
+
+model EventPlanIdempotencyKey {
+  id         String   @id @default(cuid())
+  eventId    String
+  userId     String
+  key        String   @db.VarChar(100)
+  method     String   @db.VarChar(10)
+  path       String   @db.VarChar(300)
+  statusCode Int
+  response   Json
+  /// PENDING while the first request is running, DONE once its outcome is stored.
+  state      String   @default("DONE") @db.VarChar(10)
+  createdAt  DateTime @default(now())
+
+  @@unique([userId, eventId, key], map: "event_plan_idem_user_event_key")
+  @@index([createdAt])
+  @@map("event_plan_idempotency_keys")
+}
+
+model EventPlanRetentionPolicy {
+  id              String   @id @default(cuid())
+  scope           String   @unique @db.VarChar(40)
+  activityYears   Int      @default(7)
+  commentYears    Int      @default(7)
+  attachmentYears Int      @default(7)
+  outboxDays      Int      @default(90)
+  idempotencyDays Int      @default(2)
+  accessLogYears  Int      @default(7)
+  purgeEnabled    Boolean  @default(false)
+  updatedById     String?
+  updatedAt       DateTime @updatedAt
+  createdAt       DateTime @default(now())
+
+  @@map("event_plan_retention_policies")
+}
+
+model EventPlanAttachmentAccessLog {
+  id           String   @id @default(cuid())
+  eventId      String
+  taskId       String
+  attachmentId String
+  userId       String
+  action       String   @db.VarChar(20)
+  channel      String   @db.VarChar(20)
+  ip           String?  @db.VarChar(64)
+  userAgent    String?  @db.VarChar(300)
+  createdAt    DateTime @default(now())
+
+  @@index([eventId, attachmentId])
+  @@index([userId])
+  @@map("event_plan_attachment_access_logs")
+}
+
+model PerformanceTenant {
+  id        String   @id @db.VarChar(32)
+  name      String   @db.VarChar(191)
+  status    String   @default("ACTIVE") @db.VarChar(16)
+  createdAt DateTime @default(now()) @map("created_at")
+  @@map("performance_tenants")
+}
+
+/// UAT sandbox fault toggles (DEV only). Each row arms one simulated fault; it only ever affects UAT-labelled records.
+model UatSandboxToggle {
+  toggleKey   String   @id @db.VarChar(64)
+  enabled     Boolean  @default(false)
+  note        String?  @db.VarChar(255)
+  updatedById String?  @db.VarChar(191)
+  updatedAt   DateTime @updatedAt
+
+  @@map("uat_sandbox_toggles")
+}
+
+/// Outbound mail captured by the UAT sandbox instead of being delivered to UAT (example.*) addresses.
+model UatSandboxMail {
+  id          String   @id @default(cuid())
+  fromAddress String?  @db.VarChar(254)
+  toAddress   String   @db.Text
+  ccAddress   String?  @db.Text
+  subject     String   @db.VarChar(255)
+  html        String?  @db.LongText
+  text        String?  @db.LongText
+  attachments Json?
+  createdAt   DateTime @default(now())
+
+  @@index([createdAt], map: "idx_uat_sandbox_mail_created")
+  @@map("uat_sandbox_mail")
+}
+
+/// Performance Reports workspace (migration 20261229090000). Read and written with SQL in PerformanceReportWorkspace.
+model PerformanceReportRunMeta {
+  runId            String    @id @map("run_id")
+  reference        String    @unique @db.VarChar(32)
+  runtimeMs        Int?      @map("runtime_ms")
+  version          Int       @default(1)
+  classification   String    @db.VarChar(32)
+  periodLabel      String?   @map("period_label") @db.VarChar(80)
+  dataScope        Json?     @map("data_scope")
+  recipients       Json?
+  delivery         Json?
+  approvalRequired Boolean   @default(false) @map("approval_required")
+  scheduleId       String?   @map("schedule_id")
+  snapshotAt       DateTime? @map("snapshot_at")
+  distributedAt    DateTime? @map("distributed_at")
+  integrity        String?   @db.Char(64)
+
+  @@map("performance_report_run_meta")
+}
+
+model PerformanceReportRunFile {
+  runId   String @map("run_id")
+  format  String @db.VarChar(8)
+  content Bytes  @db.LongBlob
+  sha256  String @db.Char(64)
+  size    Int
+
+  @@id([runId, format])
+  @@map("performance_report_run_files")
+}
+
+model PerformanceReportScheduleMeta {
+  scheduleId         String  @id @map("schedule_id")
+  publicationControl String  @default("auto") @map("publication_control") @db.VarChar(16)
+  paused             Boolean @default(false)
+
+  @@map("performance_report_schedule_meta")
+}
+
+model PerformanceReportScheduleClaim {
+  scheduleId String   @map("schedule_id")
+  periodKey  String   @map("period_key") @db.VarChar(32)
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@id([scheduleId, periodKey])
+  @@map("performance_report_schedule_claims")
+}
+
+model PerformanceReportDraft {
+  ownerId     String   @id @map("owner_id")
+  title       String   @db.VarChar(200)
+  description String?  @db.VarChar(1000)
+  blocks      Json
+  updatedAt   DateTime @default(now()) @map("updated_at")
+
+  @@map("performance_report_drafts")
+}
+
+/// Uploaded vault files (Document Vault), one per document version; written and read with raw SQL.
+model PerformanceDocumentFile {
+  documentId String @map("document_id")
+  versionNo  Int    @map("version_no")
+  fileName   String @map("file_name") @db.VarChar(255)
+  mime       String @db.VarChar(128)
+  sizeBytes  Int    @map("size_bytes")
+  sha256     String @db.Char(64)
+  content    Bytes  @db.LongBlob
+
+  @@id([documentId, versionNo])
+  @@map("performance_document_files")
 }

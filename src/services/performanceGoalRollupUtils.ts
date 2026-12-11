@@ -17,6 +17,7 @@ export type SubGoalRollupInput = {
   /** When true, scoring matches scorecard reverse KPI (lower actual is better). */
   isReverseKpi?: boolean | null;
   progressPercentage?: unknown;
+  targetUnit?: string | null;
   stage?: string;
   status?: string;
 };
@@ -528,6 +529,8 @@ export type ParentRollupMeta = {
   targetOperator?: string | null;
   isReverseKpi?: boolean | null;
   accountType?: string | null;
+  /** Parent target unit; when given, a unit-less (no KPI) parent only sums children that share it. */
+  targetUnit?: string | null;
 };
 
 /** Revenue / income goals roll up by summing child currentValue (additive), not target × weighted %. */
@@ -573,7 +576,18 @@ export function computeParentRollupFromChildren(
     return sum + (Number.isFinite(x) ? x : 0);
   }, 0);
 
-  const additive = isAdditiveMonetaryParentRollup(parentMeta);
+  // Summing child values only makes sense when they are in the parent's own unit (SRD: weighted % otherwise).
+  const unitOf = (u: unknown) => String(u ?? "").trim().toLowerCase();
+  const atype = String(parentMeta?.accountType || "").trim();
+  const unitsCompatible =
+    atype === "Revenue" ||
+    atype === "Income" ||
+    parentMeta?.targetUnit === undefined ||
+    (unitOf(parentMeta?.targetUnit) !== "" &&
+      subGoals.every((s) => unitOf(s.targetUnit) === unitOf(parentMeta?.targetUnit)));
+  // Percentages, rates and scores are never added together: two teams at 95% are not 190%.
+  const isRatio = /%|percent|rate|ratio|index|score/i.test(String(parentMeta?.targetUnit ?? ""));
+  const additive = isAdditiveMonetaryParentRollup(parentMeta) && unitsCompatible && !isRatio;
 
   let progressPercentage: number;
   if (additive && sumChildCurrent >= 0) {

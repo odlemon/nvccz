@@ -21,6 +21,8 @@ function statusForError(message: string): number {
     msg.includes("is required") ||
     msg.includes("must be") ||
     msg.includes("must reference") ||
+    msg.includes("cannot be edited") ||
+    msg.includes("Status changes go through") ||
     msg.includes("No file uploaded")
   ) {
     return 400;
@@ -92,7 +94,8 @@ export class PerformanceDocumentController {
         folder: req.body.folder,
         category: req.body.category,
         version: req.body.version,
-        status: req.body.status,
+        // a new document starts as a draft; approval is the vault workflow's job
+        status: undefined,
         ownerId: req.body.ownerId,
         departmentId: req.body.departmentId,
         retentionUntil: req.body.retentionUntil,

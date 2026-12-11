@@ -62,18 +62,26 @@ function priorPeriodKey(p) {
 
 export class PerformanceExecutiveOverviewService {
   static async load() {
-    const [users, goals, reviews, corrective, events, departments] = await Promise.all([
+    const [users, goalsAll, reviews, corrective, events, departments] = await Promise.all([
       prisma.user.findMany({ where: { status: "ACTIVE", userDepartment: { not: null } }, select: { id: true, firstName: true, lastName: true, email: true, userDepartment: true, departmentRole: true, jobTitle: true, reportingManagerId: true } }),
-      prisma.performanceGoal.findMany({ where: { status: { not: "cancelled" } }, select: { id: true, title: true, type: true, departmentName: true, progressPercentage: true, parentGoalId: true, strategicThemeId: true, startDate: true, endDate: true, status: true, assignedToId: true, performanceRiskZone: true, scorecardPillar: true, scorecardSection: true, targetValue: true, isReverseKpi: true, createdAt: true, lastCheckDate: true, _count: { select: { subGoals: true } } } }),
+      prisma.performanceGoal.findMany({ where: { status: { not: "cancelled" } }, select: { performanceContractId: true, scorecardWeight: true, id: true, title: true, type: true, departmentName: true, progressPercentage: true, parentGoalId: true, strategicThemeId: true, startDate: true, endDate: true, status: true, assignedToId: true, performanceRiskZone: true, scorecardPillar: true, scorecardSection: true, targetValue: true, isReverseKpi: true, createdAt: true, lastCheckDate: true, _count: { select: { subGoals: true } } } }),
       prisma.performanceReview.findMany({ select: { id: true, stage: true, status: true, ratingValue: true, calibratedRatingValue: true, selfRatingValue: true, revieweeId: true, reviewerId: true, dueDate: true, createdAt: true, finalizedAt: true, completedDate: true, developmentPlan: true, scores: true } }),
       prisma.performanceCorrectiveAction.findMany({ where: { status: { not: "closed" } }, select: { id: true, ownerId: true, severity: true, status: true, sourceType: true, targetDate: true, department: { select: { name: true } } } }),
       prisma.performanceGoalProgressEvent.findMany({ select: { goalId: true, amount: true, recordedAt: true }, orderBy: { recordedAt: "asc" } }),
       prisma.department.findMany({ where: { isActive: true }, select: { name: true }, orderBy: { name: "asc" } })
     ]);
+    // UAT PM-03-004: objectives of an unpublished individual/department scorecard whose weights are set but do not total 100% are invalid and stay off the executive view.
+    const contractIds = [...new Set(goalsAll.map((g: any) => g.performanceContractId).filter(Boolean))] as string[];
+    const contracts = contractIds.length ? await prisma.performanceContract.findMany({ where: { id: { in: contractIds } }, select: { id: true, versionNo: true, status: true, contractType: true, metadata: true } }) : [];
+    const wsum = new Map<string, number>();
+    goalsAll.forEach((g: any) => { if (g.performanceContractId && !(g.type === "company" && !g.scorecardSection)) wsum.set(g.performanceContractId, (wsum.get(g.performanceContractId) || 0) + Number(g.scorecardWeight || 0)); });
+    const pct = (id: string) => { const x = wsum.get(id) || 0; return Math.round((x <= 1.0001 ? x * 100 : x) * 100) / 100; };
+    const invalid = new Set(contracts.filter((c: any) => ["EMPLOYEE", "DEPARTMENT"].includes(String(c.contractType).toUpperCase()) && !(c.metadata && typeof c.metadata === "object" && (c.metadata.publishedVersionNo === c.versionNo || c.metadata.signedVersionNo === c.versionNo)) && c.status !== "CLOSED" && c.status !== "LOCKED" && pct(c.id) > 0 && Math.abs(pct(c.id) - 100) > 0.01).map((c: any) => c.id));
+    const goals = goalsAll.filter((g: any) => !g.performanceContractId || !invalid.has(g.performanceContractId));
     const evByGoal = new Map();
     events.forEach((e) => { const a = evByGoal.get(e.goalId) || []; a.push(e); evByGoal.set(e.goalId, a); });
     const known = new Set(users.map((u) => u.id));
-    const missing = [...new Set(users.map((u) => u.reportingManagerId).filter((id) => id && !known.has(id)))];
+    const missing = [...new Set([...users.map((u) => u.reportingManagerId), ...goals.map((g) => g.assignedToId)].filter((id) => id && !known.has(id)))];
     const extra = missing.length ? await prisma.user.findMany({ where: { id: { in: missing } }, select: { id: true, firstName: true, lastName: true, email: true, userDepartment: true } }) : [];
     return { users, goals, reviews, corrective, evByGoal, departments: departments.map((d) => d.name), managersById: new Map([...users, ...extra].map((u) => [u.id, u])) };
   }
@@ -172,8 +180,13 @@ export class PerformanceExecutiveOverviewService {
     };
 
     // Performance leaders: the three highest scorecards in the cohort.
-    const leaders = cohort.filter((x) => x.score != null).sort((a, b) => b.score - a.score || a.name.localeCompare(b.name)).slice(0, 3)
-      .map((x) => ({ id: x.id, name: x.name, initials: x.initials, score: x.score, title: x.title, unit: x.unit, review: x.review, goals: x.goals.slice(0, 4).map((g) => ({ id: g.id, title: g.title, progress: progressOf(g), target: g.targetValue })) }));
+    const leaderBase = cohort.filter((x) => x.score != null).sort((a, b) => b.score - a.score || a.name.localeCompare(b.name)).slice(0, 3);
+    // the 1-6 scorecard score next to the goal-progress percentage (latest FINAL employee scorecard that overlaps the period)
+    const finals: any[] = leaderBase.length ? await prisma.performanceScorecard.findMany({ where: { scorecardType: "EMPLOYEE", subjectUserId: { in: leaderBase.map((x) => x.id) }, periodStart: { lte: p.end }, periodEnd: { gte: p.start } }, orderBy: { periodEnd: "desc" }, select: { subjectUserId: true, finalScore: true, periodLabel: true, status: true, updatedAt: true } }) : [];
+    finals.sort((a, b) => (a.status === "FINAL" ? 0 : 1) - (b.status === "FINAL" ? 0 : 1) || +new Date(b.updatedAt) - +new Date(a.updatedAt));
+    const finalOf = new Map(); finals.forEach((s) => { if (!finalOf.has(s.subjectUserId) && s.finalScore != null) finalOf.set(s.subjectUserId, { score: Number(s.finalScore), period: s.periodLabel, status: s.status }); });
+    const leaders = leaderBase
+      .map((x) => ({ id: x.id, name: x.name, scorecard: finalOf.get(x.id) || null, initials: x.initials, score: x.score, title: x.title, unit: x.unit, review: x.review, goals: x.goals.slice(0, 4).map((g) => ({ id: g.id, title: g.title, progress: progressOf(g), target: g.targetValue })) }));
 
     // Priority objectives: company and department goals in the unit, the least on-track first.
     const overlaps = (g) => new Date(g.startDate) <= p.end && new Date(g.endDate) >= p.start;
@@ -184,7 +197,7 @@ export class PerformanceExecutiveOverviewService {
     if (f.manager !== EXEC_DEFAULTS.manager) objectives = objectives.filter((g) => g.assignedToId === f.manager || cohortIds.has(g.assignedToId));
     if (f.band === "Exceptional" || f.band === "Solid performance") objectives = objectives.filter((g) => goalStatus(g) === "On track");
     if (f.band === "Needs support") objectives = objectives.filter((g) => goalStatus(g) !== "On track");
-    objectives = objectives.map((g) => { const o = userById.get(g.assignedToId); return { id: g.id, name: g.title, code: [g.scorecardSection || (g.type === "company" ? "Company" : "Department"), g.scorecardPillar].filter(Boolean).join(" · "), unit: g.departmentName || "Company", owner: o ? nameOf(o) : "Unassigned", initials: o ? initialsOf(nameOf(o)) : "—", progress: Math.round(progressOf(g)), status: goalStatus(g) }; })
+    objectives = objectives.map((g) => { const o = userById.get(g.assignedToId) || db.managersById.get(g.assignedToId); return { id: g.id, name: g.title, code: [g.scorecardSection || (g.type === "company" ? "Company" : "Department"), g.scorecardPillar].filter(Boolean).join(" · "), unit: g.departmentName || "Company", owner: o ? nameOf(o) : "Unassigned", initials: o ? initialsOf(nameOf(o)) : "—", progress: Math.round(progressOf(g)), status: goalStatus(g) }; })
       .sort((a, b) => rank[a.status] - rank[b.status] || a.progress - b.progress).slice(0, 5);
 
     // Capability: review criteria scores when reviews carry them; otherwise the balanced-scorecard perspectives of the cohort's goals.

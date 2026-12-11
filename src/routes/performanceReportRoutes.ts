@@ -1,5 +1,6 @@
 // @ts-nocheck
 /** Performance reports, schedules and the compliance centre. Mounted at /api/performance/reports. Reads: performance.analytics.view. Writes: performance.analytics.manage. */
+import { isHiddenTestName } from "../services/performanceDepartmentRules";
 import express from "express";
 import { authenticate } from "../middleware/authenticate";
 import { methodGuard } from "../middleware/methodGuard";
@@ -8,6 +9,9 @@ import { PerformanceComplianceService, ComplianceError } from "../services/Perfo
 import { isPerfAdmin } from "../services/PerformanceScope";
 import { prisma } from "../utils/database";
 import { perfActor, scoped, orgOnly, sameDepartment } from "../services/PerformanceScope";
+import { ReportWorkspace, scopeOf, readerOf, withDepartment } from "../services/PerformanceReportWorkspace";
+import { PACK_PERIODS, PACK_SECTIONS, STUDIO_DATA, packData, packSections, resolvePeriod } from "../services/PerformancePackBuilder";
+import { REPORT_FILE_FORMATS } from "../services/PerformanceReportDocument";
 
 const router = express.Router();
 const guard = methodGuard(["performance.analytics.view", "performance.analytics.manage"], ["performance.analytics.manage"]);
@@ -37,12 +41,28 @@ const visibleDefIds = async (a: any) => {
   const defs = await prisma.performanceReportDefinition.findMany({ select: { id: true, ownerId: true, createdById: true, filters: true } });
   return new Set(defs.filter((d) => defVisible(a, d)).map((d) => d.id));
 };
+/* A stored document is readable only when everything in it is inside the reader's data scope. */
+const inMine = (a: any, scope: any) => Array.isArray(scope) && scope.length > 0 && scope.every((d: any) => sameDepartment(a, d));
+const readableRuns = async (a: any, rows: any[]) => {
+  if (a.org) return rows;
+  const meta = await ReportWorkspace.metaFor(rows.map((r) => r.id));
+  const defs = new Map((await prisma.performanceReportDefinition.findMany({ where: { id: { in: rows.map((r) => r.definitionId) } } })).map((d) => [d.id, d]));
+  return rows.filter((r) => inMine(a, meta.has(r.id) ? meta.get(r.id).dataScope : defs.has(r.definitionId) ? scopeOf(defs.get(r.definitionId)) : null));
+};
 const runVisible = scoped(async (req, a) => {
   if (a.org) return null;
-  const r = await prisma.performanceReportRun.findUnique({ where: { id: String(req.params.id) }, select: { definitionId: true, generatedById: true } });
+  const r = await prisma.performanceReportRun.findUnique({ where: { id: String(req.params.id) }, select: { id: true, definitionId: true } });
   if (!r) return null;
-  return r.generatedById === a.id || (await visibleDefIds(a)).has(r.definitionId) ? null : "This report is outside what your role can see.";
+  return (await readableRuns(a, [r])).length ? null : "This report is outside what your role can see.";
 });
+/* the data a reader's preview is built from: the report's own scope for the organisation, otherwise their department only */
+const readerScope = async (req: any, def: any) => {
+  const a = await perfActor(req.user);
+  const own = scopeOf(def);
+  if (a.org) return own;
+  if (a.scope !== "department" || !a.departmentName || (own && !inMine(a, own))) throw new ReportError("This report is outside what your role can see.", 403);
+  return [a.departmentName];
+};
 const complianceOrg = orgOnly("Compliance controls are for organisation-wide roles.");
 router.get("/catalog", run(() => PerformanceReportService.catalog()));
 router.get("/", run(async (req) => {
@@ -59,7 +79,41 @@ router.get("/runs", run(async (req) => {
   const a = await perfActor(req.user);
   if (a.org) return all;
   const ids = await visibleDefIds(a);
-  return all.filter((r: any) => ids.has(r.definitionId) || r.generatedById === a.id);
+  return readableRuns(a, all.filter((r: any) => ids.has(r.definitionId)));
+}));
+router.get("/options", run(async (req) => {
+  const a = await perfActor(req.user);
+  /* names and roles of other people are only for those who can prepare or schedule reports */
+  const prepares = a.org || a.scope === "department";
+  const [departments, users] = await Promise.all([
+    prisma.department.findMany({ where: { isActive: true }, select: { name: true }, orderBy: { name: "asc" } }),
+    prisma.user.findMany({ where: { status: "ACTIVE" }, include: { role: true }, orderBy: { firstName: "asc" } }),
+  ]);
+  const person = (u) => ({ id: u.id, name: [u.firstName, u.lastName].filter(Boolean).join(" ") || u.email, role: u.role?.name || "", department: u.perfDepartment, organisation: readerOf(u, null) });
+  const readers = (await withDepartment(users)).filter((u) => readerOf(u, u.perfDepartment ? [u.perfDepartment] : null)).map(person);
+  return { sections: PACK_SECTIONS, periods: Object.keys(PACK_PERIODS).map((value) => ({ value, label: resolvePeriod(value).label })), formats: REPORT_FILE_FORMATS, studioData: STUDIO_DATA, departments: departments.map((d) => d.name).filter((n) => !isHiddenTestName(n)), recipients: prepares ? readers : [], sponsors: prepares ? readers.filter((p) => p.organisation) : [] };
+}));
+router.get("/figures", run(async (req) => {
+  const a = await perfActor(req.user);
+  if (!a.org && (a.scope !== "department" || !a.departmentName)) throw new ReportError("Report figures are outside what your role can see.", 403);
+  const def = req.query.definitionId ? await prisma.performanceReportDefinition.findUnique({ where: { id: String(req.query.definitionId) } }) : null;
+  const scope = def ? await readerScope(req, def) : a.org ? null : [a.departmentName];
+  const d = await packData(scope, resolvePeriod(((def?.filters as any) || {}).period || "all"));
+  const [summary] = await packSections(["Executive summary"], d, scope);
+  return { ...d.figures, summary: summary.text };
+}));
+router.get("/studio", run((req) => PerformanceReportService.studio(req.user)));
+router.put("/studio", run((req) => PerformanceReportService.saveStudio(req.body || {}, req.user)));
+router.get("/runs/:id", runVisible, run(async (req) => { const d = await ReportWorkspace.detail(req.params.id); if (!d) throw new ReportError("Run not found.", 404); return d; }));
+router.get("/runs/:id/file", runVisible, run(async (req) => { const f = await ReportWorkspace.file(req.params.id, String(req.query.format || "PDF").toUpperCase(), req.user); if (!f) throw new ReportError("This run has no file in that format.", 404); return f; }));
+router.post("/runs/:id/retry", run((req) => PerformanceReportService.retry(req.params.id, req.user)));
+router.post("/schedules/:id/run", run((req) => PerformanceReportService.runNow(req.params.id, req.user)));
+router.post("/schedules/:id/pause", run((req) => PerformanceReportService.pause(req.params.id, true, req.user)));
+router.post("/schedules/:id/resume", run((req) => PerformanceReportService.pause(req.params.id, false, req.user)));
+router.get("/:id/document", run(async (req) => {
+  const def = await prisma.performanceReportDefinition.findUnique({ where: { id: req.params.id } });
+  if (!def) throw new ReportError("Report not found.", 404);
+  return PerformanceReportService.preview({ definitionId: def.id }, req.user, await readerScope(req, def));
 }));
 router.get("/runs/:id/content", runVisible, run((req) => PerformanceReportService.runContent(req.params.id, "html")));
 router.post("/runs/:id/publish", run((req) => PerformanceReportService.publish(req.params.id, req.user, isAdmin(req))));

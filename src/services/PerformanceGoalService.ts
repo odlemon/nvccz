@@ -1,11 +1,17 @@
 // @ts-nocheck
+import { assertKpiAssignable } from "./PerformanceKpiConfigService";
 import { PrismaClient } from "@prisma/client";
+import { goalUnitOfKpi } from "../utils/goalUnit";
 import { Decimal } from "@prisma/client/runtime/library";
 import { prisma } from "../utils/database";
 import { KpiAccountingIntegrationService } from "./KpiAccountingIntegrationService";
 import { KPIService } from "./KPIService";
+import { payrollExpenseFeedHasData } from "./performanceGoalSyncUtils";
+import { BSC_WEIGHTED_AGGREGATION_DECIMALS, round } from "./performanceScorecardSupport";
 import {
+  computeAchievementPercent,
   computeParentRollupFromChildren,
+  parseContributionWeightPercentFromActivities,
   deriveGoalProgressState,
   deriveParentStageFromRollup,
   mergeContributionWeightIntoActivities
@@ -13,7 +19,11 @@ import {
 import {
   normalizeOrgBscScorecardPillar,
   ORG_BSC_CANONICAL_TO_PILLAR_ID,
-  resolveGoalEscalationStatus
+  resolveGoalEscalationStatus,
+  normaliseVariance,
+  percentVarianceForStorage,
+  normaliseVarianceUnit,
+  normaliseVarianceSide
 } from "./performanceScorecardSupport";
 import { ScorecardPillarService } from "./ScorecardPillarService";
 import {
@@ -155,7 +165,9 @@ export function legacyProgressFieldsForGoal(
       : 0;
   const legacyData: Record<string, unknown> = {};
   if (isPercentageStyleGoal(goal)) {
-    legacyData.percentValueAchieved = currentValue;
+    // Legacy mirror column is DECIMAL(5,2): clamp so an out-of-range value (e.g. a GL amount fed to a
+    // percentage goal) cannot fail the whole write. currentValue keeps the real number.
+    legacyData.percentValueAchieved = Math.max(-999.99, Math.min(999.99, currentValue));
     const cap =
       goal.percentValue != null && goal.percentValue !== ""
         ? parseFloat(String(goal.percentValue))
@@ -241,6 +253,11 @@ export interface CreatePerformanceGoalRequest {
   cascadeMode?: string; // "automatic", "manual", "both"
   // NEW: Enhanced Goal Definition Form Fields
   targetOperator?: string; // ">=", "<=", "=" comparison operators
+  /** Allowed variance: a share of the target (10 or 0.1 = 10%) when unit is "percent", an amount in the unit when "absolute". */
+  allowableVariance?: number;
+  allowableVarianceUnit?: "percent" | "absolute";
+  /** Which side of the target the variance applies to: "both" (default), "above" or "below". */
+  allowableVarianceSide?: "both" | "above" | "below";
   dataSourceModule?: string; // "Accounting", "Procurement", "PortfolioManagement", "TaskManagement", "Events", "Manual"
   dataSourceField?: string; // Specific field path in source module
   trackingFrequency?: string; // "Daily", "Weekly", "Monthly"
@@ -269,6 +286,8 @@ export interface CreatePerformanceGoalRequest {
 
 export interface UpdatePerformanceGoalRequest {
   title?: string;
+  /** Integration formula (TURNOVER_RATE, IRR, AUM_TOTAL, TOTAL_REVENUE, ...): selects the in-process source for the goal. */
+  formulaType?: string | null;
   description?: string;
   type?: string;
   parentGoalId?: string | null;
@@ -291,6 +310,11 @@ export interface UpdatePerformanceGoalRequest {
   assignedToId?: string;
   // NEW: Enhanced Goal Definition Form Fields
   targetOperator?: string; // ">=", "<=", "=" comparison operators
+  /** Allowed variance: a share of the target (10 or 0.1 = 10%) when unit is "percent", an amount in the unit when "absolute". */
+  allowableVariance?: number;
+  allowableVarianceUnit?: "percent" | "absolute";
+  /** Which side of the target the variance applies to: "both" (default), "above" or "below". */
+  allowableVarianceSide?: "both" | "above" | "below";
   dataSourceModule?: string; // "Accounting", "Procurement", "PortfolioManagement", "TaskManagement", "Events", "Manual"
   dataSourceField?: string; // Specific field path in source module
   trackingFrequency?: string; // "Daily", "Weekly", "Monthly"
@@ -299,6 +323,31 @@ export interface UpdatePerformanceGoalRequest {
   stretchTargetValue?: number;
   isReverseKpi?: boolean;
   scorecardPillar?: string | null;
+  /** "date" makes the goal a deadline target: targetDate (YYYY-MM-DD) is the deadline and actualDate the day it was done. */
+  targetType?: "date" | "number" | string;
+  targetDate?: string | null;
+  actualDate?: string | null;
+}
+
+/** Active department names from the department register, plus the original nine so legacy goals stay valid. */
+async function activeDepartmentNames(): Promise<string[]> {
+  const legacy = ["Finance", "Sales", "Operations", "Procurement", "Human Resources", "Marketing", "Legal", "IT", "Investments"];
+  const rows = await prisma.department.findMany({ where: { isActive: true }, select: { name: true } }).catch(() => [] as any[]);
+  return [...new Set([...legacy, ...rows.map((r: any) => r.name)])];
+}
+
+/** Allowable variance columns from a create/update request (only the fields that were sent). */
+function varianceFields(request: { allowableVariance?: unknown; allowableVarianceUnit?: unknown; allowableVarianceSide?: unknown }) {
+  const out: Record<string, unknown> = {};
+  const unit = request.allowableVarianceUnit !== undefined ? normaliseVarianceUnit(request.allowableVarianceUnit) : undefined;
+  if (unit !== undefined) out.allowableVarianceUnit = unit;
+  if (request.allowableVarianceSide !== undefined) out.allowableVarianceSide = normaliseVarianceSide(request.allowableVarianceSide);
+  if (request.allowableVariance !== undefined && request.allowableVariance !== null && String(request.allowableVariance).trim() !== "") {
+    const raw = Number(request.allowableVariance);
+    if (!Number.isFinite(raw) || raw < 0) throw new Error("allowableVariance must be zero or more.");
+    out.allowableVariance = unit === "absolute" ? raw : percentVarianceForStorage(raw);
+  }
+  return out;
 }
 
 export class PerformanceGoalService {
@@ -465,6 +514,7 @@ export class PerformanceGoalService {
         if (kpi.approvalStatus && kpi.approvalStatus !== "approved") {
           throw new Error(`KPI '${kpi.name}' is ${String(kpi.approvalStatus).replace("_", " ")}. Only approved KPIs can be used by goals.`);
         }
+        await assertKpiAssignable(kpi.id, (m) => new Error(m));
         kpiId = kpi.id;
         kpiName = kpi.name;
         kpiCatalog = kpi;
@@ -481,6 +531,7 @@ export class PerformanceGoalService {
           throw new Error(`KPI '${request.kpiName}' not found`);
         }
 
+        await assertKpiAssignable(kpi.id, (m) => new Error(m));
         kpiId = kpi.id;
         kpiName = kpi.name;
         kpiCatalog = kpi;
@@ -488,8 +539,8 @@ export class PerformanceGoalService {
 
       // Validate department if provided
       if (request.departmentName) {
-        // Validate department name is in hardcoded list
-        const validDepartments = ["Finance", "Sales", "Operations", "Procurement", "Human Resources", "Marketing", "Legal", "IT", "Investments"];
+        // Departments come from the organisation's department register (Admin > Departments), not a fixed list.
+        const validDepartments = await activeDepartmentNames();
         if (!validDepartments.includes(request.departmentName)) {
           throw new Error(`Invalid department name: ${request.departmentName}. Valid departments: ${validDepartments.join(", ")}`);
         }
@@ -504,10 +555,35 @@ export class PerformanceGoalService {
         if (!parentGoal) {
           throw new Error("Parent goal not found");
         }
-        if (String(parentGoal.status).toLowerCase() !== "active") {
+        // UAT PM-02-003: an organisation goal waits "inactive" until BSC weights are set, but it is a valid parent to cascade under.
+        const parentStatus = String(parentGoal.status).toLowerCase();
+        const pendingCompanyParent = String(parentGoal.type).toLowerCase() === "company" && parentStatus === "inactive";
+        if (parentStatus !== "active" && !pendingCompanyParent) {
           throw new Error(
             "Parent goal must be active before you can add sub-goals, split work, or link downstream goals."
           );
+        }
+      }
+
+      // UAT PM-02-007: one active assignment per person, KPI, parent goal and period. Repeating the same cascade
+      // (a double click, a retried request) is refused with the existing goal's id instead of creating a second copy.
+      if (request.assignedToId && (kpiId || request.parentGoalId)) {
+        const sameStart = request.startDate ? new Date(request.startDate as any) : null;
+        const sameEnd = request.endDate ? new Date(request.endDate as any) : null;
+        const dup = await prisma.performanceGoal.findFirst({
+          where: {
+            type: request.type, assignedToId: request.assignedToId, kpiId: kpiId || null, parentGoalId: request.parentGoalId || null,
+            status: { notIn: ["cancelled", "CANCELLED", "archived", "ARCHIVED", "completed"] },
+            ...(sameStart && sameEnd ? { startDate: { lte: sameEnd }, endDate: { gte: sameStart } } : {}),
+            // without a KPI the goal is identified by its title: two different goals for one person under one parent are allowed
+            ...(!kpiId && request.title ? { title: String(request.title).trim() } : {})
+          },
+          select: { id: true, title: true }
+        });
+        if (dup) {
+          const e: any = new Error(`This ${kpiId ? "KPI" : "goal"} is already assigned to this person under the same parent goal for this period ("${dup.title}"). The duplicate was not created.`);
+          e.statusCode = 409; e.existingGoalId = dup.id;
+          throw e;
         }
       }
 
@@ -647,6 +723,20 @@ export class PerformanceGoalService {
             throw new Error("Cannot link a new goal to an archived strategy.");
           }
           companyStrategyId = sid;
+        } else {
+          // No cycle chosen: link the goal to the single active strategy cycle that covers its dates,
+          // so a company goal made on the Goals page still appears under Company Strategy.
+          const covering = await prisma.performanceStrategy.findMany({
+            where: {
+              archivedAt: null,
+              status: { not: "ARCHIVED" },
+              periodStart: { lte: new Date(request.endDate as any) },
+              periodEnd: { gte: new Date(request.startDate as any) }
+            },
+            select: { id: true },
+            take: 2
+          });
+          if (covering.length === 1) companyStrategyId = covering[0].id;
         }
       } else if (request.scorecardWeight !== undefined && request.scorecardWeight !== null) {
         throw new Error(
@@ -666,6 +756,8 @@ export class PerformanceGoalService {
         );
       }
 
+      await this.assertSiblingRollupWeights(request.parentGoalId, request.contributionWeightPercent);
+
       let assignedToId: string | null =
         request.assignedToId != null && String(request.assignedToId).trim() !== ""
           ? String(request.assignedToId).trim()
@@ -681,6 +773,8 @@ export class PerformanceGoalService {
         request.currentValue !== undefined && request.currentValue !== null
           ? Number(request.currentValue)
           : 0;
+      const kpiUnit = await goalUnitOfKpi((request as any).kpiId);
+      if (kpiUnit) request.targetUnit = kpiUnit;
       const createTargetValue = request.targetValue;
       const progressOnCreate = deriveGoalProgressState({
         currentValue: createCurrentValue,
@@ -690,6 +784,12 @@ export class PerformanceGoalService {
         previousStage: "planning",
         progressPercentage: 0
       });
+      // No measurement yet: a "lower is better" goal at 0 is not met, it is unmeasured. Without this a new
+      // reverse-KPI goal was born "completed" and refused every check-in and task link.
+      if (request.currentValue === undefined || request.currentValue === null) {
+        progressOnCreate.status = "active";
+        progressOnCreate.stage = "planning";
+      }
       const legacyOnCreate = legacyProgressFieldsForGoal(
         {
           targetUnit: request.targetUnit,
@@ -735,6 +835,7 @@ export class PerformanceGoalService {
           // NEW: Enhanced Goal Definition Form Fields
           targetOperator: resolvedTargetOperator,
           isReverseKpi: resolvedIsReverseKpi,
+          ...varianceFields(request),
           dataSourceModule: request.dataSourceModule,
           dataSourceField: request.dataSourceField,
           trackingFrequency: request.trackingFrequency,
@@ -1141,6 +1242,20 @@ export class PerformanceGoalService {
   }
 
   // Get all performance goals with filtering
+  /** Columns a goal list or picker reads (Performance boot loader, Tasks goal picker, objectives). */
+  static LIST_VIEW_SELECT = {
+    id: true, title: true, description: true, type: true, status: true, stage: true, priority: true,
+    parentGoalId: true, performanceContractId: true, strategyId: true, strategicThemeId: true, kpiId: true,
+    assignedToId: true, createdById: true, departmentName: true, scorecardPillar: true, pillarId: true, scorecardWeight: true,
+    startDate: true, endDate: true, completedAt: true, createdAt: true, updatedAt: true,
+    currentValue: true, targetValue: true, targetUnit: true, targetOperator: true, preciseTargetValue: true, preciseCurrentValue: true,
+    measureName: true, progressPercentage: true, confidence: true, lastCheckDate: true, nextCheckDate: true, trackingFrequency: true,
+    isReverseKpi: true, isPendingApproval: true, activities: true,
+    kpi: { select: { id: true, name: true, unitCategory: true, unit: true, unitSymbol: true, unitPosition: true } },
+    assignedTo: { select: { id: true, firstName: true, lastName: true, email: true } },
+    _count: { select: { subGoals: true, tasks: true } }
+  };
+
   static async getAllPerformanceGoals(filters: any = {}) {
     try {
       const where: any = {};
@@ -1192,6 +1307,23 @@ export class PerformanceGoalService {
           { title: { contains: filters.search } },
           { description: { contains: filters.search } }
         ];
+      }
+
+      // a period: goals whose own dates overlap it (done in the database, not in the browser)
+      if (filters.periodEnd) where.startDate = { lte: new Date(String(filters.periodEnd) + "T23:59:59.999Z") };
+      if (filters.periodStart) where.endDate = { gte: new Date(String(filters.periodStart) + "T00:00:00.000Z") };
+
+      if (filters.view === "list") {
+        const rows = await prisma.performanceGoal.findMany({ where, select: PerformanceGoalService.LIST_VIEW_SELECT as any, orderBy: { createdAt: 'desc' } });
+        return (await enrichPerformanceGoalsForApi(rows.map((goal) => withGoalAttachmentFields(goal)))).map((g: any) => {
+          // attachments come back as their own fields; the raw activity JSON is not a list field
+          // Null fields are left out of list rows (readers treat a missing field as null); this halves the payload.
+          const { activities, attachmentUrls, ...rest } = g;
+          const row: any = {};
+          for (const [k, v] of Object.entries(rest)) if (v !== null && !(Array.isArray(v) && v.length === 0 && k === "attachments")) row[k] = v;
+          if (g.attachments?.length) row.activities = { attachments: activities?.attachments ?? [] };
+          return row;
+        });
       }
 
       const goals = await prisma.performanceGoal.findMany({
@@ -1386,6 +1518,20 @@ export class PerformanceGoalService {
     // A typed-in current value is a correction, not an overwrite: currentValue is the sum of the goal's progress events,
     // so writing it directly was undone by the next check-in and never reached Accounting. It becomes an event of
     // (new value − events so far), which posts or reverses in the GL like any other progress.
+    // Clearing the actual (null) returns the row to "no actual recorded": progress events are reversed (so the GL nets to zero) and the
+    // recorded markers are cleared, so the scorecard treats it as pending, not as a recorded zero. An explicit 0 stays a recorded zero.
+    if (request.currentValue === null) {
+      const g1 = await prisma.performanceGoal.findUnique({ where: { id }, select: { id: true, createdById: true } });
+      if (!g1) throw new Error("Performance goal not found");
+      const agg1 = await prisma.performanceGoalProgressEvent.aggregate({ where: { goalId: id }, _sum: { amount: true } });
+      const delta1 = Math.round((0 - Number(agg1._sum.amount || 0)) * 1000) / 1000;
+      if (Math.abs(delta1) >= 0.0005) {
+        const { PerformanceGoalProgressBridge } = await import("./PerformanceGoalProgressBridge");
+        await PerformanceGoalProgressBridge.applyDelta({ goalId: id, delta: delta1, source: "manual", sourceRef: `goal_clear:${Date.now()}`, actorId: request.actorId || g1.createdById } as any);
+      }
+      await prisma.performanceGoal.update({ where: { id }, data: { currentValue: 0, preciseCurrentValue: null, progressPercentage: 0, lastCheckDate: null, lastSyncedAt: null, manualOverrideAt: null } as any });
+      request = { ...request, currentValue: undefined };
+    }
     if (request.currentValue !== undefined && request.currentValue !== null && request.currentValue !== "") {
       const nv = Number(request.currentValue);
       if (!Number.isFinite(nv)) throw new Error("Current value must be a number.");
@@ -1395,6 +1541,8 @@ export class PerformanceGoalService {
       const delta = Math.round((nv - Number(agg._sum.amount || 0)) * 1000) / 1000;
       const { PerformanceGoalProgressBridge } = await import("./PerformanceGoalProgressBridge");
       if (Math.abs(delta) >= 0.0005) await PerformanceGoalProgressBridge.applyDelta({ goalId: id, delta, source: "manual", sourceRef: `goal_edit:${Date.now()}`, actorId: request.actorId || g0.createdById });
+      // D23: typing the value a goal already holds (e.g. 0 for an 'at most 0' row) is still a recorded actual, not 'no actual yet'.
+      else await prisma.performanceGoal.updateMany({ where: { id, lastCheckDate: null, lastSyncedAt: null }, data: { lastCheckDate: new Date(), lastSyncedAt: new Date() } as any });
       request = { ...request, currentValue: undefined };
     }
     try {
@@ -1435,6 +1583,7 @@ export class PerformanceGoalService {
         if (!kpi) {
           throw new Error("KPI not found");
         }
+        if (resolvedKpiId !== existingGoal.kpiId) await assertKpiAssignable(resolvedKpiId, (m) => new Error(m));
       }
 
       if (nextType === "company") {
@@ -1468,7 +1617,15 @@ export class PerformanceGoalService {
           let cursor: string | null = request.parentGoalId;
           const seen = new Set<string>();
           while (cursor && !seen.has(cursor)) {
-            if (cursor === id) throw new Error("This link would make the goal its own ancestor (a circular goal link). Choose a parent that is not below this goal.");
+            if (cursor === id) {
+              const msg = "This link would make the goal its own ancestor (a circular goal link). Choose a parent that is not below this goal.";
+              // Record the refused change so the incompatible relationship is traceable (UAT PM-02-003 step 4).
+              try {
+                const { default: AuditService } = await import("./AuditService");
+                await AuditService.log({ userId: request.actorId || null, action: "UPDATE_REJECTED", entityType: "PerformanceGoal", entityId: id, oldValues: { parentGoalId: (existingGoal as any)?.parentGoalId ?? null }, newValues: { proposedParentGoalId: request.parentGoalId, reason: "Incompatible relationship: circular parent link. The proposed parent is below this goal, so the change would make the goal its own ancestor." } } as any);
+              } catch { /* audit must not mask the validation error */ }
+              throw new Error(msg);
+            }
             seen.add(cursor);
             const hop = await prisma.performanceGoal.findUnique({ where: { id: cursor }, select: { parentGoalId: true } });
             cursor = hop?.parentGoalId ?? null;
@@ -1483,17 +1640,7 @@ export class PerformanceGoalService {
       }
 
       if (request.departmentName !== undefined && request.departmentName !== null) {
-        const validDepartments = [
-          "Finance",
-          "Sales",
-          "Operations",
-          "Procurement",
-          "Human Resources",
-          "Marketing",
-          "Legal",
-          "IT",
-          "Investments"
-        ];
+        const validDepartments = await activeDepartmentNames();
         const dept = String(request.departmentName).trim();
         if (dept && !validDepartments.includes(dept)) {
           throw new Error(
@@ -1543,6 +1690,11 @@ export class PerformanceGoalService {
         pillarData.pillarId = normalized ? ORG_BSC_CANONICAL_TO_PILLAR_ID[normalized] ?? null : null;
       }
 
+      await this.assertSiblingRollupWeights(
+        request.parentGoalId !== undefined ? request.parentGoalId : existingGoal.parentGoalId,
+        request.contributionWeightPercent,
+        id
+      );
       const activitiesPatch = mergeContributionWeightIntoActivities(
         existingGoal.activities,
         request.contributionWeightPercent
@@ -1565,6 +1717,34 @@ export class PerformanceGoalService {
         }
       }
 
+      if (request.targetType !== undefined || request.targetDate !== undefined || request.actualDate !== undefined) {
+        const base: Record<string, any> =
+          activitiesForUpdate ||
+          (existingGoal.activities != null && typeof existingGoal.activities === "object" && !Array.isArray(existingGoal.activities)
+            ? { ...(existingGoal.activities as Record<string, unknown>) }
+            : {});
+        const dayOnly = (v: unknown, label: string) => {
+          const t = String(v ?? "").trim();
+          if (!/^\d{4}-\d{2}-\d{2}/.test(t) || Number.isNaN(new Date(t.slice(0, 10)).getTime())) throw new Error(`${label} must be a date (YYYY-MM-DD).`);
+          return t.slice(0, 10);
+        };
+        const nextTargetType = request.targetType !== undefined ? String(request.targetType || "").toLowerCase() : String(base.targetType || "").toLowerCase();
+        if (nextTargetType === "date") {
+          base.targetType = "date";
+          if (request.targetDate !== undefined) base.targetDate = dayOnly(request.targetDate, "targetDate");
+          if (!base.targetDate) throw new Error("A date target needs targetDate (YYYY-MM-DD).");
+          if (request.actualDate !== undefined) {
+            if (request.actualDate === null || String(request.actualDate).trim() === "") delete base.actualDate;
+            else base.actualDate = dayOnly(request.actualDate, "actualDate");
+          }
+        } else if (request.targetType !== undefined) {
+          delete base.targetType;
+          delete base.targetDate;
+          delete base.actualDate;
+        }
+        activitiesForUpdate = Object.keys(base).length ? base : null;
+      }
+
       let kpiNameForInference: string | null = null;
       let linkedKpiIsReverse: boolean | undefined;
       let linkedKpiAccountType: string | null = null;
@@ -1585,6 +1765,9 @@ export class PerformanceGoalService {
         request.title ?? existingGoal.title,
         linkedKpiAccountType
       );
+      // A partial update (binding a source field, a formula type, a title) states no direction: keep the stored one.
+      // Re-inferring it from the KPI/name flipped "<=" goals to ">=" whenever the name did not look like a cost.
+      const storedOperator = existingGoal.targetOperator ? String(existingGoal.targetOperator).trim() : null;
       const resolvedIsReverseKpi =
         request.isReverseKpi !== undefined
           ? request.isReverseKpi
@@ -1592,7 +1775,9 @@ export class PerformanceGoalService {
             ? true
             : request.targetOperator !== undefined
               ? String(request.targetOperator).trim() === "<="
-              : inferredReverseFromKpi;
+              : storedOperator
+                ? storedOperator === "<="
+                : inferredReverseFromKpi;
       const reversePatch = { isReverseKpi: resolvedIsReverseKpi };
       const targetOperatorPatch =
         request.targetOperator !== undefined
@@ -1647,6 +1832,13 @@ export class PerformanceGoalService {
         departmentPatch.departmentName = null;
       }
 
+      // the unit follows the KPI, whatever the caller sends
+      if (request.targetUnit !== undefined || resolvedKpiId !== undefined) {
+        const current = resolvedKpiId !== undefined ? resolvedKpiId : (await prisma.performanceGoal.findUnique({ where: { id }, select: { kpiId: true } }))?.kpiId;
+        const fromKpi = await goalUnitOfKpi(current);
+        if (fromKpi) request.targetUnit = fromKpi;
+      }
+
       // Update the goal
       const updatedGoal = await prisma.performanceGoal.update({
         where: { id },
@@ -1657,6 +1849,8 @@ export class PerformanceGoalService {
           ...(request.title !== undefined && request.title !== "" && { title: request.title }),
           ...(request.description !== undefined && { description: request.description }),
           ...(request.type !== undefined && { type: request.type }),
+          // the integration formula (TURNOVER_RATE, IRR, AUM_TOTAL, TOTAL_REVENUE, ...) decides which in-process source feeds the goal
+          ...(request.formulaType !== undefined && { formulaType: request.formulaType ? String(request.formulaType).trim().toUpperCase() : null }),
           ...(request.monetaryValue !== undefined && { monetaryValue: request.monetaryValue }),
           ...(request.percentValue !== undefined && { percentValue: request.percentValue }),
           ...(request.monetaryValueAchieved !== undefined && { monetaryValueAchieved: request.monetaryValueAchieved }),
@@ -1669,6 +1863,7 @@ export class PerformanceGoalService {
           ...(request.endDate !== undefined && { endDate: request.endDate }),
           ...(request.assignedToId !== undefined && { assignedToId: request.assignedToId }),
           ...targetOperatorPatch,
+          ...varianceFields(request),
           ...(request.targetValue !== undefined && { targetValue: request.targetValue }),
           ...(request.targetUnit !== undefined && { targetUnit: request.targetUnit }),
           ...(request.currentValue !== undefined && {
@@ -1680,7 +1875,9 @@ export class PerformanceGoalService {
           ...(request.dataSourceField !== undefined && { dataSourceField: request.dataSourceField }),
           ...(request.trackingFrequency !== undefined && { trackingFrequency: request.trackingFrequency }),
           ...reversePatch,
-          ...(activitiesForUpdate && { activities: activitiesForUpdate as object })
+          ...(activitiesForUpdate && { activities: activitiesForUpdate as object }),
+          // recording the day a deadline row was done is recording its actual (a date actual has no numeric column to carry the marker)
+          ...(request.actualDate !== undefined && request.actualDate !== null && String(request.actualDate).trim() !== "" && { lastCheckDate: new Date() })
         },
         include: {
           kpi: {
@@ -1827,8 +2024,13 @@ export class PerformanceGoalService {
         throw new Error("Cannot delete goal with sub-goals");
       }
 
+      // tasks already in the trash do not block the delete; they are detached from the goal along with it
+      const liveTasks = existingGoal._count.tasks > 0 ? await prisma.task.count({ where: { goalId: id, isTrashed: false } }) : 0;
+      if (liveTasks > 0) {
+        throw new Error(`Cannot delete goal with associated tasks (${liveTasks}). Delete or unlink them first.`);
+      }
       if (existingGoal._count.tasks > 0) {
-        throw new Error("Cannot delete goal with associated tasks");
+        await prisma.task.updateMany({ where: { goalId: id, isTrashed: true }, data: { goalId: null } });
       }
 
       // whatever this goal holds in the GL is reversed first (its progress events go with it, so the journals would be orphaned)
@@ -2123,6 +2325,12 @@ export class PerformanceGoalService {
         select: { totalGrossPay: true }
       });
 
+      // No completed payroll run in the goal window = no data: do not write a 0 or stamp the goal as synced (it stays pending on the scorecard).
+      if (!payrollExpenseFeedHasData(relevantPayrollRuns.length)) {
+        console.log(`⏭️ Payroll expense goal ${goal.id} skipped: no completed payroll run overlaps its window`);
+        continue;
+      }
+
       let totalPayrollExpense = new Decimal(0);
       for (const run of relevantPayrollRuns) {
         if (run.totalGrossPay) {
@@ -2363,6 +2571,12 @@ export class PerformanceGoalService {
         status: progressState.status,
         stage: progressState.stage,
         completedAt: isCompleted ? goal.completedAt ?? new Date() : null,
+        // freshness stamp for the Integrations page and goal cards (payroll was the one feed that never set it)
+        lastSyncedAt: new Date(),
+        lastSyncedValue: totalPayrollValue,
+        // listed on the Integrations page as a Payroll feed (kept current in-process, never fetched)
+        dataSourceModule: "payroll",
+        syncEndpointPath: "in-process://payroll-runs",
         updatedAt: new Date()
       },
       include: {
@@ -2370,10 +2584,24 @@ export class PerformanceGoalService {
       }
     });
 
+    // audit trail: every other feed leaves a progress event with its source and time; the payroll feed left none
+    try {
+      // the event ledger drives the goal actual, so the delta is taken against the ledger sum (not the stored value)
+      const agg = await prisma.performanceGoalProgressEvent.aggregate({ where: { goalId: goal.id }, _sum: { amount: true } });
+      const prev = Number(agg._sum.amount ?? 0);
+      const delta = Math.round((totalPayrollValue - (Number.isFinite(prev) ? prev : 0)) * 100) / 100;
+      if (delta !== 0) {
+        const { PerformanceGoalProgressEventService } = await import("./PerformanceGoalProgressEventService");
+        await PerformanceGoalProgressEventService.recordEvent({ goalId: goal.id, amount: delta, recordedAt: new Date(), source: "integration", sourceRef: `payroll_runs:${Date.now()}`, createdById });
+      }
+    } catch (e: any) {
+      console.warn(`[payroll expense] progress event failed for ${goal.id}:`, e?.message);
+    }
+
     await PerformanceGoalService.refreshPerformanceRiskZoneOnGoal(goal.id).catch(() => undefined);
 
     console.log(
-      `   ✅ Updated goal "${goal.title}": $${totalPayrollValue.toFixed(2)}/$${targetValue.toFixed(2)} (${progressPercentage.toFixed(1)}%, reverse=${effectiveIsReverseKpi}, completed=${isCompleted})`
+      `   ✅ Updated goal "${goal.title}": $${totalPayrollValue.toFixed(2)}/$${targetValue.toFixed(2)} (${Number(progressState.progressPercentage).toFixed(1)}%, reverse=${effectiveIsReverseKpi}, completed=${isCompleted})`
     );
 
     // Do not roll up payroll expense totals to parents here — each linked goal receives the
@@ -2560,6 +2788,7 @@ export class PerformanceGoalService {
           isReverseKpi: true,
           scorecardWeight: true,
           progressPercentage: true,
+          targetUnit: true,
           stage: true,
           status: true
         }
@@ -2611,6 +2840,7 @@ export class PerformanceGoalService {
     stage: string | null;
     parentGoalId: string | null;
     type?: string | null;
+    targetUnit?: string | null;
     kpi?: { accountType: string | null } | null;
     subGoals: Parameters<typeof computeParentRollupFromChildren>[0];
   }): Promise<void> {
@@ -2647,9 +2877,33 @@ export class PerformanceGoalService {
       {
         targetOperator: parentGoal.targetOperator,
         isReverseKpi: parentGoal.isReverseKpi,
-        accountType: parentGoal.kpi?.accountType ?? null
+        accountType: parentGoal.kpi?.accountType ?? null,
+        targetUnit: parentGoal.targetUnit
       }
     );
+    // SRD (calculateGoalRollup step 3.2/3.4): a parent that is also measured directly takes the HIGHER of its
+    // direct progress and the weighted roll-up of its children. Direct = the recorded progress ledger of this goal.
+    const directAgg = await prisma.performanceGoalProgressEvent.aggregate({
+      where: { goalId: parentGoal.id },
+      _sum: { amount: true },
+      _count: { _all: true }
+    });
+    if (directAgg._count._all > 0) {
+      const directValue = Number(directAgg._sum.amount ?? 0);
+      const directPct = round(
+        computeAchievementPercent({
+          currentValue: directValue,
+          targetValue: parentGoal.targetValue,
+          targetOperator: parentGoal.targetOperator,
+          isReverseKpi: parentGoal.isReverseKpi
+        }),
+        BSC_WEIGHTED_AGGREGATION_DECIMALS
+      );
+      if (directPct > rollup.progressPercentage) {
+        rollup.progressPercentage = directPct;
+        rollup.suggestedCurrentValue = directValue;
+      }
+    }
     const { stage: newStage, status: newStatus } = deriveParentStageFromRollup({
       allCompleted: rollup.allCompleted,
       anyInProgress: rollup.anyInProgress,
@@ -2682,6 +2936,25 @@ export class PerformanceGoalService {
         updatedAt: new Date()
       }
     });
+  }
+
+  /** Roll-up weights of goals under one parent may not total more than 100% (a silent rescale would hide a bad plan). */
+  static async assertSiblingRollupWeights(parentGoalId: string | null | undefined, weight: unknown, excludeGoalId?: string) {
+    if (!parentGoalId || weight === undefined || weight === null || weight === "") return;
+    const w = Number(weight);
+    if (!Number.isFinite(w) || w < 0 || w > 100) throw new Error("Roll-up weight must be between 0 and 100.");
+    const siblings = await prisma.performanceGoal.findMany({
+      where: { parentGoalId, ...(excludeGoalId ? { id: { not: excludeGoalId } } : {}), status: { not: "cancelled" } },
+      select: { id: true, activities: true, scorecardWeight: true }
+    });
+    let total = w;
+    for (const sib of siblings) {
+      const x = parseContributionWeightPercentFromActivities(sib.activities);
+      if (x != null) total += x;
+    }
+    if (total > 100.0001) {
+      throw new Error(`Roll-up weights under this parent would total ${Math.round(total * 100) / 100}%; they must not exceed 100%.`);
+    }
   }
 
   static async updateParentGoalProgress(parentGoalId: string): Promise<void> {

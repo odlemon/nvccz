@@ -334,6 +334,10 @@ export class PerformanceDocumentService {
     }
   ) {
     const existing = await this.getPerformanceDocumentById(id);
+    // same rule as the vault: only a draft's details change (this older route must not rename an approved document)
+    if (["in_review", "approved", "archived"].includes(existing.status)) {
+      throw new Error(`A document that is ${existing.status.replace("_", " ")} cannot be edited.`);
+    }
 
     const data: Record<string, any> = {};
 
@@ -350,7 +354,10 @@ export class PerformanceDocumentService {
     if (version !== undefined) data.version = version;
 
     if (patch.status !== undefined) {
-      data.status = normalizeStatus(patch.status, DEFAULT_PERFORMANCE_DOCUMENT_STATUS);
+      // submit, approve and archive go through the vault workflow (separation of duties), never this route
+      if (normalizeStatus(patch.status, DEFAULT_PERFORMANCE_DOCUMENT_STATUS) !== existing.status) {
+        throw new Error("Status changes go through submit and approval in the Document Vault.");
+      }
     }
 
     const ownerId = nullableString(patch.ownerId);

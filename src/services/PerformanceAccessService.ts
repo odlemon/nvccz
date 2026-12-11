@@ -91,15 +91,20 @@ export class PerformanceAccessService {
 
   /** What the signed-in person may see and do in Performance — what the pages hide, show and allow is decided from this. */
   static async me(user: any) {
-    const { perfActor, perfCan } = await import("./PerformanceScope");
+    const { perfActor, perfCan, isSystemAdministrator } = await import("./PerformanceScope");
     const a = await perfActor(user);
     const resources = Object.fromEntries(PERFORMANCE_RESOURCES.map((x) => [x.key, { view: perfCan(user, x.key, "view"), manage: perfCan(user, x.key, "manage") }]));
     const { userHasEffectivePermission } = await import("../config/cfoModulePermissions");
     return {
       userId: user.id, role: user.role?.name || null, roleCode: user.roleCode || null, scope: a.scope, department: a.departmentName, departmentId: a.departmentId,
-      isAdmin: a.isAdmin, resources, any: Object.values(resources).some((r: any) => r.view),
+      isAdmin: a.isAdmin,
+      // integration source mappings and connector fixtures are system-administrator only (PerformanceScope.systemAdminOnly)
+      systemAdmin: isSystemAdministrator(user),
+      // PM-02-002: may cascade (create) goals under the strategy without being able to change other people's goals
+      cascadeGoals: userHasEffectivePermission(user, "performance.goals.cascade"),
+      resources, any: Object.values(resources).some((r: any) => r.view),
       // the Timesheets page's approval views follow the timesheet approval grant (an Accounting key, not a Performance resource)
-      timesheetApprover: userHasEffectivePermission(user, "accounting.timesheets.manage")
+      timesheetApprover: userHasEffectivePermission(user, "accounting.timesheets.manage") || (await (await import("./TimesheetWorkspaceService")).TimesheetWorkspaceService.approvesSomeone(user.id).catch(() => false))
     };
   }
 

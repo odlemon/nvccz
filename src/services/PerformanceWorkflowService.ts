@@ -1,4 +1,5 @@
 // @ts-nocheck
+import { partiesOf, signatureOf } from "./performanceContractModel";
 import { PrismaClient } from "@prisma/client";
 import { prisma } from "../utils/database";
 import { KPIService } from "./KPIService";
@@ -13,6 +14,7 @@ import { canBypassPerformanceDepartmentGate } from "./PerformanceReviewService";
 import { userHasEffectivePermission } from "../config/cfoModulePermissions";
 import { isPerfAdmin, perfActor, registerWhere } from "./PerformanceScope";
 import { TimesheetService } from "./TimesheetService";
+import { TimesheetWorkspaceService } from "./TimesheetWorkspaceService";
 
 export class PerformanceWorkflowService {
   /**
@@ -453,7 +455,7 @@ export class PerformanceWorkflowService {
     const tasks: Array<Promise<void>> = [];
 
     // Timesheets submitted by someone in the approver's department (as TimesheetService.listForManager scopes a team); never one's own.
-    if (can("accounting.timesheets.manage")) {
+    if (can("accounting.timesheets.manage") || (await TimesheetWorkspaceService.approvesSomeone(me.id))) {
       tasks.push((async () => {
         // timesheets the approve route would accept from this person (TimesheetService.approverReach), narrowed to their own
         // department when they have one: an organisation-wide approver may act on anyone's, but their inbox is their team's
@@ -461,7 +463,8 @@ export class PerformanceWorkflowService {
         const dept = me.department?.name || me.userDepartment || null;
         const team = await prisma.user.findMany({ where: { OR: [...(me.departmentId ? [{ departmentId: me.departmentId }] : []), ...(dept ? [{ userDepartment: dept }] : [])] }, select: { id: true } });
         const teamIds = new Set(team.map((u) => u.id));
-        for (const t of pending.filter((x) => !dept || teamIds.has(x.userId))) {
+        const reports = new Set((await prisma.user.findMany({ where: { reportingManagerId: me.id }, select: { id: true } })).map((u) => u.id));
+        for (const t of pending.filter((x) => !dept || teamIds.has(x.userId) || reports.has(x.userId))) {
           items.push({ kind: "timesheet", id: t.id, title: `Timesheet from ${nameOf(t.user)}`, detail: `Week ending ${t.weekEnding.toISOString().slice(0, 10)}`, since: t.submittedAt, page: "timesheets", tab: "audit" });
         }
       })());
@@ -486,20 +489,15 @@ export class PerformanceWorkflowService {
       }
     })());
 
-    // Contracts that name this person as a signatory, are signable (objectives weighted to 100%), and lack their signature on the current version.
+    // Contracts out for signature that name this person as a party and lack that party's signature on the current version.
+    // The parties and the role names come from the contract model, so this inbox agrees with what the Sign button does.
     tasks.push((async () => {
-      const contracts = await prisma.performanceContract.findMany({
-        where: { status: { notIn: ["ARCHIVED", "CANCELLED", "CLOSED"] }, OR: [{ subjectUserId: me.id }, { reviewerUserId: me.id }, { approverUserId: me.id }] },
-        include: { goals: { select: { scorecardWeight: true } } }
-      });
-      if (!contracts.length) return;
-      const sigs = await prisma.performanceContractSignature.findMany({ where: { contractId: { in: contracts.map((c) => c.id) }, userId: me.id } });
-      for (const c of contracts) {
-        const sum = c.goals.reduce((a, g) => a + Number(g.scorecardWeight || 0), 0);
-        const pct = Math.round((sum <= 1.0001 ? sum * 100 : sum) * 100) / 100;
-        if (!c.goals.length || Math.abs(pct - 100) > 0.01) continue;
-        const roles = [c.subjectUserId === me.id && "employee", c.reviewerUserId === me.id && "reviewer", c.approverUserId === me.id && "approver"].filter(Boolean);
-        const unsigned = roles.filter((role) => !sigs.some((s) => s.contractId === c.id && s.role === role && s.versionNo === c.versionNo));
+      const contracts = await prisma.performanceContract.findMany({ where: { status: "IN_REVIEW" } });
+      const mine = contracts.map((c) => ({ c, parties: partiesOf(c).filter((p) => p.userId === me.id) })).filter((x) => x.parties.length);
+      if (!mine.length) return;
+      const sigs = await prisma.performanceContractSignature.findMany({ where: { contractId: { in: mine.map((x) => x.c.id) }, userId: me.id } });
+      for (const { c, parties } of mine) {
+        const unsigned = parties.filter((p) => !signatureOf(c, p, sigs.filter((s) => s.contractId === c.id))).map((p) => p.label);
         if (unsigned.length) items.push({ kind: "contract", id: c.id, title: c.title, detail: `Your signature as ${unsigned.join(" and ")}`, since: c.updatedAt, page: "contracts" });
       }
     })());
@@ -559,6 +557,24 @@ export class PerformanceWorkflowService {
         }
       })());
     }
+
+    // Scorecards waiting on this person's step (Owner -> HR/M&E -> Executive). Listed here, not only behind the scorecard
+    // routes, so a named approver without the scorecard view permission still sees it. The service filters to the caller.
+    tasks.push((async () => {
+      const { PerformanceScorecardApprovalService } = await import("./PerformanceScorecardApprovalService");
+      for (const a of await PerformanceScorecardApprovalService.pending(actor).catch(() => [] as any[])) {
+        items.push({ kind: "scorecard", id: a.recordId, record: a.recordId, title: `${a.title} · ${a.period}`, detail: `${a.stepLabel} step · submitted by ${a.submittedBy?.name || "unknown"}`, since: a.submittedAt ? new Date(a.submittedAt) : null, page: "scorecards" } as any);
+      }
+    })());
+
+    // Requests to reopen a completed task, for whoever may decide them (the assigning manager or HR), never the requester.
+    tasks.push((async () => {
+      const { PerformanceTaskControlService } = await import("./PerformanceTaskControlService");
+      for (const r of await PerformanceTaskControlService.listReopenRequests(actor, { status: "PENDING" }).catch(() => [] as any[])) {
+        if (r.requestedById === me.id) continue;
+        items.push({ kind: "reopen", id: r.taskId, title: r.taskTitle, detail: `Reopen requested by ${r.requestedByName || "unknown"}: ${String(r.reason || "").slice(0, 140)}`, since: r.createdAt, page: "tasks" });
+      }
+    })());
 
     await Promise.all(tasks);
     items.sort((a, b) => +new Date(a.since || 0) - +new Date(b.since || 0));

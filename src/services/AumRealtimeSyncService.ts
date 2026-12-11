@@ -35,6 +35,9 @@ export class AumRealtimeSyncService {
       : 0;
     const total = fundsAum.totalAUM.toNumber() + assetsTotal;
     const totalStr = asDecimal18_6(total);
+    // Goals read the Fund AUM only (SRD: Portfolio.Fund.TotalAUM; the same figure `POST /sync-pe-portfolio-aum` stages). The cached
+    // snapshot above keeps its asset proxy, but the company's own fixed assets are not assets under management.
+    const fundAumStr = asDecimal18_6(fundsAum.totalAUM.toNumber());
 
     // Always write cached snapshot (dashboard can rely on this even when no goal exists)
     await prisma.performanceMetricSnapshot.upsert({
@@ -67,17 +70,38 @@ export class AumRealtimeSyncService {
     });
 
     if (goalRows.length) {
-      const { PerformanceGoalProgressEventService } = await import("./PerformanceGoalProgressEventService");
       for (const g of goalRows) {
-        // value, progress and zone come from the event ledger (recomputed), not a direct overwrite
-        await PerformanceGoalProgressEventService.setValueFromIntegration(g.id, Number(totalStr), `realtime-aum:${now.toISOString()}`, g.createdById);
+        // The fund figure is in whole currency units; a goal measured in millions or thousands gets it in its own unit.
+        const unit = String(g.targetUnit || "");
+        const scale = /(^|[\s$])(m|mn|million|millions)\b/i.test(unit) ? 1e6 : /(^|[\s$])(k|thousand|thousands)\b/i.test(unit) ? 1e3 : 1;
+        const goalValue = asDecimal18_6(fundsAum.totalAUM.toNumber() / scale);
+        // AUM is a high-stakes Portfolio figure (SRD: a Manager or Executive approves it before the scorecard moves), so a changed
+        // value is staged for approval exactly as the manual sync does; an unchanged value only refreshes the sync time.
+        const approved = g.currentValue == null ? null : Number(g.currentValue);
+        const unchanged = approved != null && Math.abs(approved - Number(goalValue)) < 0.000001 && !g.isPendingApproval;
+        const alreadyStaged = g.isPendingApproval && g.pendingActualValue != null && Math.abs(Number(g.pendingActualValue) - Number(goalValue)) < 0.000001;
+        const endpoint = g.syncEndpointPath && /\/v1\//.test(String(g.syncEndpointPath)) ? {} : { syncEndpointPath: "in-process://realtime-aum" };
+        if (unchanged || alreadyStaged) {
+          await prisma.performanceGoal.update({ where: { id: g.id }, data: { lastSyncedValue: goalValue, lastSyncedAt: now, ...endpoint } });
+          continue;
+        }
+        const job = await prisma.performanceSyncJob.create({
+          data: {
+            goalId: g.id,
+            kpiId: g.kpiId || null,
+            jobType: "REALTIME_AUM",
+            status: "PENDING_APPROVAL",
+            approvalStatus: "PENDING_APPROVAL",
+            targetEndpoint: "in-process://realtime-aum",
+            payloadSummary: { goalId: g.id, goalIds: [g.id], fieldPath: "data.metrics.totalAum", syncMode: "REALTIME_AUM", extractedValue: goalValue, trigger: params.source },
+            createdById: g.createdById,
+            startedAt: now,
+            finishedAt: now
+          }
+        });
         await prisma.performanceGoal.update({
           where: { id: g.id },
-          data: {
-            lastSyncedValue: totalStr,
-            lastSyncedAt: now,
-            ...(g.syncEndpointPath && /\/v1\//.test(String(g.syncEndpointPath)) ? {} : { syncEndpointPath: "in-process://realtime-aum" })
-          }
+          data: { isPendingApproval: true, pendingActualValue: goalValue, lastSyncedValue: goalValue, lastSyncedAt: now, lastSyncJobId: job.id, ...endpoint }
         });
       }
     }

@@ -82,15 +82,34 @@ export const REPORT_TYPES: Record<string, { label: string; category: string; des
     }
   },
   timesheet_utilisation: {
-    label: "Timesheet utilisation", category: "People", description: "Hours logged by person and project for weeks in the period.", usesPeriod: true, usesDepartment: false,
+    label: "Timesheet utilisation", category: "People", description: "Hours by person and project for the period (timesheet lines and task time), with the approved share.", usesPeriod: true, usesDepartment: false,
     run: async (p) => {
       const rg = range(p);
-      const entries = await prisma.timesheetEntry.findMany({ where: { ...(rg.from || rg.to ? { date: { ...(rg.from ? { gte: rg.from } : {}), ...(rg.to ? { lte: rg.to } : {}) } } : {}) }, include: { project: { select: { name: true } }, timesheet: { select: { status: true, user: { select: { firstName: true, lastName: true, email: true } } } } }, take: 20000 });
+      const between = rg.from || rg.to ? { date: { ...(rg.from ? { gte: rg.from } : {}), ...(rg.to ? { lte: rg.to } : {}) } } : {};
+      const entries = await prisma.timesheetEntry.findMany({ where: between, include: { project: { select: { name: true } }, timesheet: { select: { status: true, user: { select: { firstName: true, lastName: true, email: true } } } } }, take: 20000 });
+      const task = await prisma.$queryRawUnsafe<any[]>("SELECT u.firstName, u.lastName, u.email, p.name AS project, e.minutes/60 AS hours, s.status FROM perf_task_time_entries e JOIN users u ON u.id=e.user_id LEFT JOIN tasks t ON t.id=e.task_id LEFT JOIN projects p ON p.id=t.project_id LEFT JOIN timesheets s ON s.user_id=e.user_id AND s.week_ending=DATE_ADD(e.entry_date, INTERVAL (6-WEEKDAY(e.entry_date)) DAY) WHERE e.entry_date BETWEEN ? AND ? LIMIT 20000", rg.from || new Date("2000-01-01"), rg.to || new Date("2100-01-01"));
+      const all = [
+        ...entries.map((e) => ({ person: name(e.timesheet.user), project: e.project.name, hours: Number(e.hours), billable: e.billable ? Number(e.hours) : 0, approved: e.timesheet.status === "APPROVED" ? Number(e.hours) : 0 })),
+        ...task.map((t) => ({ person: name(t), project: t.project || "No project", hours: Number(t.hours), billable: 0, approved: t.status === "APPROVED" ? Number(t.hours) : 0 }))
+      ];
       const by = new Map();
-      entries.forEach((e) => { const k = `${name(e.timesheet.user)}|${e.project.name}`; const c = by.get(k) || { person: name(e.timesheet.user), project: e.project.name, hours: 0, billable: 0 }; c.hours += Number(e.hours); if (e.billable) c.billable += Number(e.hours); by.set(k, c); });
-      const rows = [...by.values()].sort((a, b) => b.hours - a.hours).map((c) => [c.person, c.project, Math.round(c.hours * 100) / 100, Math.round(c.billable * 100) / 100]);
-      const total = rows.reduce((a, r) => a + Number(r[2]), 0);
-      return { columns: ["Person", "Project", "Hours", "Billable hours"], rows, summary: [["Lines", String(rows.length)], ["Hours", String(Math.round(total * 100) / 100)], ["People", String(new Set(rows.map((r) => r[0])).size)]] };
+      all.forEach((e) => { const k = `${e.person}|${e.project}`; const c = by.get(k) || { person: e.person, project: e.project, hours: 0, billable: 0, approved: 0 }; c.hours += e.hours; c.billable += e.billable; c.approved += e.approved; by.set(k, c); });
+      const r2 = (v) => Math.round(v * 100) / 100;
+      const rows = [...by.values()].sort((a, b) => b.hours - a.hours).map((c) => [c.person, c.project, r2(c.hours), r2(c.billable), r2(c.approved)]);
+      return { columns: ["Person", "Project", "Hours", "Billable hours", "Approved hours"], rows, summary: [["Lines", String(rows.length)], ["Hours", String(r2(rows.reduce((a, r) => a + Number(r[2]), 0)))], ["Approved hours", String(r2(rows.reduce((a, r) => a + Number(r[4]), 0)))], ["People", String(new Set(rows.map((r) => r[0])).size)]] };
+    }
+  },
+  kpi_data_freshness: {
+    label: "KPI source data freshness", category: "Executive", description: "Connector-fed KPIs with source, last sync, age and a Stale / Sync failed flag against the integration stale-data threshold.", usesPeriod: false, usesDepartment: true,
+    run: async (p) => {
+      const { PerformanceAssuranceService } = await import("./PerformanceAssuranceService");
+      const f = await PerformanceAssuranceService.freshness();
+      const ks = f.kpis.filter((k) => !p.department || String(k.department || "").toLowerCase() === String(p.department).toLowerCase());
+      return {
+        columns: ["KPI", "Department", "Source", "Last synced (UTC)", "Age (days)", "Data status", "Last verified actual", "Target", "Achievement"],
+        rows: ks.map((k) => [k.kpi, k.department || "", `${k.source} / ${k.metric}`, k.lastSyncedAt ? new Date(k.lastSyncedAt).toISOString().slice(0, 16).replace("T", " ") : "never", k.ageDays, k.label, k.lastVerifiedActual, k.target, pct(k.achievement)]),
+        summary: [["Stale after (days)", f.staleAfterDays == null ? "not set" : String(f.staleAfterDays)], ["Stale", String(ks.filter((k) => k.state === "STALE").length)], ["Sync failed", String(ks.filter((k) => k.state === "SYNC_FAILED").length)], ["KPIs", String(ks.length)]],
+      };
     }
   },
   scorecard_summary: {
